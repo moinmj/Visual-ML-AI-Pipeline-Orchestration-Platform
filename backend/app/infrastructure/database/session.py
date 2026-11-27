@@ -121,7 +121,7 @@ async def init_db():
         except Exception:
             pass
 
-    # workflows.is_sub_workflow (has Start + End Anchors), used by the "Add Workflow" dropdown.
+    # workflows.is_sub_workflow (has Workflow Inputs + Workflow Output steps), used by the "Add Workflow" dropdown.
     try:
         async with engine.begin() as conn:
             if _IS_SQLITE:
@@ -169,4 +169,4 @@ async def init_db():
                     await conn.execute(text(ddl))
             except Exception:
                 pass
-
+

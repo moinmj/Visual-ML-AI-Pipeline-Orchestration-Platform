@@ -1,6 +1,6 @@
 """
-Batch 4 of the sub-process work: versions and pinning, the is_sub_workflow flag, the input
-contract, parameters, an isolated child context and the child's step list.
+Batch 4 of the sub-process work: versions and pinning, the is_sub_workflow flag,
+parameters, an isolated child context and the child's step list.
 """
 import uuid
 
@@ -68,35 +68,14 @@ def _run(child, in_df, context=None, **cfg):
                                        config={"workflow_id": child["id"], **cfg}, context=ctx)
 
 
-# ── Input contract ────────────────────────────────────────────────────────
+# ── Old 'Expected Input Columns' ──────────────────────────────────────────
 
-CONTRACT = {"input_columns": [
-    {"name": "customer_id", "type": "string", "required": True},
-    {"name": "amount", "type": "number", "required": True},
-    {"name": "note", "type": "string", "required": False},
-]}
-
-
-def test_contract_accepts_matching_table():
-    res = _run(_child(CONTRACT), pd.DataFrame({"customer_id": ["c1"], "amount": [10]}))
+def test_saved_input_columns_are_ignored():
+    """The setting was removed from Workflow Inputs; a value still saved in old workflows must not block runs."""
+    old = {"input_columns": [{"name": "customer_id", "type": "string", "required": True}]}
+    res = _run(_child(old), pd.DataFrame({"amount": ["ten"]}))
     assert res["output_summary"]["status"] == "SUCCESS"
-
-
-def test_contract_rejects_missing_and_mistyped_columns():
-    bad = pd.DataFrame({"amount": ["ten"]})
-    with pytest.raises(ExecutionException) as exc:
-        _run(_child(CONTRACT), bad)
-    assert "missing column 'customer_id'" in str(exc.value)
-    assert "column 'amount' should be number" in str(exc.value)
-    res = _run(_child(CONTRACT), bad, propagate_errors=False)
-    assert res["output_summary"]["status"] == "CONTRACT_MISMATCH"
-    assert res["_node_status"] == "WARNING"
-
-
-def test_contract_on_empty_table_checks_columns_not_types():
-    empty = pd.DataFrame({"customer_id": pd.Series([], dtype="object"),
-                          "amount": pd.Series([], dtype="object")})
-    assert _run(_child(CONTRACT), empty)["output_summary"]["status"] == "SUCCESS"
+    assert list(res["dataframe"].columns) == ["amount"]
 
 
 # ── Parameters ────────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 """
 Batch 2 of the sub-process fixes: no sample data under a parent, no silent pass-through when
-the End Anchor produced nothing, one isolated run per call, timeout enforced, anchors checked.
+the Workflow Output produced nothing, one isolated run per call, timeout enforced, anchors checked.
 """
 import threading
 import time
@@ -66,7 +66,7 @@ def _chain(*middle, wf_id="wf_chain", configs=None):
 
 
 def test_empty_parent_table_stays_empty_instead_of_sample_rows():
-    """Fix 4: 0 rows from the parent must not turn into the Start Anchor's sample customers."""
+    """Fix 4: 0 rows from the parent must not turn into the Workflow Inputs demo rows."""
     empty = pd.DataFrame({"customer_id": pd.Series([], dtype="object")})
     res = _run(_chain(), empty)
     assert res["output_summary"]["status"] == "SUCCESS"
@@ -75,7 +75,7 @@ def test_empty_parent_table_stays_empty_instead_of_sample_rows():
 
 
 def test_output_is_this_runs_table_with_types_intact():
-    """Fixes 5/8/11: the End Anchor's DataFrame comes back as-is, per call (no shared cache)."""
+    """Fixes 5/8/11: the Workflow Output's DataFrame comes back as-is, per call (no shared cache)."""
     df1 = pd.DataFrame({"when": pd.to_datetime(["2026-01-01", "2026-01-02"]), "v": [1, 2]})
     df2 = pd.DataFrame({"when": pd.to_datetime(["2026-03-05"]), "v": [99]})
     child = _chain()
@@ -114,13 +114,13 @@ def test_timeout_is_enforced_and_child_stops_before_next_step():
 @pytest.mark.parametrize("child, expected", [
     ({"id": "w", "name": "Two starts", "edges": [{"source": "s1", "target": "e"}],
       "nodes": [{"id": "s1", "recipe_id": "workflow_start"}, {"id": "s2", "recipe_id": "workflow_start"},
-                {"id": "e", "recipe_id": "workflow_end"}]}, "2 Start Anchors"),
+                {"id": "e", "recipe_id": "workflow_end"}]}, "2 Workflow Inputs steps"),
     ({"id": "w", "name": "Two ends", "edges": [{"source": "s", "target": "e1"}, {"source": "s", "target": "e2"}],
       "nodes": [{"id": "s", "recipe_id": "workflow_start"}, {"id": "e1", "recipe_id": "workflow_end"},
-                {"id": "e2", "recipe_id": "workflow_end"}]}, "2 End Anchors"),
+                {"id": "e2", "recipe_id": "workflow_end"}]}, "2 Workflow Output steps"),
     ({"id": "w", "name": "Disconnected", "edges": [],
       "nodes": [{"id": "s", "recipe_id": "workflow_start"}, {"id": "e", "recipe_id": "workflow_end"}]},
-     "not connected to its Start Anchor"),
+     "not connected to its Workflow Inputs"),
 ])
 def test_anchor_structure_is_checked_before_running(child, expected):
     """Fix 12: invalid anchor layouts are rejected with a message naming the problem."""

@@ -1325,7 +1325,7 @@ async def list_workflows(
     include_deleted: bool = False,
     sub_workflow_eligible: bool = Query(
         False,
-        description="If True, only returns workflows containing both Start and End anchor nodes and a SUCCESS execution status"
+        description="If True, only returns workflows containing both a Workflow Inputs and a Workflow Output step and a SUCCESS execution status"
     ),
     limit: int = Query(10, ge=1, le=200, description="Max workbooks to retrieve per page"),
     skip: int = Query(0, ge=0, description="Number of records to skip (offset)"),
@@ -1365,7 +1365,7 @@ async def list_workflows(
     # last_execution->>'status' on PostgreSQL, JSON_EXTRACT(...) on SQLite (json_extract() alone is SQLite-only)
     last_status = Workflow.last_execution["status"].as_string()
     if sub_workflow_eligible:
-        # Eligible sub-workflows: Start + End Anchors (flag set on save) and a successful last run.
+        # Eligible sub-workflows: Workflow Inputs + Workflow Output steps (flag set on save) and a successful last run.
         # Filtered and paged in SQL.
         conditions.append(Workflow.is_sub_workflow.is_(True))
         conditions.append(func.lower(last_status) == 'success')
@@ -1575,7 +1575,7 @@ async def get_resume_info(execution_id: str):
 @router.get("/{workflow_id}/sub-workflow-versions")
 async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depends(get_db)):
     """
-    Saved versions of a sub-workflow (a workflow with Start and End Anchors), newest first,
+    Saved versions of a sub-workflow (a workflow with Workflow Inputs and Workflow Output steps), newest first,
     for the version picker of an 'Add Workflow' node. 'latest' always runs the workflow as saved now.
     """
     res = await db.execute(select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active.is_(True)))
@@ -2239,28 +2239,40 @@ def db_workflow_to_graph(wf: Workflow) -> WorkflowGraph:
         )
         for ed in wf.edges or []
     ]
-    return WorkflowGraph(nodes=nodes, edges=edges)
+    ds_id = getattr(wf, "dataset_id", None)
+    return WorkflowGraph(nodes=nodes, edges=edges, dataset_id=str(ds_id) if ds_id else None)
 
 
 async def preload_workflow_datasets(
     workflow: WorkflowGraph,
     db: AsyncSession,
-    tenant_id: Optional[int] = None
+    tenant_id: Optional[int] = None,
+    load_workflow_inputs_data: bool = True,
 ) -> None:
     """
     Preloads datasets for root loader nodes (e.g. csv_loader) and stored credentials for
     credential nodes in a workflow graph, injecting them directly into the node's config
     so DAGExecutor has the necessary runtime parameters without mutating or duplicating vault credentials.
+
+    A sub-process's Workflow Inputs step gets the workflow's chosen dataset (or its own
+    'dataset_id'), so the sub-process can be run and tested on its own with real data.
+    load_workflow_inputs_data=False when preparing a sub-process for a parent: there the
+    parent's table is used and loading the dataset would be wasted work.
     """
     from backend.app.infrastructure.storage.storage_manager import storage_manager
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
     for node in workflow.nodes:
         cfg = dict(node.config or {})
-        # Preload dataset if loader node
-        if node.recipe_id in ("csv_loader", "dataset_loader", "file_ingestion"):
+        recipe = str(node.recipe_id or "").strip().lower()
+        is_inputs_step = recipe in START_ANCHOR_IDS
+        # Preload dataset if loader node, or the Workflow Inputs step of a sub-process run on its own
+        if recipe in ("csv_loader", "dataset_loader", "file_ingestion") or (is_inputs_step and load_workflow_inputs_data):
             if "dataframe" not in cfg or cfg["dataframe"] is None:
                 dataset_id = cfg.get("dataset_id") or getattr(node, "dataset_id", None)
                 if not dataset_id and "dataset" in cfg:
                     dataset_id = cfg["dataset"]
+                if not dataset_id and is_inputs_step:
+                    dataset_id = getattr(workflow, "dataset_id", None)
                 if dataset_id and db:
                     try:
                         ds_query = select(Dataset).where(Dataset.id == str(dataset_id))
