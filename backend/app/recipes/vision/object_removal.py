@@ -18,7 +18,10 @@ Two ways to use it
 How the removal works
   * The outline of every object comes from a '-seg' model (a real body shape, not a rectangle).
   * The outlines of the removed objects are grown a little ('mask_padding_px') to cover edges, hair and soft shadows.
-  * Objects that stay are protected: their outline is never painted over.
+  * Objects that stay are protected: their outline is never painted over, EXCEPT where a removed object is in front of
+    them (a bag on a kept bench, a person in front of a kept person). Outlines bleed over neighbours, so for every pair of
+    overlapping objects the code decides who is in front (see _is_in_front) instead of always letting the kept one win.
+  * Crowds: duplicate detections of the same person are merged, and the grown edge is smaller for small / far objects.
   * LaMa (big-lama) fills the hole. Only a crop around the removed objects is sent to it (with context around), so
     large photos stay sharp outside the hole and it stays fast. The result is blended back with a soft edge.
 
@@ -38,6 +41,7 @@ Editing a photo changes it: keep the original and label the result as edited.
 """
 import hashlib
 import os
+import re
 import tempfile
 import urllib.request
 from datetime import datetime, timezone
@@ -60,6 +64,20 @@ MAX_OBJECT_NUMBERS = 50     # most numbers accepted in 'object_numbers'
 CONTEXT_FRAC = 0.5          # context around the removed area given to LaMa, as a share of the area's size ...
 CONTEXT_MIN_PX = 48         # ... plus at least this many pixels
 FEATHER_PX = 9              # soft outward edge when the filled area is pasted back (odd number)
+
+# Overlap handling (which object is in front when two outlines overlap)
+GROW_FRAC = 0.08            # 'Grow Removed Area' is capped at this share of the object's longer side (small objects get a small halo)
+GROW_MIN_PX = 2             # ... but never below this
+RIM_PX = 3                  # a removed object that sits IN FRONT of a kept one may erase this many px of the kept one's edge (anti-aliasing)
+KEEP_SAFETY_PX = 1          # a kept object is protected this many px beyond its outline
+ON_TOP_SHARE = 0.35         # a smaller object with at least this share of its outline inside a bigger one is treated as sitting on it
+ON_TOP_BOX_SHARE = 0.8      # ... or with at least this share of its box inside the bigger one's box (bag on a bench, person on a bench)
+SIMILAR_SIZE = (0.5, 2.0)   # two objects of similar size (a crowd) are ordered by whose bottom edge is lower in the photo
+EDGE_BLEED_CELLS = 2.0      # an outline can be off by about this many mask cells at the object's edge (a cell = image side / (image_size / 4))
+EDGE_TAKE_RATIO = 0.7       # an edge pixel is taken from a kept object only when it is at least this much closer to the removed object's colours
+EDGE_SAMPLES = 2000         # pixels sampled per object to learn its colours
+DUPLICATE_IOU = 0.8         # two detections of the same class overlapping this much are one object seen twice
+DUPLICATE_IOU_OTHER_CLASS = 0.85  # same thing, but called two different classes (one bag seen as 'handbag' AND 'backpack')
 
 # LaMa (big-lama), the TorchScript file published with the simple-lama-inpainting project
 LAMA_URL = "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
@@ -196,6 +214,15 @@ class ObjectRemovalRecipe(BaseRecipe):
                         "as the run that made the numbers."
                     ),
                 },
+                "object_labels": {
+                    "type": "array", "items": {"type": "string"}, "title": "Object Names",
+                    "input_type": "tags",
+                    "description": (
+                        "Pick objects by NAME instead of number, e.g. bench. remove_selected removes every object with these names; "
+                        "keep_selected keeps every object with these names and removes all the others. Can be combined with Object Numbers. "
+                        "With keep_selected and no 'classes' given, every class the model knows is searched, so 'keep bench' removes everything else it can find."
+                    ),
+                },
                 "model": {
                     "type": "select", "title": "Segmentation Model", "input_type": "dropdown",
                     "enum": SEG_MODELS, "default": DEFAULT_MODEL,
@@ -219,7 +246,15 @@ class ObjectRemovalRecipe(BaseRecipe):
                 "mask_padding_px": {
                     "type": "integer", "title": "Grow Removed Area (px)", "input_type": "number",
                     "default": 10, "minimum": 0, "maximum": 60,
-                    "description": "Grows the outline of each removed object so edges, hair and soft shadows are covered. Too high eats into the background.",
+                    "description": (
+                        "Grows the outline of each removed object so edges, hair and soft shadows are covered. Too high eats into the background. "
+                        "Small objects automatically get a smaller growth, and it never grows into an object that stays (unless the removed one is in front of it)."
+                    ),
+                },
+                "merge_duplicates": {
+                    "type": "boolean", "title": "Merge Duplicate Detections", "input_type": "checkbox",
+                    "default": True,
+                    "description": "Crowded photos often give the same person two overlapping detections; the second one would otherwise be left behind as a ghost. Merges them into one object.",
                 },
                 "inpaint_max_side": {
                     "type": "integer", "title": "Fill Quality (max side, px)", "input_type": "number",
@@ -263,11 +298,24 @@ class ObjectRemovalRecipe(BaseRecipe):
         except ValueError as e:
             errors.append(str(e))
             numbers = []
-        if mode == "keep_selected" and not numbers:
-            errors.append("keep_selected needs Object Numbers: without them everybody would be removed.")
+        if mode == "keep_selected" and not numbers and not self._parse_labels(config.get("object_labels")):
+            errors.append("keep_selected needs Object Numbers or Object Names: without them everybody would be removed.")
         return errors
 
     # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _parse_labels(raw: Any) -> List[str]:
+        """'bench' or 'bench, dog' or ['Bench', 'dog'] -> ['bench', 'dog'] (lower case, no empties, no repeats)."""
+        if raw is None or raw == "" or raw == []:
+            return []
+        items = raw.split(",") if isinstance(raw, str) else list(raw)
+        out: List[str] = []
+        for x in items:
+            t = str(x).strip().lower()
+            if t and t not in out:
+                out.append(t)
+        return out
+
     @staticmethod
     def _parse_numbers(raw: Any) -> List[int]:
         """'2', '#2', '2, 4' or ['2', 4] -> [2, 4]. Raises ValueError on anything that is not a whole number >= 1."""
@@ -313,6 +361,245 @@ class ObjectRemovalRecipe(BaseRecipe):
                 m = cv2.dilate(m, k)
         return m
 
+    @staticmethod
+    def _obj_box(o: Dict[str, Any], h: int, w: int, pad: int = 0) -> Tuple[int, int, int, int]:
+        """(x0, y0, x1, y1) around the outline (or the box when there is none), grown by pad and kept inside the photo."""
+        p = o.get("poly")
+        if p is not None:
+            x0, y0, x1, y1 = int(p[:, 0].min()), int(p[:, 1].min()), int(p[:, 0].max()) + 1, int(p[:, 1].max()) + 1
+        else:
+            x0, y0, x1, y1 = int(o["x_min"]), int(o["y_min"]), int(o["x_max"]) + 1, int(o["y_max"]) + 1
+        return max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+
+    @staticmethod
+    def _poly_in_box(poly, box):
+        """The outline drawn into a small mask that only covers `box` (so a 50-megapixel photo never needs a full mask per object)."""
+        import cv2
+        import numpy as np
+
+        x0, y0, x1, y1 = box
+        m = np.zeros((max(0, y1 - y0), max(0, x1 - x0)), np.uint8)
+        if m.size and poly is not None:
+            cv2.fillPoly(m, [poly - np.array([x0, y0], dtype=np.int32)], 255)
+        return m
+
+    @staticmethod
+    def _boxes_overlap(a, b) -> bool:
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    @staticmethod
+    def _box_share_inside(r: Dict[str, Any], k: Dict[str, Any]) -> float:
+        """Share of r's box that lies inside k's box."""
+        iw = min(r["x_max"], k["x_max"]) - max(r["x_min"], k["x_min"])
+        ih = min(r["y_max"], k["y_max"]) - max(r["y_min"], k["y_min"])
+        area = max(1e-6, (r["x_max"] - r["x_min"]) * (r["y_max"] - r["y_min"]))
+        return max(0.0, iw) * max(0.0, ih) / area
+
+    @classmethod
+    def _relation(cls, r: Dict[str, Any], k: Dict[str, Any], inter: int, area_r: int, area_k: int) -> Optional[str]:
+        """
+        Two outlines overlap in `inter` pixels. How does r (being removed) sit relative to k (staying)?
+        Outlines bleed over their neighbours, so overlap alone does not say who owns the pixels:
+          'on'    - r is much smaller than k and mostly inside it (bag on a bench, person on a bench): r is in front of k.
+          'ahead' - similar size (a crowd) and r's bottom edge is lower in the photo: r is closer than k.
+          None    - anything else: k stays whole, except edge pixels that clearly look like r (see _build_removal_mask).
+        """
+        if inter <= 0 or area_r <= 0 or area_k <= 0:
+            return None
+        ratio = area_r / area_k
+        if SIMILAR_SIZE[0] <= ratio <= SIMILAR_SIZE[1]:
+            if inter / min(area_r, area_k) < 0.05:
+                return None
+            height = max(r["y_max"] - r["y_min"], k["y_max"] - k["y_min"])
+            return "ahead" if r["y_max"] > k["y_max"] + 0.05 * height else None
+        if ratio < SIMILAR_SIZE[0] and (inter / area_r >= ON_TOP_SHARE or cls._box_share_inside(r, k) >= ON_TOP_BOX_SHARE):
+            return "on"
+        return None
+
+    @classmethod
+    def _is_in_front(cls, r: Dict[str, Any], k: Dict[str, Any], inter: int, area_r: int, area_k: int) -> bool:
+        """True when r is in front of k ('on' or 'ahead')."""
+        return cls._relation(r, k, inter, area_r, area_k) is not None
+
+    @classmethod
+    def _merge_duplicates(cls, objs: List[Dict[str, Any]], h: int, w: int) -> List[Dict[str, Any]]:
+        """The same thing detected twice (outlines that overlap almost completely, even when the two detections name different classes): keep the most confident one."""
+        import numpy as np
+
+        objs = sorted(objs, key=lambda o: -o["confidence"])
+        kept: List[Dict[str, Any]] = []
+        for o in objs:
+            dup = False
+            for k in kept:
+                bo = cls._box_for_pair(o, k, h, w)
+                if bo is None:
+                    continue
+                if o["poly"] is not None and k["poly"] is not None:
+                    mo, mk = cls._poly_in_box(o["poly"], bo), cls._poly_in_box(k["poly"], bo)
+                    inter = int(np.count_nonzero((mo > 0) & (mk > 0)))
+                    union = int(np.count_nonzero((mo > 0) | (mk > 0)))
+                    iou = inter / union if union else 0.0
+                else:
+                    iw = min(o["x_max"], k["x_max"]) - max(o["x_min"], k["x_min"])
+                    ih = min(o["y_max"], k["y_max"]) - max(o["y_min"], k["y_min"])
+                    inter = max(0.0, iw) * max(0.0, ih)
+                    union = ((o["x_max"] - o["x_min"]) * (o["y_max"] - o["y_min"])
+                             + (k["x_max"] - k["x_min"]) * (k["y_max"] - k["y_min"]) - inter)
+                    iou = inter / union if union > 0 else 0.0
+                if iou >= (DUPLICATE_IOU if k["label"] == o["label"] else DUPLICATE_IOU_OTHER_CLASS):
+                    dup = True
+                    break
+            if not dup:
+                kept.append(o)
+        return kept
+
+    @classmethod
+    def _box_for_pair(cls, a, b, h, w):
+        """Common area of two objects (box of both together), or None when they do not touch."""
+        ba, bb = cls._obj_box(a, h, w), cls._obj_box(b, h, w)
+        if not cls._boxes_overlap(ba, bb):
+            return None
+        return min(ba[0], bb[0]), min(ba[1], bb[1]), max(ba[2], bb[2]), max(ba[3], bb[3])
+
+    @staticmethod
+    def _colour_samples(lab, mask, limit: int):
+        """Up to `limit` Lab colours of the pixels where mask is set (random but repeatable)."""
+        import numpy as np
+
+        ys, xs = np.nonzero(mask)
+        if len(ys) == 0:
+            return None
+        if len(ys) > limit:
+            pick = np.random.default_rng(0).choice(len(ys), limit, replace=False)
+            ys, xs = ys[pick], xs[pick]
+        return lab[ys, xs].astype(np.float32)
+
+    @classmethod
+    def _take_edge_pixels(cls, roi_bgr, core, km, protect_all, edge_w: int, zone):
+        """
+        Pixels of the kept object k's edge band (inside `zone`) that look like the removed object r rather than like k.
+        r's outline cuts into k's outline by a few pixels because masks are coarse; those pixels belong to r (a tyre next to a
+        bench leg). Each object's colours are learned from its own interior (kmeans, 3 colours); a pixel is taken only when it is
+        clearly closer to r's colours. Returns a uint8 mask (255 = take) or None.
+        """
+        import cv2
+        import numpy as np
+
+        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
+        k_inner = cv2.erode(km, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * edge_w + 1, 2 * edge_w + 1)))
+        r_inner = core.copy()
+        r_inner[cv2.dilate(protect_all, np.ones((3, 3), np.uint8)) > 0] = 0  # r's own pixels, away from every kept object's outline
+        r_samples = cls._colour_samples(lab, r_inner, EDGE_SAMPLES)
+        k_samples = cls._colour_samples(lab, k_inner, EDGE_SAMPLES)
+        if r_samples is None or k_samples is None or len(r_samples) < 50 or len(k_samples) < 50:
+            return None
+
+        def centres(samples):
+            n = min(3, len(samples))
+            crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+            cv2.setRNGSeed(0)
+            _, _, c = cv2.kmeans(samples, n, None, crit, 2, cv2.KMEANS_PP_CENTERS)
+            return c
+
+        r_c, k_c = centres(r_samples), centres(k_samples)
+        ys, xs = np.nonzero(zone)
+        if len(ys) == 0:
+            return None
+        px = lab[ys, xs].astype(np.float32)
+        d_r = np.min(np.linalg.norm(px[:, None, :] - r_c[None, :, :], axis=2), axis=1)
+        d_k = np.min(np.linalg.norm(px[:, None, :] - k_c[None, :, :], axis=2), axis=1)
+        take = np.zeros(zone.shape, np.uint8)
+        take[ys, xs] = np.where(d_r < EDGE_TAKE_RATIO * d_k, 255, 0).astype(np.uint8)
+        take = cv2.medianBlur(take, 3)  # one lonely pixel is noise, a stripe is a tyre
+        take = cv2.morphologyEx(take, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        # only what touches r's own outline: never an island inside k
+        n_lab, labels = cv2.connectedComponents(take)
+        touch = cv2.dilate(core, np.ones((5, 5), np.uint8)) > 0
+        keep = np.zeros_like(take)
+        for i in range(1, n_lab):
+            comp = labels == i
+            if (comp & touch).any():
+                keep[comp] = 255
+        return keep
+
+    @classmethod
+    def _build_removal_mask(cls, h: int, w: int, objs: List[Dict[str, Any]], grow: int, img=None, bleed_px: int = 0):
+        """
+        uint8 mask (255 = erase and fill) for every object whose action is 'removed'.
+
+        For each removed object r:
+          * core = its own outline;  halo = the core grown by 'grow' (smaller for small objects).
+          * Every kept object k that touches r is protected, with these exceptions (see _relation):
+              - r sits ON k (bag on a bench): r owns its surroundings on k too, so the whole halo is released (edges, contact shadow).
+              - r is AHEAD of k (crowd): r owns its outline and a thin rim (RIM_PX) around it.
+              - otherwise k stays whole, EXCEPT its edge band (about the outline's accuracy, `bleed_px` * EDGE_BLEED_CELLS)
+                where pixels that clearly look like r, not like k, are taken (needs `img`).
+          * The halo never grows into a protected (kept) area.
+        """
+        import cv2
+        import numpy as np
+
+        final = np.zeros((h, w), np.uint8)
+        removed = [o for o in objs if o["action"] == "removed" and o["poly"] is not None]
+        kept = [o for o in objs if o["action"] == "kept" and o["poly"] is not None]
+        for o in kept + removed:
+            if "area_px" not in o:
+                o["area_px"] = max(1, int(abs(cv2.contourArea(o["poly"]))))
+        edge_w = int(round(bleed_px * EDGE_BLEED_CELLS)) if (img is not None and bleed_px > 0) else 0
+
+        def grown(m, px):
+            if px <= 0:
+                return m
+            return cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1)))
+
+        for r in removed:
+            bw, bh = r["x_max"] - r["x_min"], r["y_max"] - r["y_min"]
+            g = 0 if grow <= 0 else min(grow, max(GROW_MIN_PX, int(round(GROW_FRAC * max(bw, bh)))))
+            box = cls._obj_box(r, h, w, pad=g + max(RIM_PX, edge_w) + KEEP_SAFETY_PX + 1)
+            x0, y0, x1, y1 = box
+            core = cls._poly_in_box(r["poly"], box)
+            if core.size == 0:
+                continue
+            halo = grown(core, g)
+
+            kms = []        # protected area of every kept object that touches r
+            contested = []  # (km, km0, zone): kept outlines that cut into r without r being in front
+            rim = None
+            for k in kept:
+                if not cls._boxes_overlap(box, cls._obj_box(k, h, w)):
+                    continue
+                km0 = cls._poly_in_box(k["poly"], box)
+                inter = int(np.count_nonzero((km0 > 0) & (core > 0)))
+                km = grown(km0, KEEP_SAFETY_PX)
+                rel = cls._relation(r, k, inter, r["area_px"], k["area_px"])
+                if rel == "on":
+                    km[halo > 0] = 0  # r sits on k: everything around r that is within the halo is r's to erase
+                elif rel == "ahead":
+                    if rim is None:
+                        rim = grown(core, min(g, RIM_PX))
+                    km[rim > 0] = 0
+                elif edge_w > 0:
+                    band = km.copy()  # the outline plus its safety ring, minus the interior that is never touched
+                    band[cv2.erode(km0, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * edge_w + 1, 2 * edge_w + 1))) > 0] = 0
+                    zone = ((band > 0) & (halo > 0)).astype(np.uint8) * 255
+                    if zone.any():
+                        contested.append((km, km0, zone))
+                kms.append(km)
+
+            protect = np.maximum.reduce(kms) if kms else np.zeros_like(core)
+            if contested and img is not None:
+                roi = img[y0:y1, x0:x1]
+                for km, km0, zone in contested:
+                    take = cls._take_edge_pixels(roi, core, km0, protect, edge_w, zone)
+                    if take is not None and take.any():
+                        km[take > 0] = 0
+                protect = np.maximum.reduce(kms)
+
+            cut = np.maximum(halo, core)
+            cut[protect > 0] = 0
+            final[y0:y1, x0:x1] = np.maximum(final[y0:y1, x0:x1], cut)
+        return final
+
     def _find_objects(self, img, model, cfg: Dict[str, Any], class_ids) -> List[Dict[str, Any]]:
         """Detect with the segmentation model; number the objects 1..N from left to right (then top to bottom)."""
         import numpy as np
@@ -335,23 +622,31 @@ class ObjectRemovalRecipe(BaseRecipe):
                 "x_max": round(float(xy[2]), 1), "y_max": round(float(xy[3]), 1),
                 "poly": np.asarray(poly, dtype=np.int32) if poly is not None and len(poly) >= 3 else None,
             })
+        if cfg.get("merge_dupes"):
+            objs = self._merge_duplicates(objs, img.shape[0], img.shape[1])
         objs.sort(key=lambda o: (o["x_min"], o["y_min"]))
         for i, o in enumerate(objs, start=1):
             o["number"] = i
         return objs
 
     @staticmethod
-    def _decide(objs: List[Dict[str, Any]], mode: str, numbers: List[int]) -> List[int]:
-        """Sets o['action'] ('listed' / 'removed' / 'kept' / 'no_outline') and returns the numbers asked for that do not exist."""
+    def _decide(objs: List[Dict[str, Any]], mode: str, numbers: List[int], labels: Optional[List[str]] = None) -> List[int]:
+        """
+        Sets o['action'] ('listed' / 'removed' / 'kept' / 'no_outline') and returns the numbers asked for that do not exist.
+        An object is 'selected' when its number is in `numbers` OR its class name is in `labels`.
+        """
         chosen = set(numbers)
+        names = {str(x).lower() for x in (labels or [])}
         existing = {o["number"] for o in objs}
+        nothing_picked = not chosen and not names
         for o in objs:
+            selected = o["number"] in chosen or str(o["label"]).lower() in names
             if mode == "number_objects":
                 o["action"] = "listed"
             elif mode == "keep_selected":
-                o["action"] = "kept" if o["number"] in chosen else "removed"
-            else:  # remove_selected: empty list = remove everything
-                o["action"] = "removed" if (not chosen or o["number"] in chosen) else "kept"
+                o["action"] = "kept" if selected else "removed"
+            else:  # remove_selected: nothing picked = remove everything
+                o["action"] = "removed" if (nothing_picked or selected) else "kept"
             if o["action"] == "removed" and o["poly"] is None:
                 o["action"] = "no_outline"  # the model gave no outline for it: cannot be erased cleanly
         return sorted(chosen - existing)
@@ -427,12 +722,56 @@ class ObjectRemovalRecipe(BaseRecipe):
             raise ValueError("Could not encode the result image")
         return upload_file_to_ozone(buf.tobytes(), f"{path_no_ext}.{ext}", tenant_id, mime)
 
+    @staticmethod
+    def _next_number(tenant_id: int, folder: str, base: str, claimed: Dict[str, int]) -> int:
+        """
+        Next free number for this photo: one more than the highest '<n>_<photo>_removed.*' / '_numbered.*' already in its folder.
+        A photo that was never processed gets 0. `claimed` remembers the numbers handed out in the current run, so two photos
+        with the same name in one run cannot get the same number.
+        """
+        from backend.app.core.config import settings
+        from backend.app.infrastructure.storage.ozone_client import get_s3_client, with_prefix
+
+        prefix = with_prefix(folder.rstrip("/") + "/", tenant_id)
+        pattern = re.compile(rf"^(\d+)_{re.escape(base)}_(?:removed|numbered)\.\w+$")
+        best, token = -1, None
+        try:
+            s3 = get_s3_client()
+            while True:
+                kwargs = {"Bucket": settings.OZONE_BUCKET, "Prefix": prefix, "MaxKeys": 1000}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                resp = s3.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents", []):
+                    m = pattern.match(obj["Key"][len(prefix):])
+                    if m:
+                        best = max(best, int(m.group(1)))
+                if not resp.get("IsTruncated"):
+                    break
+                token = resp.get("NextContinuationToken")
+        except Exception:  # a naming problem must never fail the edit itself: fall back to a number that cannot clash
+            best = max(best, int(datetime.now(timezone.utc).timestamp()))
+        n = max(best, claimed.get(folder, -1)) + 1
+        claimed[folder] = n
+        return n
+
     def _process_image(self, img, model, lama, cfg: Dict[str, Any], class_ids, tenant_id, idx, source_value, run_tag) -> Dict[str, Any]:
         h, w = img.shape[:2]
         objs = self._find_objects(img, model, cfg, class_ids)
-        not_found = self._decide(objs, cfg["mode"], cfg["numbers"])
+        not_found = self._decide(objs, cfg["mode"], cfg["numbers"], cfg["labels"])
+        found_names = {str(o["label"]).lower() for o in objs}
+        missing_names = [x for x in cfg["labels"] if x not in found_names]
         base = str(source_value).rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0] or "image"
-        stem = f"{OUTPUT_FOLDER}/{run_tag}/{idx}_{base}"
+        # Every photo has its own folder; every new operation on it gets the next number (0, 1, 2 ...), a new photo starts at 0.
+        # The removed image and the numbered preview of one run share the number: 3_bench_removed.png + 3_bench_numbered.jpg
+        folder = f"{OUTPUT_FOLDER}/{base}"
+        picked: List[int] = []
+
+        def stem(kind: str) -> str:
+            if not picked:
+                picked.append(self._next_number(tenant_id, folder, base, cfg["claimed"]))
+            return f"{folder}/{picked[0]}_{base}_{kind}"
+
         out: Dict[str, Any] = {
             "image_width": w, "image_height": h, "objects": objs, "numbers_not_found": not_found,
             "result_path": None, "numbered_path": None, "note": None,
@@ -445,16 +784,19 @@ class ObjectRemovalRecipe(BaseRecipe):
             elif not removed:
                 out["note"] = "Nothing matched the selection, so nothing was removed."
             else:
-                mask = self._fill(h, w, [o["poly"] for o in removed], cfg["grow"])
-                keep_polys = [o["poly"] for o in objs if o["action"] == "kept" and o["poly"] is not None]
-                if keep_polys:
-                    mask[self._fill(h, w, keep_polys) > 0] = 0  # never paint over an object that stays
+                bleed = max(3, int(round(max(h, w) / (cfg["imgsz"] / 4.0))))  # size of one mask cell in photo pixels = how coarse the outlines are
+                mask = self._build_removal_mask(h, w, objs, cfg["grow"], img=img, bleed_px=bleed)  # overlap-aware: see _relation
                 result = self._inpaint(lama, img, mask, cfg["max_side"])
-                out["result_path"] = self._save_image(result, cfg["out_fmt"], tenant_id, f"{stem}_removed")
+                out["result_path"] = self._save_image(result, cfg["out_fmt"], tenant_id, stem("removed"))
         if cfg["mode"] == "number_objects" or cfg["save_preview"]:
-            out["numbered_path"] = self._save_image(self._draw_numbers(img, objs), "jpg", tenant_id, f"{stem}_numbered")
+            out["numbered_path"] = self._save_image(self._draw_numbers(img, objs), "jpg", tenant_id, stem("numbered"))
         if cfg["mode"] == "number_objects" and not objs:
             out["note"] = "No objects of the chosen classes were found."
+        if missing_names and cfg["mode"] != "number_objects":
+            msg = f"No '{', '.join(missing_names)}' was found in this photo."
+            if cfg["mode"] == "keep_selected" and not any(o["action"] == "kept" for o in objs):
+                msg += " Nothing is kept, so everything that was found is removed - check the name or lower the confidence threshold."
+            out["note"] = (out["note"] + " " + msg) if out["note"] else msg
         return out
 
     # ------------------------------------------------------------------ execution
@@ -477,8 +819,17 @@ class ObjectRemovalRecipe(BaseRecipe):
             "max_side": int(config.get("inpaint_max_side", 1024)),
             "out_fmt": config.get("output_image_format", "png"),
             "save_preview": bool(config.get("save_numbered_preview", False)),
+            "merge_dupes": bool(config.get("merge_duplicates", True)),
+            "labels": self._parse_labels(config.get("object_labels")),
+            "claimed": {},  # photo folder -> highest number handed out in THIS run
         }
-        classes = od.ObjectDetectionRecipe._parse_classes(config.get("classes", ["person"]))
+        if "classes" not in config and mode == "keep_selected" and cfg["labels"]:
+            raw_classes: Any = []  # 'keep bench' with no classes given: look for every class, so everything else can be removed
+        else:
+            raw_classes = config.get("classes", ["person"])
+        classes = od.ObjectDetectionRecipe._parse_classes(raw_classes)
+        if classes:
+            classes = classes + [x for x in cfg["labels"] if x.lower() not in [c.lower() for c in classes]]  # named objects must be detected
         run_tag = f"{model_name.rsplit('.', 1)[0]}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
 
         model = _new_model(model_name)  # one model for all images of this run

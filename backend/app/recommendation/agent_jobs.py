@@ -9,6 +9,9 @@ from typing import Any, Dict, Optional
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
 from backend.app.core.tenant_context import set_current_tenant_id, set_current_user_id
+from backend.app.recommendation.agent_audit_log import audit, reset_audit_job, set_audit_job
+from backend.app.recommendation.agent_summary_store import save_agent_summary
+from backend.app.recommendation.agent_telemetry import telemetry_run, track
 
 
 class AgentQueueFullError(Exception):
@@ -116,6 +119,15 @@ class AgentJobManager:
         # tenant/user here. The DB tenant guard and executors read it from there.
         set_current_tenant_id(tenant_id)
         set_current_user_id(user_id)
+        audit_token = set_audit_job(job_id)  # tags every audit line of this run with the job id
+        audit(
+            "run_started",
+            query=user_request,
+            dataset_id=dataset_id,
+            max_attempts=max_attempts,
+            target_column=requested_target,
+            task_type=requested_task_type,
+        )
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
@@ -123,24 +135,43 @@ class AgentJobManager:
                 job["started_at"] = datetime.now(timezone.utc).isoformat()
 
         try:
-            result = asyncio.run(
-                self._run_agent(
-                    dataset_path=dataset_path,
-                    dataset_id=dataset_id,
-                    user_request=user_request,
-                    max_attempts=max_attempts,
-                    requested_target=requested_target,
-                    requested_task_type=requested_task_type,
-                    tenant_id=tenant_id,
+            with telemetry_run():  # asyncio.run copies this context into the agent task
+                result = asyncio.run(
+                    self._run_agent(
+                        dataset_path=dataset_path,
+                        dataset_id=dataset_id,
+                        user_request=user_request,
+                        max_attempts=max_attempts,
+                        requested_target=requested_target,
+                        requested_task_type=requested_task_type,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        job_id=job_id,
+                    )
                 )
-            )
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job:
                     job["status"] = "SUCCESS"
                     job["result"] = result
+            audit(
+                "run_completed",
+                result_status=result.get("status"),
+                summary_id=result.get("summary_id"),
+                fingerprint=(result.get("plan_summary") or {}).get("fingerprint"),
+                llm={k: v for k, v in (result.get("llm") or {}).items() if k != "calls"},
+                latency_total_ms=(result.get("latency") or {}).get("total_ms"),
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+                result=result,
+            )
         except Exception as exc:
             logger.exception(f"Agent job {job_id} failed: {exc}")
+            audit(
+                "run_failed",
+                error=str(exc),
+                error_type=type(exc).__name__,
+                duration_ms=round((time.monotonic() - started) * 1000, 2),
+            )
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job:
@@ -149,6 +180,7 @@ class AgentJobManager:
         finally:
             set_current_tenant_id(None)
             set_current_user_id(None)
+            reset_audit_job(audit_token)
             with self._lock:
                 job = self._jobs.get(job_id)
                 if job:
@@ -166,12 +198,15 @@ class AgentJobManager:
         requested_target: Optional[str],
         requested_task_type: Optional[str],
         tenant_id: int,
+        user_id: Optional[str] = None,
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         from backend.app.infrastructure.storage.storage_manager import storage_manager
         from backend.app.recommendation.agent_graph import run_pipeline_agent
         from backend.app.recommendation.agent_service import build_dataset_context
 
-        dataframe = storage_manager.read_dataframe(dataset_path, tenant_id)
+        with track("read_dataframe"):
+            dataframe = storage_manager.read_dataframe(dataset_path, tenant_id)
         if not all(isinstance(column, str) for column in dataframe.columns):
             raise ValueError("The agent planner requires dataset column names to be strings.")
         if dataframe.empty or len(dataframe.columns) < 2:
@@ -181,7 +216,7 @@ class AgentJobManager:
         if requested_target and requested_target not in dataframe.columns:
             raise ValueError(f"Target column '{requested_target}' is not present in the dataset.")
 
-        return await run_pipeline_agent(
+        result = await run_pipeline_agent(
             dataset_id=dataset_id,
             dataframe=dataframe,
             dataset_context=build_dataset_context(dataframe),
@@ -190,6 +225,22 @@ class AgentJobManager:
             requested_target=requested_target,
             requested_task_type=requested_task_type,
         )
+        # Keep the run's query + summary in the database. A failed save returns None and
+        # never fails the job.
+        if user_id is not None:
+            result["summary_id"] = await save_agent_summary(
+                tenant_id=tenant_id,
+                user_id=str(user_id),
+                query=user_request,
+                result=result,
+                dataset_id=dataset_id,
+                source="run",
+                job_id=job_id,
+            )
+        else:
+            result["summary_id"] = None
+            audit("summary_skipped", reason="no user id for this job", source="run")
+        return result
 
     def _prune_history(self) -> None:
         terminal_jobs = sorted(

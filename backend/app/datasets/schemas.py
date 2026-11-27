@@ -92,10 +92,15 @@ class OzoneLandingSourcesResponse(BaseModel):
     view: Literal["sources"] = "sources"
     source: str = Field("bucket", description="Where the data lives: the Ozone bucket")
     scope: str = "landing"
-    total_sources: int
-    total_tables: int
-    total_files: int
-    truncated: bool = False
+    total_sources: int = Field(..., description="Data sources across ALL pages")
+    total_tables: int = Field(..., description="Tables in the sources on THIS page")
+    total_files: int = Field(..., description="Files in the sources on THIS page")
+    page: int = Field(1, description="Current page, starting at 1")
+    page_size: int = Field(100, description="Most sources per page (the `limit` query parameter)")
+    total_pages: int = Field(1, description="Number of pages at this page_size (at least 1)")
+    has_next: bool = Field(False, description="True when a later page exists")
+    has_prev: bool = Field(False, description="True when an earlier page exists")
+    truncated: bool = Field(False, description="True when a source on this page was too large to count completely")
     sources: List[OzoneSourceNode]
 
 
