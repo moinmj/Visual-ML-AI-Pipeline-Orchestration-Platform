@@ -2258,9 +2258,14 @@ async def preload_workflow_datasets(
     'dataset_id'), so the sub-process can be run and tested on its own with real data.
     load_workflow_inputs_data=False when preparing a sub-process for a parent: there the
     parent's table is used and loading the dataset would be wasted work.
+
+    Run on its own, a sub-process also gets its parameters' default values filled into
+    {{params.name}} (called from a parent, Add Workflow fills in the parent's values instead).
     """
     from backend.app.infrastructure.storage.storage_manager import storage_manager
-    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS, apply_parameter_defaults
+    if load_workflow_inputs_data:
+        apply_parameter_defaults(workflow)
     for node in workflow.nodes:
         cfg = dict(node.config or {})
         recipe = str(node.recipe_id or "").strip().lower()
