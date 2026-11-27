@@ -105,13 +105,20 @@ def test_parameters_are_typed_and_substituted_into_child_steps():
 @pytest.mark.parametrize("given, expected", [
     ({}, "parameter 'threshold' is required"),
     ({"threshold": "abc"}, "parameter 'threshold' should be integer"),
-    ({"threshold": 1, "colour": "red"}, "unknown parameter 'colour'"),
 ])
 def test_invalid_parameters_are_rejected(given, expected):
     with pytest.raises(ExecutionException, match=expected):
         _run(_child(PARAMS), pd.DataFrame({"v": [1]}), parameters=given)
     res = _run(_child(PARAMS), pd.DataFrame({"v": [1]}), parameters=given, propagate_errors=False)
     assert res["output_summary"]["status"] == "INVALID_PARAMETERS"
+
+
+def test_leftover_values_for_undeclared_parameters_are_ignored():
+    """Add Workflow no longer shows Parameters, so a stale value (e.g. key 'col_1') must not block the run."""
+    res = _run(_child(PARAMS), pd.DataFrame({"v": [1]}), parameters={"threshold": 1, "col_1": "2000"})
+    assert res["output_summary"]["status"] == "SUCCESS"
+    _, problems = resolve_parameters(PARAMS["parameters"], {"threshold": 1, "colour": "red"})
+    assert problems == ["unknown parameter 'colour' (declared: region, strict, threshold)"]
 
 
 def test_parameter_helpers():

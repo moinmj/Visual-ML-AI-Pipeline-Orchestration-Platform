@@ -2,8 +2,7 @@
 Workflow Inputs Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
 
 First step of a sub-process. When a parent workflow runs it through 'Add Workflow', this step
-receives the parent's table and passes it to the steps after it; it also declares the
-Parameters the parent can pass in.
+receives the parent's table and passes it to the steps after it.
 Run on its own, it uses the workflow's chosen dataset, so the sub-process can be built and
 tested with real data. (recipe_id stays 'workflow_start' so saved workflows keep working.)
 """
@@ -23,8 +22,8 @@ class WorkflowStartRecipe(BaseRecipe):
     group = "Ingestion & Orchestration"
     subgroup = "Control Flow & Reliability"
     description = (
-        "First step of a sub-process: receives the table from the parent workflow and the "
-        "Parameters it passes in. Run on its own, it uses the workflow's chosen dataset."
+        "First step of a sub-process: receives the table from the parent workflow. "
+        "Run on its own, it uses the workflow's chosen dataset."
     )
     input_types = []
     output_types = ["dataframe"]
@@ -41,8 +40,9 @@ class WorkflowStartRecipe(BaseRecipe):
     ]
 
     def get_schema(self) -> Dict[str, Any]:
-        # 'Expected Input Columns' (input_columns) was removed: column dropdowns come from the
-        # chosen dataset. Saved configs that still contain it are ignored.
+        # 'Expected Input Columns' (input_columns) and 'Parameters' were removed to keep sub-processes
+        # simple: column dropdowns come from the chosen dataset, and steps use plain values.
+        # Saved input_columns are ignored; saved parameters still work (see sub_workflows.py).
         return {
             "type": "object",
             "properties": {
@@ -52,28 +52,6 @@ class WorkflowStartRecipe(BaseRecipe):
                     "default": "Data this sub-process receives",
                     "description": "Notes for people using this sub-process: what data it expects.",
                     "input_type": "text"
-                },
-                "parameters": {
-                    "type": "array",
-                    "title": "Parameters",
-                    "default": [],
-                    "input_type": "table",
-                    "description": (
-                        "Values the calling 'Add Workflow' step passes in. Steps of this sub-process use them "
-                        "in any text setting as {{params.<name>}}."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "title": "Name", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
-                            "type": {"type": "string", "title": "Type", "default": "string",
-                                     "enum": ["string", "integer", "number", "boolean"]},
-                            "required": {"type": "boolean", "title": "Required", "default": False},
-                            "default": {"title": "Default value"},
-                            "description": {"type": "string", "title": "Description"},
-                        },
-                        "required": ["name"],
-                    },
                 },
                 "mock_record_count": {
                     "type": "integer",

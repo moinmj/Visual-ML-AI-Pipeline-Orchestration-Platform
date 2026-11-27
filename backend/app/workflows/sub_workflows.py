@@ -16,7 +16,8 @@ Versions: whenever a workflow with Workflow Inputs and Workflow Output steps is 
 added to workflow_versions. An Add Workflow node runs "latest" (the workflow as saved now) unless
 its workflow_version setting pins a version number.
 
-Parameters, declared on the child's Workflow Inputs step and checked by Add Workflow:
+Parameters (no longer shown in the step settings; workflows saved with them keep working),
+declared on the child's Workflow Inputs step and checked by Add Workflow:
   parameters: [{"name", "type", "required", "default", "description"}]   type: string|integer|number|boolean
 Child steps use a parameter as {{params.<name>}} in any text setting.
 """
@@ -303,10 +304,11 @@ def _coerce(value: Any, ptype: str) -> Any:
     return "" if value is None else str(value)
 
 
-def resolve_parameters(declared: Any, provided: Any) -> Tuple[Dict[str, Any], List[str]]:
+def resolve_parameters(declared: Any, provided: Any, ignore_unknown: bool = False) -> Tuple[Dict[str, Any], List[str]]:
     """
     Values for the child's parameters: the caller's values (Add Workflow 'parameters'),
     falling back to each declaration's default, converted to the declared type.
+    ignore_unknown=True skips values for parameters that aren't declared instead of reporting them.
     Returns (values, problems).
     """
     if isinstance(provided, str):
@@ -342,7 +344,7 @@ def resolve_parameters(declared: Any, provided: Any) -> Tuple[Dict[str, Any], Li
             values[name] = _coerce(raw, ptype)
         except (ValueError, TypeError):
             problems.append(f"parameter '{name}' should be {ptype}, got {raw!r}")
-    for extra in sorted(set(provided) - names):
+    for extra in ([] if ignore_unknown else sorted(set(provided) - names)):
         problems.append(
             f"unknown parameter '{extra}'"
             + (f" (declared: {', '.join(sorted(names))})" if names else " (the sub-workflow declares none)")

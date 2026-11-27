@@ -100,17 +100,6 @@ class AddWorkflowRecipe(BaseRecipe):
                         "running that version when the sub-workflow is edited later."
                     ),
                 },
-                "parameters": {
-                    "type": "object",
-                    "title": "Parameters",
-                    "default": {},
-                    "input_type": "key_value",
-                    "additionalProperties": True,
-                    "description": (
-                        "Values for the parameters the sub-workflow's Workflow Inputs step declares. "
-                        "Inside the sub-workflow they are used as {{params.<name>}}."
-                    ),
-                },
                 "workflow_name": {
                     "type": "string",
                     "title": "Workflow Title / Display Label",
@@ -387,8 +376,11 @@ class AddWorkflowRecipe(BaseRecipe):
         start_cfg = dict(start_nodes[0].config or {})
 
         # 'Expected Input Columns' (input_columns) was removed from Workflow Inputs; saved values are ignored.
-        # 5. Parameters: declared on Workflow Inputs, values from this node, used as {{params.name}}
-        params, param_problems = resolve_parameters(start_cfg.get("parameters"), config.get("parameters"))
+        # 5. Parameters (no longer shown in the settings; kept so workflows saved with them still work):
+        # declared on Workflow Inputs, values from this node, used as {{params.name}}. Values for
+        # parameters the sub-process doesn't declare are ignored, since there is no field to remove them.
+        params, param_problems = resolve_parameters(
+            start_cfg.get("parameters"), config.get("parameters"), ignore_unknown=True)
         if param_problems:
             err_msg = (
                 f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) parameters are not valid: "

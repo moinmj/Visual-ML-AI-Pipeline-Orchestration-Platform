@@ -21,7 +21,9 @@ def test_names_and_settings():
     assert (start.name, end.name) == ("Workflow Inputs", "Workflow Output")
     assert (start.recipe_id, end.recipe_id) == ("workflow_start", "workflow_end")   # saved workflows keep working
     props = start.get_schema()["properties"]
-    assert "input_columns" not in props and "parameters" in props
+    assert "input_columns" not in props and "parameters" not in props
+    from backend.app.recipes.flow_control.add_workflow import AddWorkflowRecipe
+    assert "parameters" not in AddWorkflowRecipe().get_schema()["properties"]
 
 
 def test_run_on_its_own_uses_the_chosen_dataset():
