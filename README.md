@@ -83,8 +83,8 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 **Sub-processes (Add Workflow)**
 - The parent's table is passed to the child's Workflow Inputs step; the table from its Workflow Output
   comes back as the node's output.
-- Workflow Inputs can declare **parameters** (passed by the caller, used in the child as
-  `{{params.name}}`). Run on its own, a sub-process uses the workflow's chosen dataset.
+- Sub-process steps use plain values; there is nothing to match between parent and child.
+  Run on its own, a sub-process uses the workflow's chosen dataset.
 - The child runs in an isolated context with its own timeout; loops (A → B → A) and nesting deeper
   than 5 levels are refused.
 - *Halt Pipeline on Sub-Workflow Error*: **on** stops the parent; **off** marks the node WARNING
