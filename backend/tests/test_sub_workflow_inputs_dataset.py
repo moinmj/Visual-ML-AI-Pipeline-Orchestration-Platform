@@ -91,3 +91,32 @@ def test_sub_process_prepared_for_a_parent_does_not_load_its_dataset():
 def test_run_by_id_graph_carries_the_dataset():
     wf = SimpleNamespace(nodes=[], edges=[], node_configs={}, dataset_id="abc")
     assert wf_router.db_workflow_to_graph(wf).dataset_id == "abc"
+
+
+def _param_graph(default="1500"):
+    return WorkflowGraph(nodes=[
+        WorkflowNode(id="s", recipe_id="workflow_start", config={"parameters": [
+            {"name": "min_living_area", "type": "integer", "default": default}]}),
+        WorkflowNode(id="f", recipe_id="row_filter", config={"conditions": [
+            {"column": "GrLivArea", "operator": ">=", "value": "{{params.min_living_area}}"}]}),
+        WorkflowNode(id="e", recipe_id="workflow_end", config={}),
+    ], edges=[])
+
+
+def test_run_on_its_own_fills_parameter_defaults():
+    g = _param_graph()
+    _preload(g)
+    assert g.nodes[1].config["conditions"][0]["value"] == 1500        # typed value, not the text '{{params...}}'
+    assert g.nodes[0].config["parameters"][0]["default"] == "1500"   # the declaration itself is untouched
+
+
+def test_sub_process_prepared_for_a_parent_keeps_references():
+    g = _param_graph()
+    _preload(g, load_workflow_inputs_data=False)                      # the parent's values are filled in later
+    assert g.nodes[1].config["conditions"][0]["value"] == "{{params.min_living_area}}"
+
+
+def test_parameter_without_default_is_left_as_written():
+    g = _param_graph(default="")
+    _preload(g)
+    assert g.nodes[1].config["conditions"][0]["value"] == "{{params.min_living_area}}"

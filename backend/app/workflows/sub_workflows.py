@@ -367,3 +367,23 @@ def substitute_params(value: Any, params: Dict[str, Any]) -> Any:
     if isinstance(value, list):
         return [substitute_params(v, params) for v in value]
     return value
+
+
+def apply_parameter_defaults(graph: Any) -> Dict[str, Any]:
+    """
+    For a sub-process run on its own (not called by a parent): fills {{params.name}} in every step
+    with the default values declared on its Workflow Inputs step, so the run behaves like a call
+    that passes no parameters. Without this the references stay as text (a Filter Rows compares
+    against '{{params.x}}' and silently keeps 0 rows). Returns the values used.
+    """
+    nodes = list(getattr(graph, "nodes", None) or [])
+    starts = [n for n in nodes if _recipe_of(n) in START_ANCHOR_IDS]
+    if len(starts) != 1:
+        return {}
+    values, _problems = resolve_parameters((starts[0].config or {}).get("parameters"), {})
+    values = {k: v for k, v in values.items() if v is not None}   # no default: leave the reference as written
+    if values:
+        for n in nodes:
+            if n is not starts[0] and n.config:
+                n.config = substitute_params(n.config, values)
+    return values
