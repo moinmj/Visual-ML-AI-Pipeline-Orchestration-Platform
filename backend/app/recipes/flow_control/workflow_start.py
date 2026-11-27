@@ -1,30 +1,30 @@
 """
-Workflow Start Anchor Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
+Workflow Inputs Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
 
-Acts as the entry boundary anchor for a sub-process workflow.
-When invoked inside a parent workflow via 'Add Workflow', it receives the upstream
-DataFrame from Point A and injects it into downstream sub-workflow nodes.
-When tested in isolation on the canvas, it generates realistic mock data.
+First step of a sub-process. When a parent workflow runs it through 'Add Workflow', this step
+receives the parent's table and passes it to the steps after it; it also declares the
+Parameters the parent can pass in.
+Run on its own, it uses the workflow's chosen dataset, so the sub-process can be built and
+tested with real data. (recipe_id stays 'workflow_start' so saved workflows keep working.)
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 import pandas as pd
 from datetime import datetime, timezone
 
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
-from backend.app.core.logging import logger
 
 
 class WorkflowStartRecipe(BaseRecipe):
     recipe_id = "workflow_start"
-    name = "Start Anchor"
-    version = "1.0.0"
+    name = "Workflow Inputs"
+    version = "1.1.0"
     category = "flow_control"
     group = "Ingestion & Orchestration"
     subgroup = "Control Flow & Reliability"
     description = (
-        "Entry anchor for a sub-process workflow. Captures data passed from the parent "
-        "pipeline (Point A); on its own it provides sample rows shaped like the Expected Input Columns."
+        "First step of a sub-process: receives the table from the parent workflow and the "
+        "Parameters it passes in. Run on its own, it uses the workflow's chosen dataset."
     )
     input_types = []
     output_types = ["dataframe"]
@@ -34,53 +34,24 @@ class WorkflowStartRecipe(BaseRecipe):
     outputs = [
         RecipePort(
             id="output",
-            label="Output Table",
+            label="Input Table",
             type="dataframe",
-            description="Dataset injected into the sub-process"
+            description="The parent workflow's table (or the chosen dataset when run on its own)"
         )
     ]
 
     def get_schema(self) -> Dict[str, Any]:
+        # 'Expected Input Columns' (input_columns) was removed: column dropdowns come from the
+        # chosen dataset. Saved configs that still contain it are ignored.
         return {
             "type": "object",
             "properties": {
                 "description": {
                     "type": "string",
-                    "title": "Anchor Description / Contract Notes",
-                    "default": "Sub-process input entry point",
-                    "description": "Notes describing expected columns and types from the caller.",
+                    "title": "Description",
+                    "default": "Data this sub-process receives",
+                    "description": "Notes for people using this sub-process: what data it expects.",
                     "input_type": "text"
-                },
-                "mock_record_count": {
-                    "type": "integer",
-                    "title": "Standalone Mock Record Count",
-                    "default": 5,
-                    "minimum": 1,
-                    "maximum": 500,
-                    "description": "Number of sample rows used when this sub-process runs on its own (not called by a parent).",
-                    "input_type": "number"
-                },
-                "input_columns": {
-                    "type": "array",
-                    "title": "Expected Input Columns",
-                    "default": [],
-                    "input_type": "table",
-                    "description": (
-                        "Columns the calling pipeline must provide. Checked before the sub-process runs; "
-                        "a missing required column or a wrong type stops it with a clear message. When the sub-process "
-                        "runs on its own, its sample rows have exactly these columns, so the steps after this anchor "
-                        "can be configured against them. Leave empty to accept any table."
-                    ),
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {"type": "string", "title": "Column"},
-                            "type": {"type": "string", "title": "Type", "default": "any",
-                                     "enum": ["any", "string", "integer", "number", "boolean", "datetime"]},
-                            "required": {"type": "boolean", "title": "Required", "default": True},
-                        },
-                        "required": ["name"],
-                    },
                 },
                 "parameters": {
                     "type": "array",
@@ -88,7 +59,7 @@ class WorkflowStartRecipe(BaseRecipe):
                     "default": [],
                     "input_type": "table",
                     "description": (
-                        "Values the calling 'Add Workflow' node passes in. Steps of this sub-process use them "
+                        "Values the calling 'Add Workflow' step passes in. Steps of this sub-process use them "
                         "in any text setting as {{params.<name>}}."
                     ),
                     "items": {
@@ -104,55 +75,63 @@ class WorkflowStartRecipe(BaseRecipe):
                         "required": ["name"],
                     },
                 },
+                "mock_record_count": {
+                    "type": "integer",
+                    "title": "Sample Rows (no dataset chosen)",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Rows of demo data used only when the sub-process runs on its own without a chosen dataset.",
+                    "input_type": "number"
+                },
             }
         }
 
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
         mock_count = int(config.get("mock_record_count", 5))
 
-        # Called by a parent through Add Workflow: always use the parent's table as-is,
-        # even when it has 0 rows (an empty result upstream must stay empty, never become
-        # sample data). Sample rows are only for running this sub-process on its own.
+        # Called by a parent through Add Workflow: always use the parent's table as-is, even with
+        # 0 rows (an empty result upstream must stay empty, never become other data).
         called_by_parent = isinstance(context, dict) and "sub_workflow_input" in context
         in_df = None
+        dataset_df = None
         if called_by_parent:
             val = context.get("sub_workflow_input")
             in_df = val if isinstance(val, pd.DataFrame) else pd.DataFrame()
         else:
-            if inputs:
+            # Run on its own: the chosen dataset, preloaded into this step's config
+            val = config.get("dataframe")
+            if isinstance(val, pd.DataFrame):
+                dataset_df = val
+            elif inputs:
                 for k in ("dataframe", "input"):
                     if isinstance(inputs.get(k), pd.DataFrame) and not inputs[k].empty:
-                        in_df = inputs[k]
+                        dataset_df = inputs[k]
                         break
-            if in_df is None and isinstance(context, dict):
+            if dataset_df is None and isinstance(context, dict):
                 for k in ("parent_dataframe", "dataframe"):
                     val = context.get(k)
                     if isinstance(val, pd.DataFrame) and not val.empty:
-                        in_df = val
+                        dataset_df = val
                         break
 
-        from backend.app.workflows.sub_workflows import contract_sample_frame
-        contract_df = None if in_df is not None else contract_sample_frame(config.get("input_columns"), mock_count)
-
-        mode = "INJECTED"
         if in_df is not None:
+            mode = "FROM_PARENT"
             out_df = in_df.copy()
             status_msg = (
-                f"Injected {len(out_df)} rows from parent pipeline (Point A)."
-                if len(out_df) else "Parent pipeline passed an empty table (0 rows); passing it on unchanged."
+                f"Received {len(out_df):,} rows from the parent workflow."
+                if len(out_df) else "The parent workflow passed an empty table (0 rows); passing it on unchanged."
             )
-        elif contract_df is not None:
-            # Running on its own with Expected Input Columns declared: sample rows with exactly
-            # those columns, so the steps after this can be configured against them.
-            mode = "STANDALONE_CONTRACT_SAMPLE"
-            out_df = contract_df
+        elif dataset_df is not None:
+            mode = "CHOSEN_DATASET"
+            out_df = dataset_df.copy()
             status_msg = (
-                f"Running on its own: {len(out_df)} sample rows with the {len(out_df.columns)} "
-                "Expected Input Columns. Called from a parent, the parent's table is used instead."
+                f"Running on its own with the chosen dataset ({len(out_df):,} rows). "
+                "Called from a parent workflow, the parent's table is used instead."
             )
         else:
-            # Standalone test fallback (no Expected Input Columns declared)
-            mode = "STANDALONE_MOCK"
+            # Run on its own with no dataset chosen: small demo table so the run still works
+            mode = "SAMPLE_DATA"
             out_df = pd.DataFrame([
                 {
                     "id": i,
@@ -164,12 +143,15 @@ class WorkflowStartRecipe(BaseRecipe):
                 }
                 for i in range(1, mock_count + 1)
             ])
-            status_msg = f"Running in standalone test mode with {len(out_df)} mock rows."
+            status_msg = (
+                f"No dataset chosen for this workflow, so {len(out_df)} rows of demo data were used. "
+                "Choose a dataset to test the sub-process with real data."
+            )
 
         return {
             "dataframe": out_df,
             "output_summary": {
-                "title": "Start Anchor (Sub-Process Entry)",
+                "title": "Workflow Inputs",
                 "status": mode,
                 "records": len(out_df),
                 "columns": list(out_df.columns),
@@ -181,4 +163,3 @@ class WorkflowStartRecipe(BaseRecipe):
                 "anchor_type": "start"
             }
         }
-

@@ -1,7 +1,7 @@
 """
 Unit and integration tests for Modular Sub-Workflow integration:
-- workflow_start (Start Anchor)
-- workflow_end (End Anchor)
+- workflow_start (Workflow Inputs)
+- workflow_end (Workflow Output)
 - add_workflow (Parent Caller Recipe)
 - GET /api/v1/workflows?sub_workflow_eligible=true filtering
 """
@@ -28,12 +28,12 @@ def test_sub_workflow_recipes_registered():
     add_r = recipe_registry.get("add_workflow")
 
     assert start_r is not None
-    assert start_r.name == "Start Anchor"
+    assert start_r.name == "Workflow Inputs"
     assert start_r.group == "Ingestion & Orchestration"
     assert start_r.subgroup == "Control Flow & Reliability"
 
     assert end_r is not None
-    assert end_r.name == "End Anchor"
+    assert end_r.name == "Workflow Output"
     assert end_r.group == "Ingestion & Orchestration"
     assert end_r.subgroup == "Control Flow & Reliability"
 
@@ -49,7 +49,7 @@ def test_sub_workflow_recipes_registered():
 
 
 def test_workflow_start_standalone_mock():
-    """Verify Start Anchor produces realistic mock data in standalone test mode."""
+    """Run on its own with no dataset chosen, Workflow Inputs produces demo rows."""
     recipe = WorkflowStartRecipe()
     res = recipe.execute(inputs={}, config={"mock_record_count": 7})
 
@@ -58,12 +58,12 @@ def test_workflow_start_standalone_mock():
     assert len(df) == 7
     assert "customer_id" in df.columns
     assert "amount" in df.columns
-    assert res["metrics"]["mode"] == "STANDALONE_MOCK"
+    assert res["metrics"]["mode"] == "SAMPLE_DATA"
     assert res["metrics"]["anchor_type"] == "start"
 
 
 def test_workflow_start_injected_from_parent():
-    """Verify Start Anchor emits data passed down from parent pipeline (Point A)."""
+    """Workflow Inputs emits the table passed down from the parent workflow."""
     recipe = WorkflowStartRecipe()
     parent_df = pd.DataFrame([
         {"id": 101, "sku": "A-1", "sales": 500},
@@ -74,17 +74,17 @@ def test_workflow_start_injected_from_parent():
     res_a = recipe.execute(inputs={"dataframe": parent_df}, config={})
     assert len(res_a["dataframe"]) == 2
     assert "sku" in res_a["dataframe"].columns
-    assert res_a["metrics"]["mode"] == "INJECTED"
+    assert res_a["metrics"]["mode"] == "CHOSEN_DATASET"   # a table on the input = run on its own
 
     # Case B: Passed via context
     res_b = recipe.execute(inputs={}, config={}, context={"sub_workflow_input": parent_df})
     assert len(res_b["dataframe"]) == 2
     assert "sku" in res_b["dataframe"].columns
-    assert res_b["metrics"]["mode"] == "INJECTED"
+    assert res_b["metrics"]["mode"] == "FROM_PARENT"
 
 
 def test_workflow_end_captures_output():
-    """Verify End Anchor captures final data into the result holder of the Add Workflow call."""
+    """Verify Workflow Output captures final data into the result holder of the Add Workflow call."""
     recipe = WorkflowEndRecipe()
     in_df = pd.DataFrame([
         {"id": 1, "cleaned_score": 95.0},
@@ -146,7 +146,7 @@ def test_add_workflow_missing_anchors():
     # Child workflow without end anchor
     bad_child = {
         "id": "wf_bad_1",
-        "name": "Missing End Anchor Process",
+        "name": "Missing Workflow Output Process",
         "nodes": [
             {"id": "node_start", "recipe_id": "workflow_start"},
             {"id": "node_filter", "recipe_id": "row_filter"},
@@ -166,7 +166,7 @@ def test_add_workflow_missing_anchors():
             config={"workflow_id": "wf_bad_1", "propagate_errors": True},
             context=ctx
         )
-    assert "has no End Anchor" in str(exc.value)
+    assert "has no Workflow Output step" in str(exc.value)
 
     # When propagate_errors=False
     res = recipe.execute(
@@ -180,7 +180,7 @@ def test_add_workflow_missing_anchors():
 def test_add_workflow_e2e_successful_handoff():
     """
     Simulate end-to-end execution of a parent pipeline calling a child sub-workflow.
-    Point A -> Add Workflow (Start Anchor -> Row Filter -> End Anchor) -> Point B.
+    previous step -> Add Workflow (Workflow Inputs -> Row Filter -> Workflow Output) -> next step.
     """
     recipe = AddWorkflowRecipe()
 
@@ -197,9 +197,9 @@ def test_add_workflow_e2e_successful_handoff():
         "id": "wf_filter_sales",
         "name": "Sales Filter Sub-Process",
         "nodes": [
-            {"id": "n_start", "recipe_id": "workflow_start", "label": "Start Anchor"},
+            {"id": "n_start", "recipe_id": "workflow_start", "label": "Workflow Inputs"},
             {"id": "n_filter", "recipe_id": "row_filter", "label": "Filter Sales"},
-            {"id": "n_end", "recipe_id": "workflow_end", "label": "End Anchor"},
+            {"id": "n_end", "recipe_id": "workflow_end", "label": "Workflow Output"},
         ],
         "edges": [
             {"source": "n_start", "target": "n_filter"},
@@ -232,7 +232,7 @@ def test_add_workflow_e2e_successful_handoff():
     assert res["output_summary"]["status"] == "SUCCESS"
     assert res["output_summary"]["input_records_received"] == 4
     assert res["output_summary"]["output_records_emitted"] == 2
-    assert "Handed 2 rows to Point B" in res["output_summary"]["message"]
+    assert "returned 2 rows to the parent workflow" in res["output_summary"]["message"]
 
 
 def test_add_workflow_failure_structured_warning():
@@ -317,14 +317,14 @@ def test_sub_workflow_eligibility_filter_logic():
     # Case 3: Has both anchors but unrun (None) -> False
     assert is_eligible(nodes_valid, None) is False
 
-    # Case 4: SUCCESS but missing End Anchor -> False
+    # Case 4: SUCCESS but missing Workflow Output -> False
     nodes_no_end = [
         {"id": "s1", "recipe_id": "workflow_start"},
         {"id": "c1", "recipe_id": "row_filter"},
     ]
     assert is_eligible(nodes_no_end, {"status": "SUCCESS"}) is False
 
-    # Case 5: SUCCESS but missing Start Anchor -> False
+    # Case 5: SUCCESS but missing Workflow Inputs -> False
     nodes_no_start = [
         {"id": "c1", "recipe_id": "row_filter"},
         {"id": "e1", "recipe_id": "workflow_end"},

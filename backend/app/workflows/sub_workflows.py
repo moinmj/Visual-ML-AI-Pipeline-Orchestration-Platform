@@ -12,13 +12,12 @@ Preparation, done in the API request before a run starts. For every Add Workflow
      reserved "__" keys below. Those keys are runtime-only: _storable_config() in the workflows
      router drops them, so they are never written to the workflow, its last execution or history.
 
-Versions: whenever a workflow with Start and End Anchors is saved with a changed graph, a row is
+Versions: whenever a workflow with Workflow Inputs and Workflow Output steps is saved with a changed graph, a row is
 added to workflow_versions. An Add Workflow node runs "latest" (the workflow as saved now) unless
 its workflow_version setting pins a version number.
 
-Contract and parameters, declared on the child's Start Anchor and checked by Add Workflow:
-  input_columns: [{"name", "type", "required"}]   type: any|string|integer|number|boolean|datetime
-  parameters:    [{"name", "type", "required", "default", "description"}]   type: string|integer|number|boolean
+Parameters, declared on the child's Workflow Inputs step and checked by Add Workflow:
+  parameters: [{"name", "type", "required", "default", "description"}]   type: string|integer|number|boolean
 Child steps use a parameter as {{params.<name>}} in any text setting.
 """
 
@@ -59,7 +58,7 @@ def _recipe_of(node: Any) -> str:
 
 
 def has_both_anchors(nodes: Any) -> bool:
-    """True when a saved node list contains a Start Anchor and an End Anchor."""
+    """True when a saved node list contains a Workflow Inputs and a Workflow Output step."""
     if not isinstance(nodes, list):
         return False
     recipes = {_recipe_of(n) for n in nodes}
@@ -218,7 +217,8 @@ async def load_sub_workflow_graph(
     graph.id = str(wf.id)
     graph.workflow_id = str(wf.id)
     graph.name = wf.name
-    await preload_workflow_datasets(workflow=graph, db=db, tenant_id=tenant_id)
+    # The parent's table feeds this sub-process's Workflow Inputs, so its own dataset isn't loaded
+    await preload_workflow_datasets(workflow=graph, db=db, tenant_id=tenant_id, load_workflow_inputs_data=False)
     await preload_workflow_credentials(workflow=graph, db=db, tenant_id=tenant_id)
     await preload_sub_workflows(graph, db, tenant_id, call_stack=list(call_stack) + [workflow_id])
     info = {
@@ -265,15 +265,7 @@ async def preload_sub_workflows(
         node.config = cfg
 
 
-# ── Input contract ─────────────────────────────────────────────────────────
-
-_TYPE_KINDS = {
-    "integer": "iu",
-    "number": "iuf",
-    "boolean": "b",
-    "datetime": "M",
-}
-
+# ── Parameters ─────────────────────────────────────────────────────────────
 
 def _as_list(value: Any) -> List[Dict[str, Any]]:
     if isinstance(value, str):
@@ -283,76 +275,6 @@ def _as_list(value: Any) -> List[Dict[str, Any]]:
             return []
     return [v for v in (value or []) if isinstance(v, dict)] if isinstance(value, list) else []
 
-
-def contract_columns(columns: Any) -> List[Tuple[str, str]]:
-    """(name, type) of every column declared in a Start Anchor's input_columns, in order, no duplicates."""
-    out: List[Tuple[str, str]] = []
-    seen = set()
-    for col in _as_list(columns):
-        name = str(col.get("name") or "").strip()
-        if name and name not in seen:
-            seen.add(name)
-            out.append((name, str(col.get("type") or "any").strip().lower() or "any"))
-    return out
-
-
-def contract_sample_frame(columns: Any, rows: int) -> Any:
-    """
-    Sample table shaped like a Start Anchor's input_columns, used when the sub-process runs on
-    its own (no parent). Lets the steps inside be configured and tested against the columns
-    the sub-process will really receive. None when no columns are declared.
-    """
-    import pandas as pd
-
-    cols = contract_columns(columns)
-    if not cols:
-        return None
-    rows = max(1, int(rows))
-    data: Dict[str, Any] = {}
-    for name, col_type in cols:
-        if col_type == "integer":
-            data[name] = [i * 1000 for i in range(1, rows + 1)]
-        elif col_type == "number":
-            data[name] = [round(i * 1000.5, 2) for i in range(1, rows + 1)]
-        elif col_type == "boolean":
-            data[name] = [i % 2 == 1 for i in range(1, rows + 1)]
-        elif col_type == "datetime":
-            data[name] = pd.date_range("2024-01-01", periods=rows, freq="D")
-        else:                                   # string / any
-            data[name] = [f"{name}_{i}" for i in range(1, rows + 1)]
-    return pd.DataFrame(data)
-
-
-def check_input_contract(df: Any, columns: Any) -> List[str]:
-    """Problems with the parent's table against the Start Anchor's input_columns ([] = fine)."""
-    import pandas as pd
-
-    problems: List[str] = []
-    for col in _as_list(columns):
-        name = str(col.get("name") or "").strip()
-        if not name:
-            continue
-        col_type = str(col.get("type") or "any").strip().lower()
-        required = col.get("required", True) not in (False, "false", "False", 0)
-        if name not in df.columns:
-            if required:
-                problems.append(f"missing column '{name}'")
-            continue
-        if col_type in ("any", "") or len(df) == 0:
-            continue
-        series = df[name]
-        if col_type == "string":
-            ok = pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)
-        elif col_type in _TYPE_KINDS:
-            ok = series.dtype.kind in _TYPE_KINDS[col_type]
-        else:
-            continue
-        if not ok:
-            problems.append(f"column '{name}' should be {col_type} but is {series.dtype}")
-    return problems
-
-
-# ── Parameters ─────────────────────────────────────────────────────────────
 
 _PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PARAM_REF = re.compile(r"\{\{\s*params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")

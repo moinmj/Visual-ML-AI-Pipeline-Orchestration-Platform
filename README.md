@@ -65,7 +65,7 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 | **Recipe** | One processing step (e.g. *Impute Missing Values*, *Train XGBoost*, *Salesforce Connector*). A `BaseRecipe` subclass with a JSON config schema (the frontend renders its form from it), typed input/output ports and a `to_code()` preview. |
 | **Workflow** | A DAG of nodes (recipe instances with their settings) and edges. Stored in `workflows`. |
 | **Execution** | One run of a workflow: per-node status, timings, logs, data snapshots and metrics. Stored in `workflow_executions` as an immutable snapshot of the graph that ran. |
-| **Sub-process** | A workflow with a **Start Anchor** and an **End Anchor** that other workflows call as a single step through the **Add Workflow** recipe. Each saved change creates a version in `workflow_versions`; callers run `latest` or pin a version. |
+| **Sub-process** | A workflow with a **Workflow Inputs** and a **Workflow Output** step that other workflows call as a single step through the **Add Workflow** recipe. Each saved change creates a version in `workflow_versions`; callers run `latest` or pin a version. |
 | **Tenant** | Every workflow, execution, version and dataset belongs to a tenant. A database-level guard (`infrastructure/database/tenant_guard.py`) adds the tenant filter to every ORM query, so other tenants' rows behave as if they don't exist. |
 | **Credential** | A saved connection secret (API key, OAuth token, password) in the `credentials` vault, referenced by nodes through `credential_id`. |
 
@@ -81,10 +81,10 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 - Each node's output can be previewed, downloaded as CSV or saved to Ozone.
 
 **Sub-processes (Add Workflow)**
-- The parent's table is passed to the child's Start Anchor; the End Anchor's table comes back as the
-  node's output.
-- The child's Start Anchor can declare **expected input columns** (checked before the run) and
-  **parameters** (passed by the caller, used in the child as `{{params.name}}`).
+- The parent's table is passed to the child's Workflow Inputs step; the table from its Workflow Output
+  comes back as the node's output.
+- Workflow Inputs can declare **parameters** (passed by the caller, used in the child as
+  `{{params.name}}`). Run on its own, a sub-process uses the workflow's chosen dataset.
 - The child runs in an isolated context with its own timeout; loops (A → B → A) and nesting deeper
   than 5 levels are refused.
 - *Halt Pipeline on Sub-Workflow Error*: **on** stops the parent; **off** marks the node WARNING
@@ -133,7 +133,7 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 | `ingestion` | 27 | CSV/Excel/JSON loaders, PostgreSQL/MySQL/MongoDB, BigQuery, Azure Data Lake, S3, CDC, SFTP, API endpoint |
 | `agents` | 18 | Document Q&A, chatbot endpoint, guardrails, conversational memory, cost-aware model router, agent hand-off |
 | `training` | 14 | XGBoost, LightGBM, CatBoost, random forest, linear models, AutoML tournament, Optuna tuner, ensemble stacker |
-| `flow_control` | 13 | Add Workflow, Start/End Anchor, IF/condition, loop/batch iterator, merge, delay, dead-letter queue |
+| `flow_control` | 13 | Add Workflow, Workflow Inputs/Output, IF/condition, loop/batch iterator, merge, delay, dead-letter queue |
 | `canvas` | 10 | Notes, groups, comment threads, charts, parameter sweep, pipeline diff, shareable snapshot |
 | `vision` | 8 | Image classifier, object detection, OCR, image embeddings, speech-to-text, text-to-speech |
 | `evaluation` | 7 | Model evaluator, SHAP/LIME explainability, A/B and Bayesian tests, champion/challenger, fairness audit |

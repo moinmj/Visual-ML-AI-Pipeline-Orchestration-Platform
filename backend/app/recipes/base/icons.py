@@ -1434,13 +1434,13 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "icon": "workflow-end",
         "svg": "workflow-end.svg",
         "color": "#EF4444",
-        "label": "Workflow End Anchor",
+        "label": "Workflow Output",
     },
     "workflow_start": {
         "icon": "workflow-start",
         "svg": "workflow-start.svg",
         "color": "#10B981",
-        "label": "Workflow Start Anchor",
+        "label": "Workflow Inputs",
     },
     "xgboost_trainer": {
         "icon": "xgboost",

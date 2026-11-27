@@ -1,7 +1,7 @@
 """
 Batch 3 of the sub-process fixes: with 'Halt Pipeline on Sub-Workflow Error' off, a failed
 sub-process is a WARNING and the steps after it are SKIPPED (other branches keep running);
-the End Anchor's no-op 'pass_through' option is gone.
+the Workflow Output's no-op 'pass_through' option is gone.
 """
 import pandas as pd
 
@@ -45,7 +45,7 @@ class _Step(_TestRecipe):
 recipe_registry.register(_Source())
 recipe_registry.register(_Step())
 
-BROKEN_CHILD = {  # End Anchor not connected to the Start Anchor
+BROKEN_CHILD = {  # Workflow Output not connected to Workflow Inputs
     "id": "wf_broken", "name": "Broken child", "edges": [],
     "nodes": [{"id": "s", "recipe_id": "workflow_start"}, {"id": "e", "recipe_id": "workflow_end"}],
 }
@@ -81,7 +81,7 @@ def test_failed_sub_process_is_warning_and_downstream_is_skipped():
     nodes = _statuses(result)
 
     assert nodes["sub"].status == "WARNING"
-    assert "not connected to its Start Anchor" in nodes["sub"].error_message
+    assert "not connected to its Workflow Inputs" in nodes["sub"].error_message
     assert nodes["after1"].status == "SKIPPED"
     assert nodes["after2"].status == "SKIPPED"                 # skipped transitively
     assert nodes["after2"].output_summary["skipped_because_of"] == "sub"

@@ -1,9 +1,9 @@
 """
-Workflow End Anchor Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
+Workflow Output Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
 
-Acts as the exit boundary anchor for a sub-process workflow.
-Captures the final dataset transformed by internal sub-process nodes and marks it as the
-official return value to be handed downstream to Point B in the parent workflow.
+Last step of a sub-process. Takes the final table produced by the steps before it and
+returns it to the parent workflow, whose next step receives it.
+(recipe_id stays 'workflow_end' so saved workflows keep working.)
 """
 
 from typing import Dict, Any, List, Optional
@@ -15,14 +15,13 @@ from backend.app.core.logging import logger
 
 class WorkflowEndRecipe(BaseRecipe):
     recipe_id = "workflow_end"
-    name = "End Anchor"
-    version = "1.0.0"
+    name = "Workflow Output"
+    version = "1.1.0"
     category = "flow_control"
     group = "Ingestion & Orchestration"
     subgroup = "Control Flow & Reliability"
     description = (
-        "Exit anchor for a sub-process workflow. Captures the final transformed dataset "
-        "and emits it downstream to Point B in the parent workflow."
+        "Last step of a sub-process: returns its final table to the parent workflow."
     )
     input_types = ["dataframe"]
     output_types = ["dataframe"]
@@ -41,9 +40,9 @@ class WorkflowEndRecipe(BaseRecipe):
     outputs = [
         RecipePort(
             id="output",
-            label="Final Table",
+            label="Output Table",
             type="dataframe",
-            description="Final dataset emitted to parent pipeline (Point B)"
+            description="Final table returned to the parent workflow"
         )
     ]
 
@@ -53,12 +52,12 @@ class WorkflowEndRecipe(BaseRecipe):
             "properties": {
                 "description": {
                     "type": "string",
-                    "title": "Anchor Description / Return Notes",
-                    "default": "Sub-process output exit point",
-                    "description": "Notes describing returned columns and guarantees to caller.",
+                    "title": "Description",
+                    "default": "Data this sub-process returns",
+                    "description": "Notes for people using this sub-process: what the returned table contains.",
                     "input_type": "text"
                 }
-                # 'pass_through' was removed: the End Anchor always hands its input to the parent
+                # 'pass_through' was removed: this step always hands its input to the parent
                 # unchanged, so the checkbox never did anything. Saved configs that still contain
                 # it are ignored.
             }
@@ -96,11 +95,11 @@ class WorkflowEndRecipe(BaseRecipe):
         return {
             "dataframe": out_df,
             "output_summary": {
-                "title": "End Anchor (Sub-Process Exit)",
+                "title": "Workflow Output",
                 "status": "COMPLETED",
                 "records": len(out_df),
                 "columns": list(out_df.columns),
-                "message": f"Successfully captured {len(out_df)} rows for parent pipeline (Point B)."
+                "message": f"Returned {len(out_df):,} rows to the parent workflow."
             },
             "metrics": {
                 "records_emitted": len(out_df),

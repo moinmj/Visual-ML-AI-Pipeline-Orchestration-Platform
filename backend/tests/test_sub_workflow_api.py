@@ -96,7 +96,7 @@ async def test_sub_process_listed_and_runs_inside_parent():
             summary = node["output_summary"]["output_summary"]
             assert summary["sub_workflow_id"] == child_id
             # Nothing upstream of the Add Workflow node: the child gets an empty table,
-            # never the Start Anchor's standalone sample rows
+            # never the Workflow Inputs demo rows
             assert summary["output_records_emitted"] == 0
 
             # Another tenant can neither list nor run it

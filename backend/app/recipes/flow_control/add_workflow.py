@@ -1,10 +1,9 @@
 """
 Add Workflow Recipe (Ingestion & Orchestration -> Control Flow & Reliability).
 
-Executes another modular workflow (which has both Start and End anchor nodes) as an
-encapsulated single step on the visual canvas between Point A and Point B.
-Passes upstream Point A DataFrame into the child workflow's Start Anchor,
-runs the internal steps, and emits the child End Anchor's dataset to Point B.
+Runs another workflow (a sub-process with a Workflow Inputs and a Workflow Output step) as a
+single step on the canvas. The table from the previous step goes into the sub-process's
+Workflow Inputs, its steps run, and the table from its Workflow Output goes to the next step.
 """
 
 from typing import Dict, Any, List, Optional
@@ -46,8 +45,8 @@ class AddWorkflowRecipe(BaseRecipe):
     group = "Ingestion & Orchestration"
     subgroup = "Control Flow & Reliability"
     description = (
-        "Integrates and executes another workflow (containing Start and End anchors) "
-        "as a single step between upstream Point A and downstream Point B."
+        "Runs another workflow (a sub-process with Workflow Inputs and Workflow Output steps) "
+        "as a single step, between the step before it and the step after it."
     )
     input_types = ["dataframe"]
     output_types = ["dataframe"]
@@ -59,7 +58,7 @@ class AddWorkflowRecipe(BaseRecipe):
             type="dataframe",
             required=False,
             max_connections=1,
-            description="Dataset from upstream Point A to feed into child workflow Start Anchor",
+            description="Table from the previous step, passed to the sub-process's Workflow Inputs",
         )
     ]
 
@@ -68,7 +67,7 @@ class AddWorkflowRecipe(BaseRecipe):
             id="output",
             label="Output Table",
             type="dataframe",
-            description="Transformed dataset emitted by child workflow End Anchor to Point B",
+            description="Table returned by the sub-process's Workflow Output",
         ),
         RecipePort(
             id="metrics",
@@ -87,7 +86,7 @@ class AddWorkflowRecipe(BaseRecipe):
                     "title": "Select Sub-Workflow",
                     "input_type": "select",
                     "endpoint": "/api/v1/workflows?sub_workflow_eligible=true",
-                    "description": "Select an eligible workflow (must contain Start & End anchors and have succeeded).",
+                    "description": "A workflow appears here once it has a Workflow Inputs and a Workflow Output step and has run successfully at least once.",
                 },
                 "workflow_version": {
                     "type": "string",
@@ -108,7 +107,7 @@ class AddWorkflowRecipe(BaseRecipe):
                     "input_type": "key_value",
                     "additionalProperties": True,
                     "description": (
-                        "Values for the parameters the sub-workflow's Start Anchor declares. "
+                        "Values for the parameters the sub-workflow's Workflow Inputs step declares. "
                         "Inside the sub-workflow they are used as {{params.<name>}}."
                     ),
                 },
@@ -263,15 +262,15 @@ class AddWorkflowRecipe(BaseRecipe):
     def _anchor_structure_error(child_graph: Any, start_nodes: List[Any], end_nodes: List[Any]) -> Optional[str]:
         """Why the child can't be used as a sub-process, or None when its anchors are valid."""
         if not start_nodes and not end_nodes:
-            return "has no Start Anchor and no End Anchor."
+            return "has no Workflow Inputs step and no Workflow Output step."
         if not start_nodes:
-            return "has no Start Anchor."
+            return "has no Workflow Inputs step."
         if not end_nodes:
-            return "has no End Anchor."
+            return "has no Workflow Output step."
         if len(start_nodes) > 1:
-            return f"has {len(start_nodes)} Start Anchors ({', '.join(n.id for n in start_nodes)}); keep one."
+            return f"has {len(start_nodes)} Workflow Inputs steps ({', '.join(n.id for n in start_nodes)}); keep one."
         if len(end_nodes) > 1:
-            return f"has {len(end_nodes)} End Anchors ({', '.join(n.id for n in end_nodes)}); keep one."
+            return f"has {len(end_nodes)} Workflow Output steps ({', '.join(n.id for n in end_nodes)}); keep one."
 
         downstream: Dict[str, List[str]] = {}
         for e in getattr(child_graph, "edges", None) or []:
@@ -284,7 +283,7 @@ class AddWorkflowRecipe(BaseRecipe):
                     seen.add(nxt)
                     queue.append(nxt)
         if end_id not in seen:
-            return f"has its End Anchor ('{end_id}') not connected to its Start Anchor ('{start_id}')."
+            return f"has its Workflow Output ('{end_id}') not connected to its Workflow Inputs ('{start_id}')."
         return None
 
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
@@ -294,7 +293,7 @@ class AddWorkflowRecipe(BaseRecipe):
         propagate_errors = bool(config.get("propagate_errors", True))
         timeout_seconds = max(1, min(int(config.get("timeout_seconds", 300)), 3600))
 
-        # 1. Grab Point A input DataFrame
+        # 1. Table from the previous step
         in_df = None
         if inputs:
             for k in ("dataframe", "input"):
@@ -328,7 +327,7 @@ class AddWorkflowRecipe(BaseRecipe):
         # credentials and datasets preloaded); see backend/app/workflows/sub_workflows.py.
         from backend.app.workflows.sub_workflows import (
             SUB_WORKFLOW_DEFINITION_KEY, SUB_WORKFLOW_ERROR_KEY, SUB_WORKFLOW_VERSION_INFO_KEY,
-            check_input_contract, parse_version, resolve_parameters, substitute_params,
+            parse_version, resolve_parameters, substitute_params,
         )
         child_graph = None
         prepare_error = config.get(SUB_WORKFLOW_ERROR_KEY)
@@ -363,7 +362,7 @@ class AddWorkflowRecipe(BaseRecipe):
         actual_name = getattr(child_graph, "name", None) or workflow_name
         child_nodes = list(getattr(child_graph, "nodes", None) or [])
 
-        # 4. Verify Start and End Anchors exist
+        # 4. Verify the Workflow Inputs and Workflow Output steps
         start_aliases = {"workflow_start", "start_anchor", "sub_process_start", "workflow_input"}
         end_aliases = {"workflow_end", "end_anchor", "sub_process_end", "workflow_output"}
         start_nodes = [n for n in child_nodes if str(n.recipe_id).strip().lower() in start_aliases]
@@ -373,8 +372,8 @@ class AddWorkflowRecipe(BaseRecipe):
         if anchor_error:
             err_msg = (
                 f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) {anchor_error} "
-                "Workflows used through 'Add Workflow' need exactly one Start Anchor and one End Anchor, "
-                "with the End Anchor connected (directly or through other steps) to the Start Anchor."
+                "Workflows used through 'Add Workflow' need exactly one Workflow Inputs and one Workflow Output step, "
+                "with Workflow Output connected (directly or through other steps) to Workflow Inputs."
             )
             logger.error(err_msg)
             if propagate_errors:
@@ -387,23 +386,8 @@ class AddWorkflowRecipe(BaseRecipe):
         version_info = dict(config.get(SUB_WORKFLOW_VERSION_INFO_KEY) or {"version": "latest"})
         start_cfg = dict(start_nodes[0].config or {})
 
-        # 5a. Input contract declared on the Start Anchor ('Expected Input Columns')
-        contract_problems = check_input_contract(in_df, start_cfg.get("input_columns"))
-        if contract_problems:
-            err_msg = (
-                f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) can't use the incoming table: "
-                + "; ".join(contract_problems) + "."
-            )
-            logger.error(err_msg)
-            if propagate_errors:
-                raise ExecutionException(err_msg)
-            return self._soft_failure(
-                "CONTRACT_MISMATCH", err_msg, f"Sub-Workflow: {actual_name}", in_df,
-                metrics={"sub_workflow_id": workflow_id, "duration_ms": round((time.time() - t0) * 1000, 2)},
-                summary={"problems": contract_problems},
-            )
-
-        # 5b. Parameters: declared on the Start Anchor, values from this node, used as {{params.name}}
+        # 'Expected Input Columns' (input_columns) was removed from Workflow Inputs; saved values are ignored.
+        # 5. Parameters: declared on Workflow Inputs, values from this node, used as {{params.name}}
         params, param_problems = resolve_parameters(start_cfg.get("parameters"), config.get("parameters"))
         if param_problems:
             err_msg = (
@@ -424,19 +408,19 @@ class AddWorkflowRecipe(BaseRecipe):
                 for n in child_nodes
             ]})
 
-        # 5c. Child context: only what the sub-process needs. Nothing else of the parent's run
+        # 5b. Child context: only what the sub-process needs. Nothing else of the parent's run
         # (its model, target column, scaler, current table, ...) leaks into the child.
         parent_ctx = context if isinstance(context, dict) else {}
         parent_exec_id = re.sub(r"[^A-Za-z0-9_-]", "", str(parent_ctx.get("execution_id") or "run"))[:40] or "run"
         sub_exec_id = f"{parent_exec_id}_sub_{uuid.uuid4().hex[:12]}"   # unique per call, even within one second
-        result_holder: Dict[str, Any] = {}                              # filled by this run's End Anchor only
+        result_holder: Dict[str, Any] = {}                              # filled by this run's Workflow Output only
         cancel = _LinkedCancel(parent_ctx.get("_cancel_event"))
 
         child_context: Dict[str, Any] = {
             k: parent_ctx[k] for k in ("session_id", "auth_session_id", "_cached_sub_workflows") if k in parent_ctx
         }
         child_context.update({
-            "sub_workflow_input": in_df.copy(),             # only the Start Anchor reads this
+            "sub_workflow_input": in_df.copy(),             # only Workflow Inputs reads this
             "sub_workflow_params": dict(params),
             "_sub_workflow_stack": call_stack + [workflow_id],
             "_sub_workflow_result": result_holder,
@@ -456,7 +440,7 @@ class AddWorkflowRecipe(BaseRecipe):
                 DAGExecutor.execute_workflow,
                 execution_id=sub_exec_id,
                 workflow=child_graph,
-                initial_df=None,            # the parent's table goes to the Start Anchor only
+                initial_df=None,            # the parent's table goes to Workflow Inputs only
                 context=child_context,
                 include_node_outputs=False,
             )
@@ -531,12 +515,12 @@ class AddWorkflowRecipe(BaseRecipe):
                          "sub_steps": sub_steps, **version_info},
             )
 
-        # 8. Final table, handed over by this run's End Anchor (same DataFrame, dtypes intact)
+        # 8. Final table, handed over by this run's Workflow Output (same DataFrame, dtypes intact)
         out_df = result_holder.get("dataframe")
         if not isinstance(out_df, pd.DataFrame):
             err_msg = (
-                f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) finished but its End Anchor produced no output. "
-                "Check that the End Anchor is connected to the steps before it."
+                f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) finished but its Workflow Output produced no table. "
+                "Check that Workflow Output is connected to the steps before it."
             )
             logger.error(err_msg)
             if propagate_errors:
@@ -564,7 +548,7 @@ class AddWorkflowRecipe(BaseRecipe):
             "total_sub_steps_executed": total_sub_nodes,
             "sub_steps": sub_steps,
             "duration_ms": elapsed_ms,
-            "message": f"Successfully executed '{actual_name}' ({total_sub_nodes} steps). Handed {len(out_df)} rows to Point B.",
+            "message": f"Ran '{actual_name}' ({total_sub_nodes} steps) and returned {len(out_df):,} rows to the parent workflow.",
         }
 
         telemetry = {

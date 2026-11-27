@@ -31,7 +31,7 @@ class Workflow(Base):
     is_active = Column(Boolean, nullable=False, default=True)
     deleted_at = Column(DateTime(timezone=True), nullable=True)
 
-    # True when the graph has both a Start and an End Anchor, i.e. it can be used through
+    # True when the graph has both a Workflow Inputs and a Workflow Output step, i.e. it can be used through
     # "Add Workflow". Set on every save (see workflows/sub_workflows.py); NULL = not yet computed.
     is_sub_workflow = Column(Boolean, nullable=True, index=True)
 
@@ -42,7 +42,7 @@ class Workflow(Base):
 class WorkflowVersion(Base):
     """
     Saved definition of a sub-process workflow. A new version is written whenever a workflow
-    with Start and End Anchors is saved with a changed graph, so an "Add Workflow" node can pin
+    with Workflow Inputs and Workflow Output steps is saved with a changed graph, so an "Add Workflow" node can pin
     a version and keep running it after the sub-process is edited.
     """
     __tablename__ = "workflow_versions"
