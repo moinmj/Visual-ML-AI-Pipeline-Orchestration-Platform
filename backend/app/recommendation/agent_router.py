@@ -1,6 +1,8 @@
-from typing import Annotated, Any, Dict, Literal, Optional
+import time
+from datetime import datetime
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,9 +10,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.security import TokenData, get_current_user
 from backend.app.infrastructure.database.session import get_db
 from backend.app.datasets.service import dataset_service
+from backend.app.recommendation import agent_summary_store as summary_store
+from backend.app.recommendation.agent_audit_log import audit
 from backend.app.recommendation.agent_jobs import (
     AgentQueueFullError,
     agent_job_manager,
+)
+from backend.app.recommendation.agent_replay import (
+    AgentReplayError,
+    ReplayMode,
+    replay_agent_plan,
 )
 from backend.app.recommendation.agent_service import (
     AgentCapacityError,
@@ -42,6 +51,49 @@ class AgentRunRequest(AgentPlanRequest):
     max_attempts: int = Field(5, ge=1, le=5)
 
 
+class AgentReplayRequest(BaseModel):
+    dataset_id: Optional[str] = Field(
+        None,
+        min_length=1,
+        description="Dataset to apply the saved pipeline to. Defaults to the dataset it was saved for.",
+    )
+    mode: ReplayMode = Field(
+        "auto",
+        description="auto: ask the LLM, verify, fall back to an exact rebuild; "
+        "llm: LLM only (error if not exact); direct: rebuild without the LLM.",
+    )
+
+
+class AgentSummaryOut(BaseModel):
+    id: int
+    query: str
+    summary: str
+    dataset_id: Optional[str] = None
+    source: Literal["plan", "run"]
+    fingerprint: Optional[str] = None
+    job_id: Optional[str] = None
+    created_at: datetime
+
+
+class AgentSummaryList(BaseModel):
+    items: List[AgentSummaryOut]
+    total: int
+    limit: int
+    offset: int
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.monotonic() - started) * 1000, 2)
+
+
+def _http_code_for(exc: AgentPlanningError) -> int:
+    if isinstance(exc, AgentCapacityError):
+        return status.HTTP_429_TOO_MANY_REQUESTS
+    if isinstance(exc, AgentConfigurationError):
+        return status.HTTP_503_SERVICE_UNAVAILABLE
+    return status.HTTP_502_BAD_GATEWAY
+
+
 async def _load_agent_dataset(dataset_id: str, db: AsyncSession, tenant_id: int):
     dataset = await dataset_service.get_dataset(db, dataset_id, tenant_id)
     try:
@@ -71,6 +123,24 @@ async def _load_agent_dataset(dataset_id: str, db: AsyncSession, tenant_id: int)
     return dataframe
 
 
+async def _load_dataset_context(dataset_id: str, db: AsyncSession, tenant_id: int) -> Dict[str, Any]:
+    """Dataset profile for the planner: from the stored profile, else from the data itself."""
+    dataset = await dataset_service.get_dataset(db, dataset_id, tenant_id)
+    dataset_context = await run_in_threadpool(
+        build_dataset_context_from_profile,
+        dataset.profile or {},
+    )
+    if not dataset_context["columns"]:
+        dataframe = await _load_agent_dataset(dataset_id, db, tenant_id)
+        dataset_context = await run_in_threadpool(build_dataset_context, dataframe)
+    if not all(isinstance(column, str) for column in dataset_context["columns"]):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="The agent planner requires dataset column names to be strings.",
+        )
+    return dataset_context
+
+
 @router.post("/plan", response_model=Dict[str, Any])
 async def plan_pipeline_with_agent(
     payload: AgentPlanRequest,
@@ -78,19 +148,15 @@ async def plan_pipeline_with_agent(
     db: AsyncSession = Depends(get_db),
 ):
     """Create a reviewable supervised workflow using registered recipes."""
-    dataset = await dataset_service.get_dataset(db, payload.dataset_id, user.tenant_id)
-    dataset_context = await run_in_threadpool(
-        build_dataset_context_from_profile,
-        dataset.profile or {},
+    started = time.monotonic()
+    audit(
+        "plan_requested",
+        query=payload.request,
+        dataset_id=payload.dataset_id,
+        target_column=payload.target_column,
+        task_type=payload.task_type,
     )
-    if not dataset_context["columns"]:
-        dataframe = await _load_agent_dataset(payload.dataset_id, db, user.tenant_id)
-        dataset_context = await run_in_threadpool(build_dataset_context, dataframe)
-    if not all(isinstance(column, str) for column in dataset_context["columns"]):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="The agent planner requires dataset column names to be strings.",
-        )
+    dataset_context = await _load_dataset_context(payload.dataset_id, db, user.tenant_id)
     if payload.target_column and payload.target_column not in dataset_context["columns"]:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -98,7 +164,7 @@ async def plan_pipeline_with_agent(
         )
 
     try:
-        return await create_agent_plan(
+        plan = await create_agent_plan(
             dataset_id=payload.dataset_id,
             dataset_context=dataset_context,
             user_request=payload.request,
@@ -106,13 +172,35 @@ async def plan_pipeline_with_agent(
             requested_task_type=payload.task_type,
         )
     except AgentPlanningError as exc:
-        if isinstance(exc, AgentCapacityError):
-            code = status.HTTP_429_TOO_MANY_REQUESTS
-        elif isinstance(exc, AgentConfigurationError):
-            code = status.HTTP_503_SERVICE_UNAVAILABLE
-        else:
-            code = status.HTTP_502_BAD_GATEWAY
+        code = _http_code_for(exc)
+        audit("plan_failed", error=str(exc), http_status=code, duration_ms=_elapsed_ms(started))
         raise HTTPException(status_code=code, detail=str(exc)) from exc
+    except Exception as exc:
+        audit(
+            "plan_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            http_status=500,
+            duration_ms=_elapsed_ms(started),
+        )
+        raise
+
+    plan["summary_id"] = await summary_store.save_agent_summary(
+        tenant_id=user.tenant_id,
+        user_id=str(user.sub),
+        query=payload.request,
+        result=plan,
+        dataset_id=payload.dataset_id,
+        source="plan",
+    )
+    audit(
+        "plan_completed",
+        status=plan.get("status"),
+        summary_id=plan["summary_id"],
+        duration_ms=_elapsed_ms(started),
+        result=plan,
+    )
+    return plan
 
 
 @router.post("/run", response_model=Dict[str, Any], status_code=status.HTTP_202_ACCEPTED)
@@ -123,6 +211,7 @@ async def run_pipeline_with_agent(
 ):
     """Queue an autonomous supervised-model search and return without waiting for training."""
     if not agent_provider_available():
+        audit("run_rejected", reason="no_provider", query=payload.request, dataset_id=payload.dataset_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="No recommendation-agent provider is configured. Set OPENAI_API_KEY or GROQ_API_KEY.",
@@ -140,12 +229,22 @@ async def run_pipeline_with_agent(
             user_id=user.sub,
         )
     except AgentQueueFullError as exc:
+        audit("run_rejected", reason="queue_full", query=payload.request, dataset_id=payload.dataset_id)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(exc),
             headers={"Retry-After": "5"},
         ) from exc
 
+    audit(
+        "run_queued",
+        job_id=job_id,
+        query=payload.request,
+        dataset_id=payload.dataset_id,
+        max_attempts=payload.max_attempts,
+        target_column=payload.target_column,
+        task_type=payload.task_type,
+    )
     return {
         "job_id": job_id,
         "status": "PENDING",
@@ -163,3 +262,106 @@ async def get_agent_job(job_id: str, user: CurrentUser):
             detail=f"Agent job '{job_id}' was not found or has expired.",
         )
     return job
+
+
+@router.get("/summaries", response_model=AgentSummaryList)
+async def list_agent_summaries(
+    user: CurrentUser,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    source: Optional[Literal["plan", "run"]] = Query(None, description="Only plans or only runs"),
+):
+    """The signed-in user's saved queries and plan summaries, newest first."""
+    try:
+        items, total = await summary_store.list_agent_summaries(
+            tenant_id=user.tenant_id,
+            user_id=str(user.sub),
+            limit=limit,
+            offset=offset,
+            source=source,
+        )
+    except summary_store.AgentSummaryStoreError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/summaries/{summary_id}", response_model=AgentSummaryOut)
+async def get_agent_summary(summary_id: int, user: CurrentUser):
+    """One saved summary. Returns 404 for anything that is not the caller's own."""
+    try:
+        item = await summary_store.get_agent_summary(
+            tenant_id=user.tenant_id,
+            user_id=str(user.sub),
+            summary_id=summary_id,
+        )
+    except summary_store.AgentSummaryStoreError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent summary '{summary_id}' was not found.",
+        )
+    return item
+
+
+@router.post("/summaries/{summary_id}/replay", response_model=Dict[str, Any])
+async def replay_agent_summary(
+    summary_id: int,
+    payload: AgentReplayRequest,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Recreate the workflow from one of the caller's saved summaries (reviewable, not executed)."""
+    started = time.monotonic()
+    audit("replay_requested", summary_id=summary_id, mode=payload.mode, dataset_id=payload.dataset_id)
+    try:
+        item = await summary_store.get_agent_summary(
+            tenant_id=user.tenant_id,
+            user_id=str(user.sub),
+            summary_id=summary_id,
+        )
+    except summary_store.AgentSummaryStoreError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Agent summary '{summary_id}' was not found.",
+        )
+
+    dataset_id = payload.dataset_id or item["dataset_id"]
+    if not dataset_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="This summary has no saved dataset; send dataset_id in the request body.",
+        )
+    dataset_context = await _load_dataset_context(dataset_id, db, user.tenant_id)
+
+    try:
+        result = await replay_agent_plan(
+            summary_id=summary_id,
+            summary_text=item["summary"],
+            expected_fingerprint=item["fingerprint"],
+            dataset_id=dataset_id,
+            dataset_context=dataset_context,
+            user_request=item["query"],
+            mode=payload.mode,
+        )
+    except AgentReplayError as exc:
+        code = status.HTTP_422_UNPROCESSABLE_ENTITY
+        audit("replay_failed", summary_id=summary_id, error=str(exc), http_status=code, duration_ms=_elapsed_ms(started))
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    except AgentPlanningError as exc:
+        code = _http_code_for(exc)
+        audit("replay_failed", summary_id=summary_id, error=str(exc), http_status=code, duration_ms=_elapsed_ms(started))
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    audit(
+        "replay_completed",
+        summary_id=summary_id,
+        mode_used=result["replay"]["mode_used"],
+        verified=result["replay"]["verified"],
+        fallback_reason=result["replay"]["fallback_reason"],
+        duration_ms=_elapsed_ms(started),
+        result=result,
+    )
+    return result

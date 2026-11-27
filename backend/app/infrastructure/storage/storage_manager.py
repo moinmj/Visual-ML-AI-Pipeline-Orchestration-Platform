@@ -211,10 +211,15 @@ class StorageManager:
             meta=meta,
         )
 
-    def list_landing_sources(self, tenant_id: int, meta: Optional[dict] = None):
-        """Data source folders under landing/db/t<tenant_id>/ with table/file counts (no file list)."""
+    def list_landing_sources(self, tenant_id: int, meta: Optional[dict] = None, page: int = 1, page_size: int = 100):
+        """One page of data source folders under landing/db/t<tenant_id>/ with table/file counts (no file list)."""
         from backend.app.infrastructure.storage.ozone_client import list_landing_sources
-        return list_landing_sources(tenant_id=tenant_id, meta=meta)
+        return list_landing_sources(tenant_id=tenant_id, meta=meta, page=page, page_size=page_size)
+
+    def list_landing_source_names(self, tenant_id: int):
+        """Every data source folder name under landing/db/t<tenant_id>/ (names only, cheap)."""
+        from backend.app.infrastructure.storage.ozone_client import list_landing_source_names
+        return list_landing_source_names(tenant_id=tenant_id)
 
 
 storage_manager = StorageManager()

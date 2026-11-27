@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
@@ -20,9 +21,11 @@ from backend.app.recommendation.agent_service import (
     _recipe_parameters,
     build_agent_tools,
     build_agent_workflow,
+    build_plan_summary,
     create_agent_plan,
     _request_agent_tools,
 )
+from backend.app.recommendation.agent_telemetry import telemetry_run, timed, track
 
 
 def _candidate_fingerprint(workflow: WorkflowGraph) -> str:
@@ -46,6 +49,7 @@ def _numeric_metrics(metrics: Optional[Dict[str, Any]]) -> Dict[str, float]:
     }
 
 
+@timed
 def _review_tools(
     column_names: List[str],
     task_type: str,
@@ -89,6 +93,7 @@ def _review_tools(
     return tools, available_recipe_tools
 
 
+@timed
 async def _review_attempt(
     *,
     dataset_context: Dict[str, Any],
@@ -220,6 +225,7 @@ async def _review_attempt(
 MLFLOW_LOCAL_URI = "sqlite:///./data/mlflow.db"
 
 
+@timed
 async def _save_accepted_model(
     execution_id: str,
     metrics: Dict[str, float],
@@ -281,6 +287,7 @@ class PipelineAgentState(TypedDict, total=False):
     final_result: Dict[str, Any]
 
 
+@timed
 async def _plan_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     plan = await create_agent_plan(
         dataset_id=state["dataset_id"],
@@ -350,17 +357,21 @@ def _candidate_score(
     return None, None, None
 
 
+@timed
 async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     workflow = WorkflowGraph(**state["workflow"])
     execution_id = str(uuid.uuid4())
-    result = await run_in_threadpool(
-        DAGExecutor.execute_workflow,
-        execution_id=execution_id,
-        workflow=workflow,
-        initial_df=state["dataframe"],
-        context={"target_column": state["target_column"]},
-        include_node_outputs=False,
-    )
+    exec_started = time.perf_counter()
+    with track("execute_workflow"):
+        result = await run_in_threadpool(
+            DAGExecutor.execute_workflow,
+            execution_id=execution_id,
+            workflow=workflow,
+            initial_df=state["dataframe"],
+            context={"target_column": state["target_column"]},
+            include_node_outputs=False,
+        )
+    exec_ms = round((time.perf_counter() - exec_started) * 1000, 2)
     metrics = _numeric_metrics(result.final_metrics)
     recipes = [node.recipe_id for node in workflow.nodes]
     failed_recipes = [
@@ -374,6 +385,16 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
         "metrics": metrics,
         "recipes": recipes,
         "failed_recipes": failed_recipes,
+        "latency_ms": exec_ms,
+        "node_latency_ms": [
+            {
+                "node_id": node.node_id,
+                "recipe_id": node.recipe_id,
+                "status": node.status,
+                "latency_ms": node.duration_ms,
+            }
+            for node in result.node_results
+        ],
     }
     history_entry = {
         "attempt": attempt_number,
@@ -404,6 +425,7 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     }
 
 
+@timed
 async def _evaluate_candidate(state: PipelineAgentState) -> Dict[str, Any]:
     review = await _review_attempt(
         dataset_context=state["review_context"],
@@ -428,6 +450,7 @@ def _is_trainer(recipe_id: str) -> bool:
     return bool(recipe and recipe.category == "training")
 
 
+@timed
 async def _revise_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     selections = list(state["review"]["recipe_selections"])
     trainer_positions = [
@@ -476,6 +499,7 @@ def _route_after_revision(state: PipelineAgentState) -> str:
     return "finalize" if state.get("decision") else "execute_pipeline"
 
 
+@timed
 async def _finalize_run(state: PipelineAgentState) -> Dict[str, Any]:
     review = state["review"]
     if review["action"] == "needs_clarification":
@@ -532,6 +556,25 @@ async def _finalize_run(state: PipelineAgentState) -> Dict[str, Any]:
                 "score_value": best["score_value"],
                 "workflow": best["workflow"],
             },
+            "plan_summary": build_plan_summary(
+                best["workflow"],
+                state["task_type"],
+                state["target_column"],
+                state["review_context"],
+                rationale={
+                    **((state.get("plan") or {}).get("plan_summary") or {}).get("rationale", {}),
+                    "final_decision": decision["reason"],
+                },
+                outcome={
+                    "accepted": decision["accepted"],
+                    "metrics": best["metrics"],
+                    "score_metric": best["score_metric"],
+                    "score_value": best["score_value"],
+                    "attempts_used": len(state["attempts"]),
+                },
+                source="best_candidate",
+                user_request=state["user_request"],
+            ),
             "attempts": state["attempts"],
             "model_saved": model_save["saved"],
             "model_registry": {
@@ -586,19 +629,20 @@ async def run_pipeline_agent(
     requested_task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     graph = build_pipeline_agent_graph()
-    result = await graph.ainvoke(
-        {
-            "dataset_id": dataset_id,
-            "dataframe": dataframe,
-            "dataset_context": dataset_context,
-            "user_request": user_request,
-            "requested_target": requested_target,
-            "requested_task_type": requested_task_type,
-            "max_attempts": max_attempts,
-        },
-        config={"recursion_limit": max_attempts * 4 + 8},
-    )
-    final_result = result.get("final_result")
-    if final_result is None:
-        raise AgentPlanningError("The LangGraph agent run ended without a final result.")
-    return final_result
+    with telemetry_run() as telemetry:
+        result = await graph.ainvoke(
+            {
+                "dataset_id": dataset_id,
+                "dataframe": dataframe,
+                "dataset_context": dataset_context,
+                "user_request": user_request,
+                "requested_target": requested_target,
+                "requested_task_type": requested_task_type,
+                "max_attempts": max_attempts,
+            },
+            config={"recursion_limit": max_attempts * 4 + 8},
+        )
+        final_result = result.get("final_result")
+        if final_result is None:
+            raise AgentPlanningError("The LangGraph agent run ended without a final result.")
+        return {**final_result, **telemetry.snapshot()}

@@ -260,13 +260,16 @@ class DatasetService:
         return results
 
     @staticmethod
-    def list_landing_sources(tenant_id: int) -> Dict[str, Any]:
-        """Step 1: every data source in landing/db/t<id>/ with table/file counts. No files are returned."""
+    def list_landing_sources(tenant_id: int, page: int = 1, page_size: int = 100) -> Dict[str, Any]:
+        """
+        Step 1: one PAGE of the data sources in landing/db/t<id>/ with table/file counts. No files are returned.
+        total_sources is the count over ALL pages; total_tables / total_files cover the sources on THIS page.
+        """
         from backend.app.infrastructure.storage.ozone_client import tenant_landing_prefix
 
         meta: Dict[str, Any] = {}
         try:
-            raw = storage_manager.list_landing_sources(tenant_id=tenant_id, meta=meta)
+            raw = storage_manager.list_landing_sources(tenant_id=tenant_id, meta=meta, page=page, page_size=page_size)
         except ValueError as e:
             raise ValidationException(str(e))
         landing = tenant_landing_prefix(tenant_id)
@@ -279,13 +282,19 @@ class DatasetService:
             "total_size_bytes": r["total_size_bytes"],
             "last_modified": r["last_modified"],
         } for r in raw]
+        cur, pages = meta.get("page", page), meta.get("total_pages", 1)
         return {
             "view": "sources",
             "source": "bucket",
             "scope": "landing",
-            "total_sources": len(sources),
+            "total_sources": meta.get("total_sources", len(sources)),
             "total_tables": sum(x["table_count"] for x in sources),
             "total_files": sum(x["file_count"] for x in sources),
+            "page": cur,
+            "page_size": meta.get("page_size", page_size),
+            "total_pages": pages,
+            "has_next": cur < pages,
+            "has_prev": cur > 1,
             "truncated": bool(meta.get("truncated")),
             "sources": sources,
         }

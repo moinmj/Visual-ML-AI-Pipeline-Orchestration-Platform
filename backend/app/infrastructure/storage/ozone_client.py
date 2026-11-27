@@ -379,23 +379,52 @@ def list_ozone_objects(
     } for fkey in sorted(folders)]
     return folder_items + items
 
-def list_landing_sources(tenant_id: int, meta: Optional[dict] = None) -> list:
+def _landing_source_prefix(tenant_id: int, source: str) -> str:
+    return f"{tenant_landing_prefix(tenant_id)}{source}/"
+
+
+def list_landing_source_names(tenant_id: int, meta: Optional[dict] = None) -> list:
     """
-    Step 1 of the landing drill-down: one entry per data source folder under 'landing/db/t<tenant_id>/'.
+    Names of the data source folders under 'landing/db/t<tenant_id>/', sorted case-insensitively.
 
-      landing/db/t4/u5_annual_survey/<table>/<file>.parquet  ->  source = 'u5_annual_survey'
-
-    Keys are only counted, never returned, so the answer stays small however many files there are.
-    A file sitting directly in a source folder (no table folder) counts as its own table.
-    meta['truncated'] is set to True if MAX_SCANNED_KEYS was hit.
+    Uses a delimiter listing, so S3 hands back the folder names directly (CommonPrefixes) and no file
+    key is ever walked: 1000 sources cost one request, not one request per 1000 files.
     """
     bucket = settings.OZONE_BUCKET
     landing = tenant_landing_prefix(tenant_id)
     s3 = get_s3_client()
-    sources: dict = {}
+    names, token = [], None
+    while True:
+        kwargs = {"Bucket": bucket, "Prefix": landing, "Delimiter": "/", "MaxKeys": 1000}
+        if token:
+            kwargs["ContinuationToken"] = token
+        response = s3.list_objects_v2(**kwargs)
+        for cp in response.get("CommonPrefixes", []):
+            name = cp["Prefix"][len(landing):].strip("/")
+            if name:
+                names.append(name)
+        if not response.get("IsTruncated"):
+            break
+        token = response.get("NextContinuationToken")
+    return sorted(set(names), key=lambda n: (n.lower(), n))
+
+
+def count_landing_source(tenant_id: int, source: str, max_scan: int = MAX_SCANNED_KEYS) -> dict:
+    """
+    Counts one data source: tables, files, bytes and newest file time. Keys are only counted, never returned.
+
+      landing/db/t4/u5_annual_survey/<table>/<file>.parquet  ->  table = <table>
+      landing/db/t4/u5_annual_survey/<file>.parquet          ->  a file straight in the source is its own table
+
+    'truncated' is True if max_scan keys were walked and the folder had more.
+    """
+    bucket = settings.OZONE_BUCKET
+    src_prefix = _landing_source_prefix(tenant_id, source)
+    s3 = get_s3_client()
+    tables, files, size, newest = set(), 0, 0, None
     scanned, truncated, token = 0, False, None
     while True:
-        kwargs = {"Bucket": bucket, "Prefix": landing, "MaxKeys": 1000}
+        kwargs = {"Bucket": bucket, "Prefix": src_prefix, "MaxKeys": 1000}
         if token:
             kwargs["ContinuationToken"] = token
         response = s3.list_objects_v2(**kwargs)
@@ -403,35 +432,74 @@ def list_landing_sources(tenant_id: int, meta: Optional[dict] = None) -> list:
             scanned += 1
             key = obj["Key"]
             if key.endswith("/"):
-                continue
-            parts = key[len(landing):].split("/")
-            if len(parts) < 2:
-                continue  # a file straight in landing/db/t<id>/ belongs to no source
-            entry = sources.setdefault(parts[0], {
-                "name": parts[0], "tables": set(), "file_count": 0, "total_size_bytes": 0, "last_modified": None,
-            })
-            entry["tables"].add(parts[1] if len(parts) > 2 else parts[1].rsplit(".", 1)[0])
-            entry["file_count"] += 1
-            entry["total_size_bytes"] += int(obj.get("Size") or 0)
+                continue  # folder placeholder
+            parts = key[len(src_prefix):].split("/")
+            tables.add(parts[0] if len(parts) > 1 else parts[0].rsplit(".", 1)[0])
+            files += 1
+            size += int(obj.get("Size") or 0)
             lm = obj.get("LastModified")
-            if lm and (entry["last_modified"] is None or lm > entry["last_modified"]):
-                entry["last_modified"] = lm
-        if scanned >= MAX_SCANNED_KEYS:
-            truncated = True
+            if lm and (newest is None or lm > newest):
+                newest = lm
+        if scanned >= max_scan:
+            truncated = bool(response.get("IsTruncated"))
             break
         if not response.get("IsTruncated"):
             break
         token = response.get("NextContinuationToken")
-    if meta is not None:
-        meta["truncated"] = truncated
+    return {
+        "name": source,
+        "table_count": len(tables),
+        "file_count": files,
+        "total_size_bytes": size,
+        "last_modified": newest.isoformat() if newest else None,
+        "truncated": truncated,
+    }
+
+
+def list_landing_sources(
+    tenant_id: int,
+    meta: Optional[dict] = None,
+    page: int = 1,
+    page_size: int = 100,
+) -> list:
+    """
+    Step 1 of the landing drill-down: ONE PAGE of data source folders under 'landing/db/t<tenant_id>/'.
+
+    1. All source names are listed cheaply (delimiter listing) and sorted, so paging is stable.
+    2. Only the sources of the requested page are counted (in parallel), so cost follows the page size,
+       not the size of the whole data lake.
+
+    meta is filled with: total_sources (all pages), page, page_size, total_pages, truncated
+    (a source on this page was too large to count completely).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    page = max(1, int(page))
+    page_size = max(1, int(page_size))
+    names = list_landing_source_names(tenant_id)
+    total = len(names)
+    total_pages = max(1, -(-total // page_size))
+    window = names[(page - 1) * page_size: page * page_size]
+
     result = []
-    for e in sorted(sources.values(), key=lambda x: x["name"].lower()):
-        lm = e["last_modified"]
-        result.append({
-            "name": e["name"],
-            "table_count": len(e["tables"]),
-            "file_count": e["file_count"],
-            "total_size_bytes": e["total_size_bytes"],
-            "last_modified": lm.isoformat() if lm else None,
+    if window:
+        with ThreadPoolExecutor(max_workers=min(8, len(window))) as pool:
+            result = list(pool.map(lambda n: count_landing_source(tenant_id, n), window))
+    if meta is not None:
+        meta.update({
+            "total_sources": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "truncated": any(r.pop("truncated", False) for r in result),
         })
-    return result
+    else:
+        for r in result:
+            r.pop("truncated", None)
+    return [{
+        "name": r["name"],
+        "table_count": r["table_count"],
+        "file_count": r["file_count"],
+        "total_size_bytes": r["total_size_bytes"],
+        "last_modified": r["last_modified"],
+    } for r in result]

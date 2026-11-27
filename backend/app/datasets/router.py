@@ -134,11 +134,16 @@ async def browse_ozone_datasets(
         description="Required when landing_view='tables'. The data source `id` returned by landing_view='sources' "
                     "(e.g. 'u5_annual_survey').",
     ),
+    page: int = Query(
+        1, ge=1,
+        description="Only for landing_view='sources': page number, starting at 1. The page size is `limit`.",
+    ),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Lists files sitting in the caller's tenant folder in Ozone.
-    Landing drill-down: call with `scope=landing&landing_view=sources` for the data sources, then
+    Landing drill-down: call with `scope=landing&landing_view=sources&page=1&limit=50` for the data sources
+    (paged: follow `has_next` / `page`), then
     `scope=landing&landing_view=tables&source=<id>` for the tables of the one the user picked.
     Default: a flat list of objects matching the DatasetResponse JSON shape.
     With `group_by=category`: the same objects grouped into folders for the frontend.
@@ -149,7 +154,7 @@ async def browse_ozone_datasets(
         if scope != "landing":
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="landing_view only works with scope=landing.")
         if landing_view == "sources":
-            return dataset_service.list_landing_sources(tenant_id=user.tenant_id)
+            return dataset_service.list_landing_sources(tenant_id=user.tenant_id, page=page, page_size=limit)
         clean_source = (source or "").strip().strip("/")
         if not clean_source or "/" in clean_source or ".." in clean_source:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="landing_view=tables needs `source` (a single data source folder name, e.g. 'u5_annual_survey').")

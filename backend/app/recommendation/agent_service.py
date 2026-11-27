@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import json
 import threading
+import time
 from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,6 +17,11 @@ from backend.app.core.logging import logger
 from backend.app.engine.dag.graph import WorkflowEdge, WorkflowGraph, WorkflowNode
 from backend.app.profiling.profiler import DataProfiler
 from backend.app.recipes.base.registry import recipe_registry
+from backend.app.recommendation.agent_telemetry import (
+    current_telemetry,
+    telemetry_run,
+    timed,
+)
 
 
 TRANSFORM_CATEGORIES = {"preprocessing", "nlp"}
@@ -126,6 +133,10 @@ _AGENT_CAPACITY = threading.BoundedSemaphore(settings.AGENT_MAX_GROQ_CONCURRENT)
 # rejects with a 400. Retry that one case once, after a pause so a per-minute token
 # limit has time to recover.
 _NO_TOOL_CALL_MARKER = "did not call a tool"
+# Providers also reject a tool call whose arguments break the tool schema (400). The model
+# usually fixes it when shown the error, so retry with that error as feedback (no pause needed).
+_TOOL_VALIDATION_MARKER = "tool call validation failed"
+_TOOL_VALIDATION_MAX_RETRIES = 2
 _NO_TOOL_CALL_RETRY_DELAY_SECONDS = 20
 
 
@@ -151,6 +162,32 @@ def _get_agent_provider() -> Tuple[str, str, str, Optional[str]]:
     )
 
 
+def _describe_completion(completion: Any) -> Dict[str, Any]:
+    """Pull model, token and tool-call details out of a chat completion (all optional)."""
+    usage = getattr(completion, "usage", None)
+    choices = getattr(completion, "choices", None) or []
+    choice = choices[0] if choices else None
+    message = getattr(choice, "message", None)
+    tool_calls = getattr(message, "tool_calls", None) or []
+    usage_dump = None
+    if usage is not None and hasattr(usage, "model_dump"):
+        usage_dump = usage.model_dump(exclude_none=True)
+    return {
+        "response_id": getattr(completion, "id", None),
+        "response_model": getattr(completion, "model", None),
+        "system_fingerprint": getattr(completion, "system_fingerprint", None),
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "total_tokens": getattr(usage, "total_tokens", None),
+        "usage": usage_dump,
+        "tool_calls": [
+            {"name": call.function.name, "arguments": call.function.arguments}
+            for call in tool_calls
+        ],
+    }
+
+
 async def _request_agent_tools(
     *,
     messages: List[Dict[str, Any]],
@@ -161,23 +198,69 @@ async def _request_agent_tools(
     if not _AGENT_CAPACITY.acquire(blocking=False):
         raise AgentCapacityError("The agent request capacity is full; retry shortly.")
 
+    telemetry = current_telemetry()
+    wall_started = time.perf_counter()
+    record: Dict[str, Any] = {
+        "operation": operation,
+        "provider": provider,
+        "model": model,
+        "base_url": base_url or "https://api.openai.com/v1",
+        "tool_choice": "required",
+        "parallel_tool_calls": True,
+        "message_count": len(messages),
+        "tools_offered": len(tools),
+        "tool_schema_tokens_estimate": _estimate_tokens(tools),
+        "retried_no_tool_call": False,
+        "status": "error",
+    }
     try:
         client_options = {"api_key": api_key, "timeout": 30.0, "max_retries": 2}
         if base_url:
             client_options["base_url"] = base_url
         async with AsyncOpenAI(**client_options) as client:
             attempt_messages = messages
-            for attempt in range(2):
+            for attempt in range(1 + _TOOL_VALIDATION_MAX_RETRIES):
+                api_started = time.perf_counter()
                 try:
-                    return await client.chat.completions.create(
+                    completion = await client.chat.completions.create(
                         model=model,
                         messages=attempt_messages,
                         tools=tools,
                         tool_choice="required",
                         parallel_tool_calls=True,
                     )
+                    record.update(_describe_completion(completion))
+                    record["latency_ms"] = round((time.perf_counter() - api_started) * 1000, 2)
+                    record["status"] = "ok"
+                    return completion
                 except BadRequestError as exc:
-                    if attempt == 0 and _NO_TOOL_CALL_MARKER in str(exc).lower():
+                    error_text = str(exc)
+                    if (
+                        attempt < _TOOL_VALIDATION_MAX_RETRIES
+                        and _TOOL_VALIDATION_MARKER in error_text.lower()
+                    ):
+                        record["tool_validation_retries"] = attempt + 1
+                        logger.warning(
+                            "%s agent %s: tool arguments rejected (%s); retrying with feedback",
+                            provider,
+                            operation,
+                            error_text[:300],
+                        )
+                        attempt_messages = messages + [
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Your previous tool call was rejected: "
+                                    + error_text[:600]
+                                    + " Call the tools again. Use only properties defined in each "
+                                    "tool's schema, never null for an array (omit the property "
+                                    "instead), and do not use options from another recipe."
+                                ),
+                            }
+                        ]
+                        continue
+                    if attempt == 0 and _NO_TOOL_CALL_MARKER in error_text.lower():
+                        record["retried_no_tool_call"] = True
                         logger.warning(
                             "%s agent %s: model did not call a tool; retrying once in %ss",
                             provider,
@@ -197,16 +280,24 @@ async def _request_agent_tools(
                         continue
                     raise
     except OpenAIError as exc:
+        record["error"] = str(exc)[:300]
         logger.error("%s agent %s request failed: %s", provider, operation, exc)
         raise AgentPlanningError(f"{provider} could not {operation}.") from exc
     finally:
+        record["total_wall_ms"] = round((time.perf_counter() - wall_started) * 1000, 2)
+        record.setdefault("latency_ms", record["total_wall_ms"])
+        if telemetry is not None:
+            telemetry.record_llm(**record)
         _AGENT_CAPACITY.release()
 
+
+@timed
 def build_dataset_context(df: pd.DataFrame) -> Dict[str, Any]:
     """Return schema and aggregate profile only; never send data rows or category values."""
     return build_dataset_context_from_profile(DataProfiler.profile_dataframe(df))
 
 
+@timed
 def build_dataset_context_from_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     """Keep only the safe schema fields needed for planning from a stored data profile."""
     columns = {}
@@ -289,6 +380,7 @@ def _available_task_types() -> List[str]:
     )
 
 
+@timed
 def build_agent_tools(
     column_names: List[str],
     task_type: Optional[str] = None,
@@ -459,6 +551,7 @@ def build_agent_tools(
     return tools, tool_recipes
 
 
+@timed
 def build_agent_workflow(
     dataset_id: str,
     target_column: str,
@@ -576,7 +669,209 @@ def build_agent_workflow(
     return workflow
 
 
-async def create_agent_plan(
+PLAN_SUMMARY_SCHEMA_VERSION = 1
+PLAN_SUMMARY_KIND = "pipeline_recommendation_plan"
+_SERVER_ADDED_NODES = frozenset({"agent_data", "agent_split", "agent_evaluator"})
+_MAX_STORED_REQUEST_CHARS = 1000
+_MAX_SUMMARY_COLUMNS = 30
+_MAX_RATIONALE_CHARS = 300
+
+REPLAY_INSTRUCTIONS = (
+    "This is a finalized plan. Do NOT analyze the dataset or reconsider recipe choices. "
+    "Use task_type and target_column exactly as given: do not call choose_task_type or "
+    "choose_target_column. Call exactly the tools listed in replay_tool_calls, in the same order, "
+    "with exactly the given arguments: add, remove or change nothing, and do not call ask_user. "
+    "Dataset loading, the train/test split and evaluation are added by the server "
+    "(added_by='server' steps): never call tools for them."
+)
+
+_RATIONALE_LABELS = (
+    ("task_type", "Task type reason"),
+    ("target_column", "Target column reason"),
+    ("planner_notes", "Planner notes"),
+    ("final_decision", "Reviewer verdict"),
+)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _pipeline_fingerprint(task_type: str, target_column: str, steps: List[Dict[str, Any]]) -> str:
+    """Stable hash of what the pipeline does. Ignores dataset_id so re-uploads still match."""
+    payload = {
+        "task_type": task_type,
+        "target_column": target_column,
+        "steps": [
+            {
+                "recipe_id": step["recipe_id"],
+                "config": {k: v for k, v in step["config"].items() if k != "dataset_id"},
+            }
+            for step in steps
+        ],
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:16]
+
+
+def _short(text: Any, limit: int = _MAX_RATIONALE_CHARS) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _plan_paragraph(
+    task_type: str,
+    target_column: str,
+    steps: List[Dict[str, Any]],
+    dataset_context: Dict[str, Any],
+    rationale: Dict[str, Any],
+    outcome: Optional[Dict[str, Any]],
+    fingerprint: str,
+) -> str:
+    """One self-contained paragraph that is enough to rebuild the exact pipeline.
+
+    It is generated from the validated workflow (not from model prose), so it cannot drift
+    from what was actually built, and it costs no extra LLM call.
+    """
+    llm_steps = [step for step in steps if step["added_by"] == "llm_tool_call"]
+    server_steps = [step for step in steps if step["added_by"] == "server"]
+    columns = dataset_context.get("columns") or {}
+
+    parts = [f"Supervised {task_type} pipeline that predicts the target column '{target_column}'."]
+
+    if columns:
+        shown = [
+            f"{name} ({(meta or {}).get('inferred_type') or 'unknown'})"
+            for name, meta in list(columns.items())[:_MAX_SUMMARY_COLUMNS]
+        ]
+        extra = len(columns) - len(shown)
+        row_count = dataset_context.get("row_count")
+        rows_text = f"{row_count} rows, " if row_count else ""
+        parts.append(
+            f"It was planned for a dataset with {rows_text}{len(columns)} columns: "
+            + ", ".join(shown)
+            + (f" and {extra} more." if extra > 0 else ".")
+        )
+
+    step_text = "; ".join(
+        f"{index}) {step['recipe_id']} (tool {step['tool_name']}) with exactly these arguments "
+        f"{_canonical_json(step['config'])}"
+        for index, step in enumerate(llm_steps, start=1)
+    )
+    parts.append(f"Planned steps, in this order: {step_text}.")
+
+    server_text = []
+    for step in server_steps:
+        config = {k: v for k, v in step["config"].items() if k != "dataset_id"}
+        server_text.append(
+            f"{step['recipe_id']}" + (f" with {_canonical_json(config)}" if config else "")
+        )
+    parts.append(
+        "The server adds the remaining nodes by itself, so never call tools for them: "
+        + "; ".join(server_text)
+        + ". Full execution order: "
+        + " -> ".join(step["recipe_id"] for step in steps)
+        + "."
+    )
+
+    reasons = [
+        f"{label}: {_short(rationale[key])}"
+        for key, label in _RATIONALE_LABELS
+        if rationale.get(key)
+    ]
+    if reasons:
+        parts.append(" ".join(reasons if reasons[-1].endswith(".") else [*reasons[:-1], reasons[-1] + "."]))
+
+    if outcome:
+        score_value = outcome.get("score_value")
+        score_text = (
+            f", {outcome.get('score_metric')} {score_value:.4f}"
+            if isinstance(score_value, (int, float)) and outcome.get("score_metric")
+            else ""
+        )
+        attempts = outcome.get("attempts_used")
+        parts.append(
+            "When this pipeline was run it was "
+            + ("accepted" if outcome.get("accepted") else "not accepted")
+            + score_text
+            + (f" after {attempts} attempt(s)." if attempts else ".")
+        )
+
+    parts.append(
+        "To recreate exactly this pipeline, call exactly these tools in this order with exactly "
+        "these arguments; do not add, remove, reorder or change anything, do not reconsider the "
+        "recipe choices, and do not call choose_task_type, choose_target_column or ask_user. "
+        f"Pipeline fingerprint: {fingerprint}."
+    )
+    return " ".join(parts)
+
+
+def build_plan_summary(
+    workflow: Dict[str, Any],
+    task_type: str,
+    target_column: str,
+    dataset_context: Dict[str, Any],
+    rationale: Optional[Dict[str, Any]] = None,
+    outcome: Optional[Dict[str, Any]] = None,
+    source: str = "initial_plan",
+    user_request: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Describe a workflow so a model can reproduce it exactly, without re-planning."""
+    steps = []
+    replay_tool_calls = []
+    for node in workflow.get("nodes", []):
+        recipe_id = node["recipe_id"]
+        config = dict(node.get("config") or {})
+        llm_selected = node["id"] not in _SERVER_ADDED_NODES
+        recipe = recipe_registry.get(recipe_id)
+        step = {
+            "order": len(steps) + 1,
+            "node_id": node["id"],
+            "recipe_id": recipe_id,
+            "category": getattr(recipe, "category", None),
+            "added_by": "llm_tool_call" if llm_selected else "server",
+            "config": config,
+        }
+        if llm_selected:
+            step["tool_name"] = _recipe_tool_name(recipe_id)
+            replay_tool_calls.append({"tool": step["tool_name"], "arguments": config})
+        steps.append(step)
+
+    rationale = {key: value for key, value in (rationale or {}).items() if value}
+    columns = dataset_context.get("columns") or {}
+    fingerprint = _pipeline_fingerprint(task_type, target_column, steps)
+
+    summary: Dict[str, Any] = {
+        "schema_version": PLAN_SUMMARY_SCHEMA_VERSION,
+        "kind": PLAN_SUMMARY_KIND,
+        "source": source,
+        "fingerprint": fingerprint,
+        "user_request": (user_request or "")[:_MAX_STORED_REQUEST_CHARS] or None,
+        "llm_summary": _plan_paragraph(
+            task_type, target_column, steps, dataset_context, rationale, outcome, fingerprint
+        ),
+        "pipeline": " -> ".join(step["recipe_id"] for step in steps),
+        "replay_instructions": REPLAY_INSTRUCTIONS,
+        "task_type": task_type,
+        "target_column": target_column,
+        "dataset_signature": {
+            "row_count": dataset_context.get("row_count"),
+            "column_count": dataset_context.get("column_count") or len(columns),
+            "columns": {
+                name: (meta or {}).get("inferred_type") for name, meta in columns.items()
+            },
+        },
+        "replay_tool_calls": replay_tool_calls,
+        "steps": steps,
+    }
+    if rationale:
+        summary["rationale"] = rationale
+    if outcome:
+        summary["outcome"] = outcome
+    return summary
+
+
+@timed
+async def _create_agent_plan(
     dataset_id: str,
     dataset_context: Dict[str, Any],
     user_request: str,
@@ -764,6 +1059,7 @@ async def create_agent_plan(
     selected_task_type = requested_task_type
     recipe_selections = []
     used_recipe_ids = set()
+    rationale: Dict[str, Any] = {}
 
     for tool_call in tool_calls:
         function_name = tool_call.function.name
@@ -794,6 +1090,7 @@ async def create_agent_plan(
             if selected_task_type and task != selected_task_type:
                 raise AgentPlanningError("OpenAI returned conflicting task types.")
             selected_task_type = task
+            rationale["task_type"] = arguments.get("reason")
         elif function_name == "choose_target_column":
             column = arguments.get("column")
             if column not in column_names:
@@ -803,6 +1100,7 @@ async def create_agent_plan(
             if selected_target and column != selected_target:
                 raise AgentPlanningError("OpenAI returned conflicting target columns.")
             selected_target = column
+            rationale["target_column"] = arguments.get("reason")
         elif function_name in tool_recipes:
             recipe_id = tool_recipes[function_name]
             if recipe_id in used_recipe_ids:
@@ -888,12 +1186,22 @@ async def create_agent_plan(
         recipe_selections=recipe_selections,
         task_type=selected_task_type,
     )
+    workflow_dump = workflow.model_dump()
+    plan_summary = build_plan_summary(
+        workflow_dump,
+        selected_task_type,
+        selected_target,
+        dataset_context,
+        rationale={**rationale, "planner_notes": message.content},
+        user_request=user_request,
+    )
     return {
         "status": "ready_for_review",
         "task_type": selected_task_type,
         "target_column": selected_target,
-        "summary": message.content or "A classification workflow was generated for review.",
-        "workflow": workflow.model_dump(),
+        "summary": plan_summary["llm_summary"],
+        "workflow": workflow_dump,
+        "plan_summary": plan_summary,
         "validation": workflow.get_diagnostics(),
         "notes": (
             [
@@ -909,3 +1217,25 @@ async def create_agent_plan(
         "execution_endpoint": "/api/v1/workflows/execute",
         "approval_required": True,
     }
+
+
+async def create_agent_plan(
+    dataset_id: str,
+    dataset_context: Dict[str, Any],
+    user_request: str,
+    requested_target: Optional[str],
+    requested_task_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Plan a pipeline. Adds `llm` and `latency` objects when called outside an agent run."""
+    owns_telemetry = current_telemetry() is None
+    with telemetry_run() as telemetry:
+        plan = await _create_agent_plan(
+            dataset_id=dataset_id,
+            dataset_context=dataset_context,
+            user_request=user_request,
+            requested_target=requested_target,
+            requested_task_type=requested_task_type,
+        )
+        if owns_telemetry:
+            plan = {**plan, **telemetry.snapshot()}
+    return plan
