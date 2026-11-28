@@ -126,6 +126,12 @@ class TwilioConnectorRecipe(BaseRecipe):
                     "input_type": "toggle",
                     "default": False,
                     "description": "When enabled, simulates sending without dispatching live voice calls or SMS via Twilio."
+                },
+                "agent_description": {
+                    "type": "string",
+                    "title": "Agent Role Description (For Hub Routing)",
+                    "default": "Sends WhatsApp follow-up messages, SMS alerts, or TTS voice calls via Twilio.",
+                    "description": "Describes what this connector does so an upstream Central Hub LLM knows when to invoke it."
                 }
             },
             "required": ["message_or_script"]
@@ -133,7 +139,7 @@ class TwilioConnectorRecipe(BaseRecipe):
 
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
         channel = str(config.get("channel", "SMS Message")).strip()
-        raw_to = str(config.get("to_numbers", "+18005550199")).strip()
+        raw_to = str(config.get("to_numbers", "")).strip()
         message = str(config.get("message_or_script", "ML Pipeline alert.")).strip()
         voice_accent = str(config.get("voice_engine", "Polly.Joanna (US Female)")).split(" ")[0]
         timeout_sec = int(config.get("call_timeout_seconds", 30))
@@ -147,6 +153,20 @@ class TwilioConnectorRecipe(BaseRecipe):
         df = inputs.get("dataframe")
         if df is None and context and isinstance(context, dict):
             df = context.get("dataframe")
+
+        # Prioritize hub_instruction when invoked by a Central LLM Hub
+        hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
+        if hub_instr:
+            message = hub_instr
+
+        # Resolve recipient phone from upstream DataFrame if to_numbers was left blank or default
+        if (not raw_to or raw_to == "+18005550199") and df is not None and not df.empty:
+            for p_col in ("phone", "PHONE", "phone_number", "to", "mobile"):
+                if p_col in df.columns:
+                    vals = [str(v).strip() for v in df[p_col].dropna().tolist() if str(v).strip() and str(v).strip().lower() not in ("nan", "none")]
+                    if vals:
+                        raw_to = ",".join(vals)
+                        break
 
         recipients = [p.strip() for p in raw_to.split(",") if p.strip()] or ["+18005550199"]
 
@@ -261,6 +281,20 @@ class TwilioConnectorRecipe(BaseRecipe):
         }
 
         if df is not None:
-            result["dataframe"] = df
+            out_df = df.copy()
+            out_df["twilio_channel"] = channel
+            out_df["twilio_recipient"] = ", ".join(recipients)
+            out_df["twilio_message"] = message
+            out_df["twilio_delivery_status"] = delivery_status
+            result["dataframe"] = out_df
+        else:
+            import pandas as pd
+            result["dataframe"] = pd.DataFrame([{
+                "twilio_channel": channel,
+                "twilio_recipient": ", ".join(recipients),
+                "twilio_message": message,
+                "twilio_delivery_status": delivery_status,
+            }])
 
+        result["answer"] = f"{status_msg} Message: {message[:150]}"
         return result
