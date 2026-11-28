@@ -164,22 +164,11 @@ def _replay_tools(spec: ReplaySpec) -> List[Dict[str, Any]]:
     return tools
 
 
-async def _replay_with_llm(spec: ReplaySpec, summary_text: str) -> List[Tuple[str, Dict[str, Any]]]:
-    """One LLM call; only the saved tools are offered. Returns the selections only if exact."""
-    tools = _replay_tools(spec)
-    schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
-    completion = await _request_agent_tools(
-        messages=[
-            {"role": "system", "content": _REPLAY_SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps({"saved_summary": summary_text}, ensure_ascii=True)},
-        ],
-        tools=tools,
-        operation="replay a saved pipeline",
-    )
+def _read_tool_calls(completion: Any, schemas: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Tool calls from one model answer, checked against the offered tools' schemas."""
     tool_calls = completion.choices[0].message.tool_calls if completion.choices else None
     if not tool_calls:
         raise AgentReplayMismatchError("The model returned no tool calls for the replay.")
-
     calls: List[Tuple[str, Dict[str, Any]]] = []
     for tool_call in tool_calls:
         name = tool_call.function.name
@@ -194,13 +183,53 @@ async def _replay_with_llm(spec: ReplaySpec, summary_text: str) -> List[Tuple[st
         except JsonSchemaValidationError as exc:
             raise AgentReplayMismatchError("The model returned invalid tool arguments.") from exc
         calls.append((name, arguments))
+    return calls
 
+
+async def _replay_with_llm(spec: ReplaySpec, summary_text: str) -> List[Tuple[str, Dict[str, Any]]]:
+    """Ask the model for the saved steps. Returns the selections only if they are exact.
+
+    Models often answer with just the first tool call even when several are needed (the planner
+    sees the same). So the model is asked again for whatever is still missing, offering only the
+    remaining tools, until every saved step has been produced, in order and with exact arguments.
+    A wrong tool, order or argument at any point is a mismatch.
+    """
+    tools = _replay_tools(spec)
+    schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
     expected = [(_recipe_tool_name(step.recipe_id), step.arguments) for step in spec.steps]
-    if _canonical_json(calls) != _canonical_json(expected):
-        raise AgentReplayMismatchError(
-            "The model did not reproduce the saved pipeline exactly (different tools, order or arguments)."
+    base_messages = [
+        {"role": "system", "content": _REPLAY_SYSTEM_PROMPT},
+        {"role": "user", "content": json.dumps({"saved_summary": summary_text}, ensure_ascii=True)},
+    ]
+
+    collected: List[Tuple[str, Dict[str, Any]]] = []
+    while len(collected) < len(expected):
+        messages = base_messages
+        if collected:
+            messages = base_messages + [
+                {
+                    "role": "system",
+                    "content": (
+                        "Already recorded, in order: "
+                        + ", ".join(name for name, _ in collected)
+                        + ". Now call the remaining tools, in the listed order, with exactly the "
+                        "arguments given in the saved summary."
+                    ),
+                }
+            ]
+        completion = await _request_agent_tools(
+            messages=messages,
+            tools=tools[len(collected):],  # only the steps still missing
+            operation="replay a saved pipeline" if not collected else "replay the remaining steps",
         )
-    return [(step.recipe_id, arguments) for step, (_, arguments) in zip(spec.steps, calls)]
+        for call in _read_tool_calls(completion, schemas):
+            index = len(collected)
+            if index >= len(expected) or _canonical_json(call) != _canonical_json(expected[index]):
+                raise AgentReplayMismatchError(
+                    "The model did not reproduce the saved pipeline exactly (different tools, order or arguments)."
+                )
+            collected.append(call)
+    return [(step.recipe_id, arguments) for step, (_, arguments) in zip(spec.steps, collected)]
 
 
 async def _replay(

@@ -56,3 +56,7 @@ scratch/
 test_images/
 backend.zip
 ozone_log.txt
+
+#testing
+backend/app/realtime_stt/
+backend/tests/realtime_stt/

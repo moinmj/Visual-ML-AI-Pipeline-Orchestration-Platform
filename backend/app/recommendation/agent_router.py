@@ -4,7 +4,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.security import TokenData, get_current_user
@@ -21,6 +21,7 @@ from backend.app.recommendation.agent_replay import (
     ReplayMode,
     replay_agent_plan,
 )
+from backend.app.recommendation.agent_workflow_format import with_frontend_workflow
 from backend.app.recommendation.agent_service import (
     AgentCapacityError,
     AgentConfigurationError,
@@ -52,6 +53,10 @@ class AgentRunRequest(AgentPlanRequest):
 
 
 class AgentReplayRequest(BaseModel):
+    # Swagger's "Try it out" fills optional strings with the text "string"; this example
+    # keeps dataset_id out of the sample body so the saved dataset is used.
+    model_config = ConfigDict(json_schema_extra={"examples": [{"mode": "auto"}]})
+
     dataset_id: Optional[str] = Field(
         None,
         min_length=1,
@@ -185,6 +190,7 @@ async def plan_pipeline_with_agent(
         )
         raise
 
+    plan = with_frontend_workflow(plan)  # nodes / edges / node_configs like the frontend's workbooks
     plan["summary_id"] = await summary_store.save_agent_summary(
         tenant_id=user.tenant_id,
         user_id=str(user.sub),
@@ -355,6 +361,7 @@ async def replay_agent_summary(
         audit("replay_failed", summary_id=summary_id, error=str(exc), http_status=code, duration_ms=_elapsed_ms(started))
         raise HTTPException(status_code=code, detail=str(exc)) from exc
 
+    result = with_frontend_workflow(result)
     audit(
         "replay_completed",
         summary_id=summary_id,

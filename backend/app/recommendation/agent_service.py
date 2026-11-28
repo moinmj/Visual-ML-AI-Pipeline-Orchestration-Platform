@@ -188,6 +188,15 @@ def _describe_completion(completion: Any) -> Dict[str, Any]:
     }
 
 
+def _normalize_tool_call_names(completion: Any) -> None:
+    """Some providers (Groq gpt-oss) return names like 'functions.select_recipe_x'; strip the prefix."""
+    for choice in getattr(completion, "choices", None) or []:
+        for call in getattr(choice.message, "tool_calls", None) or []:
+            name = call.function.name or ""
+            if "." in name:
+                call.function.name = name.rsplit(".", 1)[-1]
+
+
 async def _request_agent_tools(
     *,
     messages: List[Dict[str, Any]],
@@ -229,6 +238,7 @@ async def _request_agent_tools(
                         tool_choice="required",
                         parallel_tool_calls=True,
                     )
+                    _normalize_tool_call_names(completion)
                     record.update(_describe_completion(completion))
                     record["latency_ms"] = round((time.perf_counter() - api_started) * 1000, 2)
                     record["status"] = "ok"
