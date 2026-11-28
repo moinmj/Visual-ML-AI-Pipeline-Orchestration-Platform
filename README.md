@@ -65,7 +65,7 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 | **Recipe** | One processing step (e.g. *Impute Missing Values*, *Train XGBoost*, *Salesforce Connector*). A `BaseRecipe` subclass with a JSON config schema (the frontend renders its form from it), typed input/output ports and a `to_code()` preview. |
 | **Workflow** | A DAG of nodes (recipe instances with their settings) and edges. Stored in `workflows`. |
 | **Execution** | One run of a workflow: per-node status, timings, logs, data snapshots and metrics. Stored in `workflow_executions` as an immutable snapshot of the graph that ran. |
-| **Sub-process** | A workflow with a **Workflow Inputs** and a **Workflow Output** step that other workflows call as a single step through the **Add Workflow** recipe. Each saved change creates a version in `workflow_versions`; callers run `latest` or pin a version. |
+| **Sub-process** | A workflow with one or more **Workflow Inputs** steps and a **Workflow Output** step that other workflows call as a single step through the **Add Workflow** recipe. Each saved change creates a version in `workflow_versions`; callers run `latest` or pin a version. |
 | **Tenant** | Every workflow, execution, version and dataset belongs to a tenant. A database-level guard (`infrastructure/database/tenant_guard.py`) adds the tenant filter to every ORM query, so other tenants' rows behave as if they don't exist. |
 | **Credential** | A saved connection secret (API key, OAuth token, password) in the `credentials` vault, referenced by nodes through `credential_id`. |
 
@@ -83,8 +83,12 @@ This repository is the **FastAPI backend**. The canvas UI is a separate React Fl
 **Sub-processes (Add Workflow)**
 - The parent's table is passed to the child's Workflow Inputs step; the table from its Workflow Output
   comes back as the node's output.
-- Sub-process steps use plain values; there is nothing to match between parent and child.
-  Run on its own, a sub-process uses the workflow's chosen dataset.
+- **Several inputs:** a sub-process can have several Workflow Inputs steps, each with an *Input Name*
+  (e.g. `sales`, `customers`). Connect several steps into Add Workflow and choose in its
+  *Input Mapping* which connected step feeds which input. The name is only a label; the mapping decides.
+  One input with one connected table needs no mapping.
+- Sub-process steps use plain values. Run on its own, each Workflow Inputs uses its *Test Dataset*
+  (or the workflow's chosen dataset); `infer-schema` gives each step the columns that actually reach it.
 - The child runs in an isolated context with its own timeout; loops (A → B → A) and nesting deeper
   than 5 levels are refused.
 - *Halt Pipeline on Sub-Workflow Error*: **on** stops the parent; **off** marks the node WARNING
@@ -215,7 +219,7 @@ node. Full request/response schemas: `/docs`.
 | **Workflows** `/workflows` | `GET /` list · `POST /` save · `GET`/`PUT`/`DELETE /{id}` · `POST /{id}/restore` · `GET /{id}/export` · `POST /import`, `/import/file` |
 | **Run** `/workflows` | `POST /validate` · `POST /execute`, `/{id}/execute` · `POST /async-execute` · `GET /jobs/{job_id}`, `/logs`, `/stream` · `WS /ws/execute` · `GET /executions/{id}/resume-info` |
 | **Editing** `/workflows` | `POST /nodes/{node_id}/test-step` · `POST /autowire` · `POST /infer-schema` |
-| **Sub-processes** | `GET /workflows?sub_workflow_eligible=true` · `GET /workflows/{id}/sub-workflow-versions` |
+| **Sub-processes** | `GET /workflows?sub_workflow_eligible=true` · `GET /workflows/{id}/sub-workflow-versions` · `GET /workflows/{id}/sub-workflow-inputs` |
 | **Run outputs** `/workflows/{execution_id}/nodes/{node_id}` | `GET /data` · `GET /artifacts`, `/artifacts/{name}/download` · `GET /export-csv` · `POST /save-to-ozone` |
 | **History** `/workflows/{id}/history` | `GET` list · `GET /{execution_id}` · `GET /compare` · `DELETE` prune |
 | **Inference** `/workflows` | `GET /{execution_id}/schema` · `POST /{execution_id}/predict`, `/predict` · `POST /{execution_id}/generate-future-dataset` |

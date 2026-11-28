@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from backend.app.datasets.models import Dataset
+from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
 from backend.app.infrastructure.storage.storage_manager import storage_manager
 from backend.app.workflows.schemas import (
     NodeColumnInfo,
@@ -31,7 +32,8 @@ class WorkflowSchemaInferencer:
         edges: List[Dict[str, Any]],
         node_configs: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
-        db: Optional[AsyncSession] = None
+        db: Optional[AsyncSession] = None,
+        workflow_dataset_id: Optional[str] = None,
     ) -> WorkflowInferSchemaResponse:
         node_configs = node_configs or {}
         node_map: Dict[str, Dict[str, Any]] = {str(n.get("id")): n for n in nodes if n.get("id")}
@@ -80,6 +82,8 @@ class WorkflowSchemaInferencer:
             try:
                 if recipe_id in ["csv_loader", "dataset_loader", "file_ingestion"]:
                     schema = await cls._infer_dataset_loader(node_id, recipe_id, config, node, db)
+                elif recipe_id in START_ANCHOR_IDS:
+                    schema = await cls._infer_workflow_inputs(node_id, recipe_id, config, node, db, workflow_dataset_id)
                 elif recipe_id == "dataset_join":
                     schema = cls._infer_dataset_join(node_id, recipe_id, config, incoming_edges, node_schemas)
                 else:
@@ -112,6 +116,43 @@ class WorkflowSchemaInferencer:
             node_schemas=node_schemas,
             errors=errors
         )
+
+    @classmethod
+    async def _infer_workflow_inputs(
+        cls,
+        node_id: str,
+        recipe_id: str,
+        config: Dict[str, Any],
+        node: Dict[str, Any],
+        db: Optional[AsyncSession],
+        workflow_dataset_id: Optional[str],
+    ) -> NodeInferredSchema:
+        """
+        Columns of a sub-process's Workflow Inputs step, so each step after it lists the columns that
+        actually reach it (with several inputs, each branch has its own columns). In order:
+          1. 'parent_columns' in its config: sent by the frontend when the sub-process is opened from a
+             parent's Add Workflow node, with the columns of the parent step mapped to this input;
+          2. its Test Dataset ('dataset_id');
+          3. the workflow's chosen dataset.
+        """
+        given = config.get("parent_columns")
+        if isinstance(given, list) and given:
+            details = []
+            for c in given:
+                if isinstance(c, dict) and c.get("name"):
+                    details.append(NodeColumnInfo(name=str(c["name"]), type=str(c.get("type") or "string")))
+                elif isinstance(c, str) and c:
+                    details.append(NodeColumnInfo(name=c, type="string"))
+            cols = [d.name for d in details]
+            port_out = NodePortSchema(port_id="output", columns=cols, column_details=details)
+            return NodeInferredSchema(
+                node_id=node_id, recipe_id=recipe_id, columns=cols, column_details=details,
+                available_left_columns=[], available_right_columns=[],
+                ports={"output": port_out, "dataframe": port_out},
+            )
+        if not (config.get("dataset_id") or node.get("dataset_id") or config.get("dataset")) and workflow_dataset_id:
+            config = {**config, "dataset_id": workflow_dataset_id}
+        return await cls._infer_dataset_loader(node_id, recipe_id, config, node, db)
 
     @classmethod
     async def _infer_dataset_loader(

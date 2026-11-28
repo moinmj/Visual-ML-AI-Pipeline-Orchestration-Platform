@@ -151,6 +151,7 @@ class WorkflowListItemResponse(BaseModel):
     edges_count: int = Field(0, description="Total number of edge connections in this pipeline")
     is_sub_workflow: bool = Field(False, description="Has a Workflow Inputs and a Workflow Output step, so it can be used through 'Add Workflow'")
     latest_version: Optional[int] = Field(None, description="Latest saved sub-workflow version (sub-workflows only)")
+    workflow_inputs: List[str] = Field(default_factory=list, description="Input Names of its Workflow Inputs steps (sub-workflows only)")
 
     model_config = {"from_attributes": True}
 
@@ -247,6 +248,8 @@ class WorkflowInferSchemaRequest(BaseModel):
     nodes: Optional[List[Dict[str, Any]]] = None
     edges: Optional[List[Dict[str, Any]]] = None
     node_configs: Optional[Dict[str, Any]] = None
+    dataset_id: Optional[str] = Field(
+        None, description="The workflow's chosen dataset: columns for Workflow Inputs steps without their own Test Dataset")
 
 
 class WorkflowInferSchemaResponse(BaseModel):

@@ -20,6 +20,7 @@ import pandas as pd
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
 from backend.app.core.exceptions import ExecutionException, ValidationException
 from backend.app.core.logging import logger
+from backend.app.workflows.sub_workflows import duplicate_input_names, input_name_of
 
 
 class _LinkedCancel:
@@ -54,11 +55,14 @@ class AddWorkflowRecipe(BaseRecipe):
     inputs = [
         RecipePort(
             id="input",
-            label="Input Table",
+            label="Input Table(s)",
             type="dataframe",
             required=False,
-            max_connections=1,
-            description="Table from the previous step, passed to the sub-process's Workflow Inputs",
+            max_connections=10,
+            description=(
+                "Tables for the sub-process's Workflow Inputs. With several connections, "
+                "'Input Mapping' decides which table goes into which input."
+            ),
         )
     ]
 
@@ -98,6 +102,19 @@ class AddWorkflowRecipe(BaseRecipe):
                     "description": (
                         "'latest' always runs the sub-workflow as saved now. Pick a version number to keep "
                         "running that version when the sub-workflow is edited later."
+                    ),
+                },
+                "input_mapping": {
+                    "type": "object",
+                    "title": "Input Mapping",
+                    "default": {},
+                    "input_type": "input_mapping",
+                    "endpoint": "/api/v1/workflows/{workflow_id}/sub-workflow-inputs",
+                    "depends_on": "workflow_id",
+                    "description": (
+                        "Which connected step feeds each Workflow Inputs of the sub-process: "
+                        "{input name: id of a step connected to this node}. Not needed when the "
+                        "sub-process has one input and one table is connected."
                     ),
                 },
                 "workflow_name": {
@@ -256,23 +273,30 @@ class AddWorkflowRecipe(BaseRecipe):
             return "has no Workflow Inputs step."
         if not end_nodes:
             return "has no Workflow Output step."
-        if len(start_nodes) > 1:
-            return f"has {len(start_nodes)} Workflow Inputs steps ({', '.join(n.id for n in start_nodes)}); keep one."
+        names = [input_name_of(n.config or {}) for n in start_nodes]
+        dupes = duplicate_input_names(names)
+        if dupes:
+            return (
+                f"has several Workflow Inputs steps with the same Input Name ({', '.join(repr(d) for d in dupes)}); "
+                "give each Workflow Inputs step a different Input Name."
+            )
         if len(end_nodes) > 1:
             return f"has {len(end_nodes)} Workflow Output steps ({', '.join(n.id for n in end_nodes)}); keep one."
 
         downstream: Dict[str, List[str]] = {}
         for e in getattr(child_graph, "edges", None) or []:
             downstream.setdefault(e.source, []).append(e.target)
-        start_id, end_id = start_nodes[0].id, end_nodes[0].id
-        seen, queue = {start_id}, deque([start_id])
-        while queue:
-            for nxt in downstream.get(queue.popleft(), []):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
-        if end_id not in seen:
-            return f"has its Workflow Output ('{end_id}') not connected to its Workflow Inputs ('{start_id}')."
+        end_id = end_nodes[0].id
+        for start, name in zip(start_nodes, names):
+            seen, queue = {start.id}, deque([start.id])
+            while queue:
+                for nxt in downstream.get(queue.popleft(), []):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        queue.append(nxt)
+            if end_id not in seen:
+                which = f"Workflow Inputs '{name}' ('{start.id}')" if len(start_nodes) > 1 else f"Workflow Inputs ('{start.id}')"
+                return f"has its Workflow Output ('{end_id}') not connected to its {which}."
         return None
 
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
@@ -282,7 +306,9 @@ class AddWorkflowRecipe(BaseRecipe):
         propagate_errors = bool(config.get("propagate_errors", True))
         timeout_seconds = max(1, min(int(config.get("timeout_seconds", 300)), 3600))
 
-        # 1. Table from the previous step
+        # 1. Tables from the connected steps. in_df: the table the engine routed to this node's input
+        # (used with a single connection, and returned on soft failures). connected: every connected
+        # step's table by step id, for 'Input Mapping'.
         in_df = None
         if inputs:
             for k in ("dataframe", "input"):
@@ -291,6 +317,14 @@ class AddWorkflowRecipe(BaseRecipe):
                     break
         if in_df is None:
             in_df = pd.DataFrame()
+        connected: Dict[str, pd.DataFrame] = {}
+        parent_outputs = inputs.get("parent_outputs") if isinstance(inputs, dict) else None
+        if isinstance(parent_outputs, dict):
+            for src, out in parent_outputs.items():
+                if isinstance(out, dict) and isinstance(out.get("dataframe"), pd.DataFrame):
+                    connected[str(src)] = out["dataframe"]
+        if len(connected) == 1:
+            connected = {next(iter(connected)): in_df}      # keeps the engine's port routing for one connection
 
         # No sub-workflow selected yet: warn and skip what follows, never pass the input on as if it ran
         if not workflow_id:
@@ -316,7 +350,8 @@ class AddWorkflowRecipe(BaseRecipe):
         # credentials and datasets preloaded); see backend/app/workflows/sub_workflows.py.
         from backend.app.workflows.sub_workflows import (
             SUB_WORKFLOW_DEFINITION_KEY, SUB_WORKFLOW_ERROR_KEY, SUB_WORKFLOW_VERSION_INFO_KEY,
-            parse_version, resolve_parameters, substitute_params,
+            EXPECTED_COLUMNS_KEY, SUB_WORKFLOW_INPUTS_CONTEXT_KEY, declared_parameters,
+            match_inputs, missing_columns, parse_version, resolve_parameters, substitute_params,
         )
         child_graph = None
         prepare_error = config.get(SUB_WORKFLOW_ERROR_KEY)
@@ -361,8 +396,9 @@ class AddWorkflowRecipe(BaseRecipe):
         if anchor_error:
             err_msg = (
                 f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) {anchor_error} "
-                "Workflows used through 'Add Workflow' need exactly one Workflow Inputs and one Workflow Output step, "
-                "with Workflow Output connected (directly or through other steps) to Workflow Inputs."
+                "Workflows used through 'Add Workflow' need at least one Workflow Inputs step (each with a "
+                "different Input Name) and exactly one Workflow Output step, with Workflow Output connected "
+                "(directly or through other steps) to every Workflow Inputs step."
             )
             logger.error(err_msg)
             if propagate_errors:
@@ -373,14 +409,14 @@ class AddWorkflowRecipe(BaseRecipe):
             )
 
         version_info = dict(config.get(SUB_WORKFLOW_VERSION_INFO_KEY) or {"version": "latest"})
-        start_cfg = dict(start_nodes[0].config or {})
+        input_names = [input_name_of(n.config or {}) for n in start_nodes]
 
         # 'Expected Input Columns' (input_columns) was removed from Workflow Inputs; saved values are ignored.
         # 5. Parameters (no longer shown in the settings; kept so workflows saved with them still work):
         # declared on Workflow Inputs, values from this node, used as {{params.name}}. Values for
         # parameters the sub-process doesn't declare are ignored, since there is no field to remove them.
         params, param_problems = resolve_parameters(
-            start_cfg.get("parameters"), config.get("parameters"), ignore_unknown=True)
+            declared_parameters(start_nodes), config.get("parameters"), ignore_unknown=True)
         if param_problems:
             err_msg = (
                 f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) parameters are not valid: "
@@ -400,6 +436,41 @@ class AddWorkflowRecipe(BaseRecipe):
                 for n in child_nodes
             ]})
 
+        # 5a. Which connected table goes into which Workflow Inputs (by Input Name, see 'Input Mapping')
+        tables, mapped_from, map_problems = match_inputs(
+            input_names, connected, config.get("input_mapping"), single_table=in_df)
+        if map_problems:
+            err_msg = (
+                f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) inputs are not connected correctly: "
+                + "; ".join(map_problems) + f". Its inputs: {', '.join(repr(n) for n in input_names)}."
+            )
+            logger.error(err_msg)
+            if propagate_errors:
+                raise ExecutionException(err_msg)
+            return self._soft_failure(
+                "INVALID_INPUT_MAPPING", err_msg, f"Sub-Workflow: {actual_name}", in_df,
+                metrics={"sub_workflow_id": workflow_id, "duration_ms": round((time.time() - t0) * 1000, 2)},
+                summary={"problems": map_problems, "inputs": input_names},
+            )
+        tables = {name: (df if isinstance(df, pd.DataFrame) else pd.DataFrame()) for name, df in tables.items()}
+
+        # Columns the sub-process was built with (its test datasets) that a parent table lacks: a hint, not
+        # an error, because the sub-process may not use those columns. Shown again if the sub-process fails.
+        input_warnings: List[str] = []
+        for start, name in zip(start_nodes, input_names):
+            missing = missing_columns((start.config or {}).get(EXPECTED_COLUMNS_KEY), tables.get(name))
+            if missing:
+                shown = ", ".join(missing[:10]) + (f" and {len(missing) - 10} more" if len(missing) > 10 else "")
+                input_warnings.append(
+                    f"input '{name}' is missing columns its test dataset has: {shown}")
+        if input_warnings:
+            logger.warning(f"Sub-Workflow '{actual_name}': " + "; ".join(input_warnings))
+        inputs_info = [
+            {"name": name, "from_step": mapped_from.get(name), "rows": len(tables[name])}
+            for name in input_names
+        ]
+        total_in_rows = sum(len(t) for t in tables.values())
+
         # 5b. Child context: only what the sub-process needs. Nothing else of the parent's run
         # (its model, target column, scaler, current table, ...) leaks into the child.
         parent_ctx = context if isinstance(context, dict) else {}
@@ -412,7 +483,8 @@ class AddWorkflowRecipe(BaseRecipe):
             k: parent_ctx[k] for k in ("session_id", "auth_session_id", "_cached_sub_workflows") if k in parent_ctx
         }
         child_context.update({
-            "sub_workflow_input": in_df.copy(),             # only Workflow Inputs reads this
+            # only Workflow Inputs reads this: each step takes the table under its Input Name
+            SUB_WORKFLOW_INPUTS_CONTEXT_KEY: {name: df.copy() for name, df in tables.items()},
             "sub_workflow_params": dict(params),
             "_sub_workflow_stack": call_stack + [workflow_id],
             "_sub_workflow_result": result_holder,
@@ -493,6 +565,8 @@ class AddWorkflowRecipe(BaseRecipe):
                 f"❌ Sub-Workflow '{actual_name}' (ID: {workflow_id}) failed at step "
                 f"'{failed_node_id}' [Recipe: {failed_recipe}]: {failed_reason}"
             )
+            if input_warnings:
+                structured_warning += " Possible cause: " + "; ".join(input_warnings) + "."
             logger.error(structured_warning)
 
             if propagate_errors:
@@ -535,7 +609,9 @@ class AddWorkflowRecipe(BaseRecipe):
             "latest_version": version_info.get("latest_version"),
             "update_available": bool(version_info.get("update_available")),
             "parameters_used": sorted(params),          # names only: values may be sensitive
-            "input_records_received": len(in_df),
+            "input_records_received": total_in_rows,
+            "inputs": inputs_info,
+            **({"input_warnings": input_warnings} if input_warnings else {}),
             "output_records_emitted": len(out_df),
             "total_sub_steps_executed": total_sub_nodes,
             "sub_steps": sub_steps,
@@ -549,7 +625,8 @@ class AddWorkflowRecipe(BaseRecipe):
             "sub_workflow_name": actual_name,
             "duration_ms": elapsed_ms,
             "steps_count": total_sub_nodes,
-            "input_rows": len(in_df),
+            "input_rows": total_in_rows,
+            "inputs": inputs_info,
             "output_rows": len(out_df),
         }
 

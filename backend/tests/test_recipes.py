@@ -109,7 +109,8 @@ def test_all_recipes_have_valid_input_types():
         "boolean",
         "credential_dropdown",
         "json_editor",
-        "toggle"
+        "toggle",
+        "input_mapping",   # Add Workflow: one dropdown of connected steps per sub-process input
     }
 
     total_recipes = 0

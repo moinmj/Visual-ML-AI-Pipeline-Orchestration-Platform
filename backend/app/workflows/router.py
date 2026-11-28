@@ -1470,6 +1470,7 @@ async def list_workflows(
                 edges_count=len(wf.edges or []),
                 is_sub_workflow=bool(getattr(wf, "is_sub_workflow", None)),
                 latest_version=latest_versions.get(wf.id),
+                workflow_inputs=_input_names_of(wf),
             )
         )
 
@@ -1589,6 +1590,65 @@ async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depend
         "is_sub_workflow": bool(wf.is_sub_workflow),
         "latest_version": versions[0]["version"] if versions else None,
         "versions": jsonable_encoder(versions),
+    }
+
+
+def _input_names_of(wf: Any) -> List[str]:
+    """Input Names of a sub-workflow's Workflow Inputs steps ([] for other workflows)."""
+    if not getattr(wf, "is_sub_workflow", None):
+        return []
+    from backend.app.workflows.sub_workflows import workflow_inputs
+    try:
+        return [i["name"] for i in workflow_inputs(db_workflow_to_graph(wf))]
+    except Exception as e:
+        logger.debug(f"Could not read the inputs of workflow '{getattr(wf, 'id', '')}': {e}")
+        return []
+
+
+@router.get("/{workflow_id}/sub-workflow-inputs")
+async def list_workflow_sub_inputs(
+    workflow_id: str,
+    version: Optional[str] = Query(None, description="'latest' (default) or a saved version number"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    The Workflow Inputs steps of a sub-workflow, for the 'Input Mapping' of an 'Add Workflow' node:
+    one row per input (its Input Name), with its test dataset and that dataset's columns.
+    """
+    from backend.app.workflows.sub_workflows import dataset_columns, parse_version, workflow_inputs
+
+    res = await db.execute(select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active.is_(True)))
+    wf = res.scalar_one_or_none()
+    if wf is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workflow '{workflow_id}' not found.")
+    try:
+        pinned = parse_version(version)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    source: Any = wf
+    if pinned is not None:
+        v_res = await db.execute(select(WorkflowVersion).where(
+            WorkflowVersion.workflow_id == workflow_id, WorkflowVersion.version_number == pinned))
+        source = v_res.scalar_one_or_none()
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Version {pinned} of workflow '{workflow_id}' not found.")
+
+    inputs = workflow_inputs(db_workflow_to_graph(source))
+    for item in inputs:
+        ds_id = item["dataset_id"] or wf.dataset_id
+        item["dataset_id"] = ds_id
+        item["dataset_name"] = None
+        if ds_id:
+            ds = (await db.execute(select(Dataset).where(Dataset.id == str(ds_id)))).scalar_one_or_none()
+            item["dataset_name"] = ds.name if ds is not None else None
+        item["columns"] = await dataset_columns(db, ds_id) or []
+    return {
+        "workflow_id": wf.id,
+        "name": clean_workbook_name(wf.name) or wf.name,
+        "version": pinned if pinned is not None else "latest",
+        "is_sub_workflow": bool(wf.is_sub_workflow),
+        "inputs": inputs,
     }
 
 
@@ -3438,6 +3498,7 @@ async def infer_workflow_schema(
     edges = payload.edges
     node_configs = payload.node_configs or {}
 
+    workflow_dataset_id = payload.dataset_id
     # If workflow_id provided but nodes/edges omitted, load from saved workflow
     if (not nodes or len(nodes) == 0) and payload.workflow_id:
         result = await db.execute(select(Workflow).where(Workflow.id == payload.workflow_id))
@@ -3447,6 +3508,7 @@ async def infer_workflow_schema(
             edges = wf.edges or []
             if not node_configs and wf.node_configs:
                 node_configs = wf.node_configs
+            workflow_dataset_id = workflow_dataset_id or wf.dataset_id
 
     nodes = nodes or []
     edges = edges or []
@@ -3456,7 +3518,8 @@ async def infer_workflow_schema(
         edges=edges,
         node_configs=node_configs,
         session_id=payload.session_id,
-        db=db
+        db=db,
+        workflow_dataset_id=workflow_dataset_id,
     )
 
 
