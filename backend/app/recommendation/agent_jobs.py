@@ -12,6 +12,7 @@ from backend.app.core.tenant_context import set_current_tenant_id, set_current_u
 from backend.app.recommendation.agent_audit_log import audit, reset_audit_job, set_audit_job
 from backend.app.recommendation.agent_summary_store import save_agent_summary
 from backend.app.recommendation.agent_telemetry import telemetry_run, track
+from backend.app.recommendation.agent_workflow_format import with_frontend_workflow
 
 
 class AgentQueueFullError(Exception):
@@ -225,6 +226,7 @@ class AgentJobManager:
             requested_target=requested_target,
             requested_task_type=requested_task_type,
         )
+        with_frontend_workflow(result)  # best candidate's workflow in the frontend's shape
         # Keep the run's query + summary in the database. A failed save returns None and
         # never fails the job.
         if user_id is not None:
