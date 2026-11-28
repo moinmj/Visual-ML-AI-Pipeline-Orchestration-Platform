@@ -114,7 +114,12 @@ def test_timeout_is_enforced_and_child_stops_before_next_step():
 @pytest.mark.parametrize("child, expected", [
     ({"id": "w", "name": "Two starts", "edges": [{"source": "s1", "target": "e"}],
       "nodes": [{"id": "s1", "recipe_id": "workflow_start"}, {"id": "s2", "recipe_id": "workflow_start"},
-                {"id": "e", "recipe_id": "workflow_end"}]}, "2 Workflow Inputs steps"),
+                {"id": "e", "recipe_id": "workflow_end"}]}, "same Input Name"),   # several inputs need names
+    ({"id": "w", "name": "Named, one loose", "edges": [{"source": "s1", "target": "e"}],
+      "nodes": [{"id": "s1", "recipe_id": "workflow_start"}, {"id": "s2", "recipe_id": "workflow_start"},
+                {"id": "e", "recipe_id": "workflow_end"}],
+      "node_configs": {"s1": {"input_name": "sales"}, "s2": {"input_name": "customers"}}},
+     "not connected to its Workflow Inputs 'customers'"),
     ({"id": "w", "name": "Two ends", "edges": [{"source": "s", "target": "e1"}, {"source": "s", "target": "e2"}],
       "nodes": [{"id": "s", "recipe_id": "workflow_start"}, {"id": "e1", "recipe_id": "workflow_end"},
                 {"id": "e2", "recipe_id": "workflow_end"}]}, "2 Workflow Output steps"),

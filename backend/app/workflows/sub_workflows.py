@@ -16,8 +16,12 @@ Versions: whenever a workflow with Workflow Inputs and Workflow Output steps is 
 added to workflow_versions. An Add Workflow node runs "latest" (the workflow as saved now) unless
 its workflow_version setting pins a version number.
 
+Several inputs: a sub-process can have several Workflow Inputs steps, each with an 'Input Name'.
+The parent's Add Workflow step maps each name to one of its connected steps (input_mapping);
+see "Several Workflow Inputs" below.
+
 Parameters (no longer shown in the step settings; workflows saved with them keep working),
-declared on the child's Workflow Inputs step and checked by Add Workflow:
+declared on the child's Workflow Inputs step(s) and checked by Add Workflow:
   parameters: [{"name", "type", "required", "default", "description"}]   type: string|integer|number|boolean
 Child steps use a parameter as {{params.<name>}} in any text setting.
 """
@@ -64,6 +68,110 @@ def has_both_anchors(nodes: Any) -> bool:
         return False
     recipes = {_recipe_of(n) for n in nodes}
     return bool(recipes & START_ANCHOR_IDS) and bool(recipes & END_ANCHOR_IDS)
+
+
+# ── Several Workflow Inputs ────────────────────────────────────────────────
+# A sub-process can have several Workflow Inputs steps, each with its own 'Input Name' (for example
+# 'sales' and 'customers'). The name is only a label. The parent's Add Workflow step decides which
+# connected table goes into which input with its 'input_mapping' setting: {input name: parent step id}.
+# A step with no Input Name is called 'input', so sub-processes with one input work as before.
+
+DEFAULT_INPUT_NAME = "input"
+SUB_WORKFLOW_INPUTS_CONTEXT_KEY = "sub_workflow_inputs"     # {input name: table} handed to the child run
+EXPECTED_COLUMNS_KEY = "__expected_columns"                 # runtime only: columns of the input's test dataset
+
+
+def _config_of(node: Any) -> Dict[str, Any]:
+    if isinstance(node, dict):
+        cfg = node.get("config")
+        data = node.get("data")
+        if not isinstance(cfg, dict) and isinstance(data, dict):
+            cfg = data.get("config")
+        return cfg if isinstance(cfg, dict) else {}
+    return getattr(node, "config", None) or {}
+
+
+def input_name_of(config: Any) -> str:
+    """The Input Name of a Workflow Inputs step ('input' when left empty)."""
+    name = str((config or {}).get("input_name") or "").strip() if isinstance(config, dict) else ""
+    return name or DEFAULT_INPUT_NAME
+
+
+def workflow_inputs(graph: Any) -> List[Dict[str, Any]]:
+    """One entry per Workflow Inputs step of a sub-process graph, in canvas order."""
+    out = []
+    for n in getattr(graph, "nodes", None) or []:
+        if _recipe_of(n) not in START_ANCHOR_IDS:
+            continue
+        cfg = _config_of(n)
+        out.append({
+            "name": input_name_of(cfg),
+            "node_id": str(getattr(n, "id", "") or ""),
+            "label": getattr(n, "label", None) or "Workflow Inputs",
+            "dataset_id": cfg.get("dataset_id") or None,
+            "description": cfg.get("description") or "",
+        })
+    return out
+
+
+def duplicate_input_names(names: Sequence[str]) -> List[str]:
+    """Input Names used by more than one Workflow Inputs step (compared ignoring case)."""
+    seen: Dict[str, int] = {}
+    for n in names:
+        seen[n.lower()] = seen.get(n.lower(), 0) + 1
+    return sorted({n for n in names if seen[n.lower()] > 1})
+
+
+def match_inputs(
+    input_names: Sequence[str],
+    connected: Dict[str, Any],
+    mapping: Any,
+    single_table: Any = None,
+) -> Tuple[Dict[str, Any], Dict[str, str], List[str]]:
+    """
+    Decides which parent table goes into which Workflow Inputs step.
+      input_names   the sub-process's Input Names
+      connected     {parent step id: table} for every step connected into Add Workflow (in order)
+      mapping       Add Workflow's 'input_mapping' setting: {input name: parent step id}
+      single_table  the table the engine routed to Add Workflow's input (used with one connection)
+    Returns ({input name: table}, {input name: parent step id used}, problems). Never guesses by
+    order: with several tables, every input must be mapped.
+    """
+    mapping = {str(k).strip(): str(v).strip() for k, v in (mapping or {}).items()
+               if str(k).strip() and v is not None and str(v).strip()} if isinstance(mapping, dict) else {}
+    tables: Dict[str, Any] = {}
+    used: Dict[str, str] = {}
+    problems: List[str] = []
+
+    for name in input_names:
+        src = mapping.get(name)
+        if src:
+            if src in connected:
+                tables[name], used[name] = connected[src], src
+            else:
+                problems.append(
+                    f"input '{name}' is mapped to step '{src}', which is not connected to this Add Workflow step")
+        elif len(input_names) == 1 and len(connected) <= 1:
+            # One input and at most one table: no choice to make (same as before several inputs existed)
+            tables[name] = single_table
+            if connected:
+                used[name] = next(iter(connected))
+        elif len(input_names) == 1:
+            problems.append(
+                f"{len(connected)} tables are connected but the sub-process has one input ('{name}'); "
+                "choose which table it gets in 'Input Mapping'")
+        else:
+            problems.append(f"input '{name}' has no table; choose one in 'Input Mapping'")
+    return tables, used, problems
+
+
+def missing_columns(expected: Any, table: Any) -> List[str]:
+    """Columns of an input's test dataset that the table from the parent doesn't have."""
+    cols = getattr(table, "columns", None)
+    if not isinstance(expected, (list, tuple)) or cols is None:
+        return []
+    have = {str(c) for c in cols}
+    return [str(c) for c in expected if str(c) not in have]
 
 
 def definition_hash(nodes: Any, edges: Any, node_configs: Any) -> str:
@@ -220,6 +328,7 @@ async def load_sub_workflow_graph(
     graph.name = wf.name
     # The parent's table feeds this sub-process's Workflow Inputs, so its own dataset isn't loaded
     await preload_workflow_datasets(workflow=graph, db=db, tenant_id=tenant_id, load_workflow_inputs_data=False)
+    await attach_expected_columns(graph, db, tenant_id)
     await preload_workflow_credentials(workflow=graph, db=db, tenant_id=tenant_id)
     await preload_sub_workflows(graph, db, tenant_id, call_stack=list(call_stack) + [workflow_id])
     info = {
@@ -228,6 +337,41 @@ async def load_sub_workflow_graph(
         "update_available": bool(pinned is not None and latest is not None and pinned < latest),
     }
     return graph, info
+
+
+async def dataset_columns(db: AsyncSession, dataset_id: Any, tenant_id: Optional[int] = None) -> Optional[List[str]]:
+    """Column names of a saved dataset from its profile (None when unknown). Reads no data file."""
+    if not dataset_id or db is None:
+        return None
+    from backend.app.datasets.models import Dataset
+    try:
+        q = select(Dataset).where(Dataset.id == str(dataset_id))
+        if tenant_id is not None:
+            q = q.where(Dataset.tenant_id == tenant_id)
+        ds = (await db.execute(q)).scalar_one_or_none()
+        cols = (ds.profile or {}).get("columns") if ds is not None and isinstance(ds.profile, dict) else None
+        if isinstance(cols, dict):
+            return [str(c) for c in cols]
+        if isinstance(cols, list):
+            return [str(c.get("name") if isinstance(c, dict) else c) for c in cols]
+    except Exception as e:
+        logger.debug(f"Could not read the columns of dataset '{dataset_id}': {e}")
+    return None
+
+
+async def attach_expected_columns(graph: Any, db: AsyncSession, tenant_id: Optional[int]) -> None:
+    """
+    Stores on each Workflow Inputs step (runtime-only key) the columns of the dataset it was built
+    and tested with, so Add Workflow can say which columns the parent's table is missing.
+    """
+    for n in getattr(graph, "nodes", None) or []:
+        if _recipe_of(n) not in START_ANCHOR_IDS:
+            continue
+        cfg = dict(n.config or {})
+        cols = await dataset_columns(db, cfg.get("dataset_id") or getattr(graph, "dataset_id", None), tenant_id)
+        if cols:
+            cfg[EXPECTED_COLUMNS_KEY] = cols
+            n.config = cfg
 
 
 async def preload_sub_workflows(
@@ -380,12 +524,25 @@ def apply_parameter_defaults(graph: Any) -> Dict[str, Any]:
     """
     nodes = list(getattr(graph, "nodes", None) or [])
     starts = [n for n in nodes if _recipe_of(n) in START_ANCHOR_IDS]
-    if len(starts) != 1:
+    if not starts:
         return {}
-    values, _problems = resolve_parameters((starts[0].config or {}).get("parameters"), {})
+    values, _problems = resolve_parameters(declared_parameters(starts), {})
     values = {k: v for k, v in values.items() if v is not None}   # no default: leave the reference as written
     if values:
         for n in nodes:
-            if n is not starts[0] and n.config:
+            if not any(n is s for s in starts) and n.config:
                 n.config = substitute_params(n.config, values)
     return values
+
+
+def declared_parameters(start_nodes: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Parameters declared on all Workflow Inputs steps together (first declaration of a name wins)."""
+    out: List[Dict[str, Any]] = []
+    names = set()
+    for s in start_nodes:
+        for p in _as_list(_config_of(s).get("parameters")):
+            name = str(p.get("name") or "").strip()
+            if name and name not in names:
+                names.add(name)
+                out.append(p)
+    return out
