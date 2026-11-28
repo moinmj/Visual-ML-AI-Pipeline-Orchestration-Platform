@@ -58,11 +58,39 @@ class GoogleCalendarConnectorRecipe(BaseRecipe):
             "properties": {
                 "resource": {
                     "type": "string",
-                    "title": "Calendar Resource",
+                    "title": "Calendar Resource / Action",
                     "input_type": "dropdown",
-                    "enum": ["Events", "Calendars"],
+                    "enum": ["Events", "Calendars", "Create Event"],
                     "default": "Events",
-                    "description": "Select the Google Calendar resource to query (Events or Calendars list)."
+                    "description": "Read Events/Calendars or Create Event from upstream lead/workflow data."
+                },
+                "event_summary": {
+                    "type": "string",
+                    "title": "Event Title (For Create Event)",
+                    "input_type": "text",
+                    "default": "",
+                    "description": "Optional event title. Auto-generated from upstream lead_name / synthesis if blank."
+                },
+                "event_start": {
+                    "type": "string",
+                    "title": "Event Start (ISO-8601)",
+                    "input_type": "text",
+                    "default": "",
+                    "description": "Optional start datetime (e.g. 2026-12-01T10:00:00Z). Defaults to tomorrow 10:00 UTC."
+                },
+                "event_end": {
+                    "type": "string",
+                    "title": "Event End (ISO-8601)",
+                    "input_type": "text",
+                    "default": "",
+                    "description": "Optional end datetime (e.g. 2026-12-01T11:00:00Z). Defaults to +1 hour."
+                },
+                "event_location": {
+                    "type": "string",
+                    "title": "Event Location (Optional)",
+                    "input_type": "text",
+                    "default": "Property Viewing / Google Meet",
+                    "description": "Location or meeting link for Create Event."
                 },
                 "calendar_id": {
                     "type": "string",
@@ -165,7 +193,70 @@ class GoogleCalendarConnectorRecipe(BaseRecipe):
         delivery_status = "SIMULATED"
         status_msg = ""
 
-        if not simulation_mode and token and not token.startswith("mock") and len(token) >= 20:
+        if resource == "Create Event":
+            from datetime import timedelta
+            up_df = inputs.get("dataframe")
+            row_dict = up_df.iloc[0].to_dict() if (up_df is not None and hasattr(up_df, "empty") and not up_df.empty) else {}
+            lead_name = str(row_dict.get("lead_name") or row_dict.get("LEAD_NAME") or row_dict.get("name") or "").strip()
+            syn_text = str(row_dict.get("final_synthesis") or row_dict.get("synthesized_response") or row_dict.get("inquiry") or "").strip()
+            ev_summary = str(config.get("event_summary") or "").strip() or (f"Viewing / Meeting: {lead_name}" if lead_name else "Booked Pipeline Event")
+            ev_desc = syn_text or str(row_dict.get("document") or "Scheduled via Datalect Workflow")
+            ev_loc = str(config.get("event_location") or "Property Viewing / Google Meet").strip()
+            now_dt = datetime.now(timezone.utc)
+            default_start = (now_dt + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+            ev_start = str(config.get("event_start") or "").strip() or default_start.isoformat().replace("+00:00", "Z")
+            ev_end = str(config.get("event_end") or "").strip() or (default_start + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+            if not simulation_mode and token and not token.startswith("mock") and len(token) >= 20:
+                try:
+                    encoded_cal = urllib.parse.quote(calendar_id, safe="")
+                    url = f"https://www.googleapis.com/calendar/v3/calendars/{encoded_cal}/events"
+                    body_bytes = json.dumps({
+                        "summary": ev_summary,
+                        "description": ev_desc,
+                        "location": ev_loc,
+                        "start": {"dateTime": ev_start},
+                        "end": {"dateTime": ev_end},
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        url, data=body_bytes,
+                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=12) as response:
+                        if response.status in (200, 201):
+                            created = json.loads(response.read().decode("utf-8"))
+                            records.append({
+                                "id": created.get("id", ""),
+                                "summary": created.get("summary", ev_summary),
+                                "start_time": ev_start,
+                                "end_time": ev_end,
+                                "location": ev_loc,
+                                "status": created.get("status", "confirmed"),
+                                "description": ev_desc,
+                                "created_at": now_dt.isoformat(),
+                            })
+                            delivery_status = "LIVE"
+                            status_msg = f"Created live Google Calendar event '{ev_summary}'."
+                except Exception as ex:
+                    logger.warning(f"Google Calendar Create Event fallback: {ex}")
+                    status_msg = f"Google Calendar Create Event failed ({ex}). Created simulated booking."
+
+            if not records:
+                records.append({
+                    "id": f"gcal_booked_{int(now_dt.timestamp())}",
+                    "summary": ev_summary,
+                    "start_time": ev_start,
+                    "end_time": ev_end,
+                    "location": ev_loc,
+                    "status": "confirmed_simulated",
+                    "description": ev_desc,
+                    "created_at": now_dt.isoformat(),
+                })
+                if not status_msg:
+                    status_msg = f"Booked simulated Google Calendar event '{ev_summary}' (Simulation Mode)."
+
+        elif not simulation_mode and token and not token.startswith("mock") and len(token) >= 20:
             try:
                 encoded_cal = urllib.parse.quote(calendar_id, safe="")
                 url = f"https://www.googleapis.com/calendar/v3/calendars/{encoded_cal}/events?maxResults={min(limit, 100)}"

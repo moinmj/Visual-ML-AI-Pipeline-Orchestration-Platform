@@ -221,3 +221,53 @@ def test_hub_receives_agent_description_and_worker_receives_hub_instruction():
 
     assert res.status == "SUCCESS"
     assert res.node_outputs["hub"]["final_synthesis"] == "Done with pricing"
+
+
+def test_finish_routes_only_to_terminal_node_and_not_cycle_workers():
+    wg = WorkflowGraph(
+        nodes=[
+            WorkflowNode(id="ingest", recipe_id="manual_data_entry", config={"data": [{"lead_name": "Sara Khan", "phone": "+971501234567", "inquiry": "2BR Marina"}]}),
+            WorkflowNode(id="hub", recipe_id="multi_agent_orchestrator", config={"query": "Qualify Sara and book", "max_iterations": 5, "worker_roles": ["Researcher"]}),
+            WorkflowNode(id="twilio", recipe_id="twilio_connector", config={"channel": "WhatsApp Message", "simulation_mode": True}),
+            WorkflowNode(id="gcal", recipe_id="google_calendar", config={"resource": "Create Event", "simulation_mode": True}),
+        ],
+        edges=[
+            WorkflowEdge(source="ingest", target="hub"),
+            WorkflowEdge(source="hub", target="twilio"),
+            WorkflowEdge(source="twilio", target="hub"),
+            WorkflowEdge(source="hub", target="gcal"),
+        ],
+    )
+
+    hub_turns = {"n": 0}
+
+    def fake_llm(system_prompt, user_prompt, **kwargs):
+        hub_turns["n"] += 1
+        if hub_turns["n"] == 1:
+            content = json.dumps({"next_node_id": "twilio", "answer": "Send WhatsApp to Sara about Listing M-204"})
+        else:
+            content = json.dumps({"next_node_id": "FINISH", "answer": "Sara confirmed Tue 10am viewing"})
+        return {
+            "content": content,
+            "execution_mode": "ONLINE_LIVE",
+            "provider_used": "groq",
+            "model_used": "test-model",
+            "fallback_reason": "None (Live Online LLM)",
+        }
+
+    with patch("backend.app.recipes.agents.llm_client.call_live_llm", side_effect=fake_llm):
+        res = DAGExecutor.execute_workflow(execution_id="test_finish_terminal_001", workflow=wg, include_node_outputs=True)
+
+    assert res.status == "SUCCESS"
+    assert [t["node_id"] for t in res.execution_trace] == ["ingest", "hub", "twilio", "hub", "gcal"]
+    # Verify Twilio received hub_instruction + phone and added columns
+    tw_df = res.node_outputs["twilio"]["dataframe"]
+    tw_rows = tw_df["records"] if isinstance(tw_df, dict) else tw_df.to_dict(orient="records")
+    assert tw_rows[0]["twilio_channel"] == "WhatsApp Message"
+    assert "971501234567" in str(tw_rows[0]["twilio_recipient"])
+    assert "Sara" in tw_rows[0]["twilio_message"]
+    # Verify Google Calendar created 1 booked event for Sara Khan
+    gc_df = res.node_outputs["gcal"]["dataframe"]
+    gc_rows = gc_df["records"] if isinstance(gc_df, dict) else gc_df.to_dict(orient="records")
+    assert len(gc_rows) == 1
+    assert "Sara Khan" in gc_rows[0]["summary"]

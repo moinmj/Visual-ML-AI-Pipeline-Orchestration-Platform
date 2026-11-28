@@ -573,6 +573,20 @@ class DAGExecutor:
             total_steps = 0
             max_total_steps = len(ordered_nodes) + 1
 
+        def _can_reach(start_id: str, goal_id: str) -> bool:
+            """Returns True if start_id can reach goal_id along directed edges."""
+            seen = {start_id}
+            q = deque([start_id])
+            while q:
+                c = q.popleft()
+                for edge_out in out_edges_map.get(c, []):
+                    if edge_out.target == goal_id:
+                        return True
+                    if edge_out.target not in seen:
+                        seen.add(edge_out.target)
+                        q.append(edge_out.target)
+            return False
+
         def _select_next_edges(src_node: Any, outputs: Dict[str, Any]) -> List[Any]:
             edges_out = out_edges_map.get(src_node.id, [])
             if not edges_out:
@@ -587,8 +601,11 @@ class DAGExecutor:
             if next_id is not None:
                 next_str = str(next_id).strip()
                 if next_str.upper() in ("FINISH", "DONE", "NONE", ""):
-                    # Only follow edges to non-cycle / terminal nodes (not back into already-visited cycle)
-                    return [e for e in edges_out if visit_counts.get(e.target, 0) == 0 and e.target not in {a["node_id"] for a in available_agents_map.get(src_node.id, []) if a["recipe_id"] in ("llm_agent", "multi_agent_orchestrator", "web_browsing_agent", "document_qa_agent", "multimodal_agent", "code_execution_sandbox", "rag_pipeline")}]
+                    # Only follow edges to terminal/non-cycle nodes (exclude any worker spoke that loops back to src_node)
+                    return [
+                        e for e in edges_out
+                        if visit_counts.get(e.target, 0) == 0 and not _can_reach(e.target, src_node.id)
+                    ]
                 matched = [e for e in edges_out if e.target == next_str]
                 if matched:
                     return matched
