@@ -205,7 +205,14 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         for val in df[task_col]:
             goal_str = direct_query if direct_query else str(val or "")
             plan, worker_dict, fallback_out = _orchestrate_team(goal_str, worker_roles)
+            visited_ids = list(dict.fromkeys(
+                str(o.get("node_id")) for o in prior_obs if isinstance(o, dict) and o.get("node_id")
+            ))
             obs_block = f"\nPrior Agent Observations: {json.dumps(prior_obs, default=str)[:1500]}" if prior_obs else ""
+            visited_block = (
+                f"\nAlready Visited Agents: [{', '.join(visited_ids)}] — do NOT re-route to an already-visited agent unless retrying a failure; pick the next unvisited agent or FINISH."
+                if visited_ids else ""
+            )
             routing_instr = ""
             if can_route:
                 agents_desc = ", ".join(
@@ -213,7 +220,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     for a in available_agents
                 )
                 routing_instr = (
-                    f"\nConnected Downstream Agents: [{agents_desc}]\n"
+                    f"\nConnected Downstream Agents: [{agents_desc}]{visited_block}\n"
                     'Reply strictly in JSON: {"next_node_id": "<node_id or FINISH>", "answer": "<instruction or final synthesis>"}.'
                 )
             llm_res = call_live_llm(
