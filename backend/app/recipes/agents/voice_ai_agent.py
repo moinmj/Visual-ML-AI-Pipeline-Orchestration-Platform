@@ -195,7 +195,9 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 if resp.status_code in (200, 201):
                     data = resp.json()
                     return {"ok": True, "call_id": data.get("call_id", ""), "call_status": data.get("status", "queued"), "raw": data}
-                return {"ok": False, "reason": f"Bland: {_classify_http_error(resp.status_code, resp.text)}"}
+                detail = resp.text[:180].strip() if resp.status_code == 400 else ""
+                err_msg = _classify_http_error(resp.status_code, resp.text)
+                return {"ok": False, "reason": f"Bland: {err_msg}" + (f" ({detail})" if detail else "")}
 
             if provider == "retell":
                 payload = {
@@ -259,6 +261,10 @@ class VoiceAiAgentRecipe(BaseRecipe):
             to_num = str(row.get(phone_col) or default_phone).strip() if phone_col in df.columns else default_phone
             if to_num in ("nan", "None"):
                 to_num = default_phone
+            if to_num.endswith(".0") and to_num[:-2].isdigit():
+                to_num = to_num[:-2]
+            if to_num and not to_num.startswith("+") and to_num.isdigit() and len(to_num) >= 7:
+                to_num = f"+{to_num}"
             row_prompt = str(row.get(task_col) or "").strip() if (task_col and task_col in df.columns) else ""
             active_prompt = hub_instr or row_prompt or base_prompt
 
