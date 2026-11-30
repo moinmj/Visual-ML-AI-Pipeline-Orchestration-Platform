@@ -1605,6 +1605,25 @@ def _input_names_of(wf: Any) -> List[str]:
         return []
 
 
+async def _sub_workflow_inputs_detail(db: AsyncSession, wf: Any, source: Any = None) -> List[Dict[str, Any]]:
+    """
+    The Workflow Inputs steps of a sub-workflow with their test dataset and its columns.
+    `source` is the graph to read (a saved version or a run snapshot); default: the workflow as saved now.
+    """
+    from backend.app.workflows.sub_workflows import dataset_columns, workflow_inputs
+
+    inputs = workflow_inputs(db_workflow_to_graph(source if source is not None else wf))
+    for item in inputs:
+        ds_id = item["dataset_id"] or wf.dataset_id
+        item["dataset_id"] = ds_id
+        item["dataset_name"] = None
+        if ds_id:
+            ds = (await db.execute(select(Dataset).where(Dataset.id == str(ds_id)))).scalar_one_or_none()
+            item["dataset_name"] = ds.name if ds is not None else None
+        item["columns"] = await dataset_columns(db, ds_id) or []
+    return inputs
+
+
 @router.get("/{workflow_id}/sub-workflow-inputs")
 async def list_workflow_sub_inputs(
     workflow_id: str,
@@ -1614,8 +1633,9 @@ async def list_workflow_sub_inputs(
     """
     The Workflow Inputs steps of a sub-workflow, for the 'Input Mapping' of an 'Add Workflow' node:
     one row per input (its Input Name), with its test dataset and that dataset's columns.
+    GET /workflows/{id} returns the same list as 'workflow_inputs'; this endpoint also serves pinned versions.
     """
-    from backend.app.workflows.sub_workflows import dataset_columns, parse_version, workflow_inputs
+    from backend.app.workflows.sub_workflows import parse_version
 
     res = await db.execute(select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active.is_(True)))
     wf = res.scalar_one_or_none()
@@ -1634,15 +1654,7 @@ async def list_workflow_sub_inputs(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f"Version {pinned} of workflow '{workflow_id}' not found.")
 
-    inputs = workflow_inputs(db_workflow_to_graph(source))
-    for item in inputs:
-        ds_id = item["dataset_id"] or wf.dataset_id
-        item["dataset_id"] = ds_id
-        item["dataset_name"] = None
-        if ds_id:
-            ds = (await db.execute(select(Dataset).where(Dataset.id == str(ds_id)))).scalar_one_or_none()
-            item["dataset_name"] = ds.name if ds is not None else None
-        item["columns"] = await dataset_columns(db, ds_id) or []
+    inputs = await _sub_workflow_inputs_detail(db, wf, source)
     return {
         "workflow_id": wf.id,
         "name": clean_workbook_name(wf.name) or wf.name,
@@ -1780,6 +1792,12 @@ async def get_workflow(
             edges=exec_rec.snapshot_edges or []
         )
 
+        snapshot_inputs: List[Dict[str, Any]] = []
+        if wf.is_sub_workflow:
+            from types import SimpleNamespace
+            snapshot_inputs = await _sub_workflow_inputs_detail(db, wf, SimpleNamespace(
+                nodes=exec_rec.snapshot_nodes or [], edges=exec_rec.snapshot_edges or [],
+                node_configs=exec_rec.snapshot_node_configs or {}))
         clean_base_name = strip_run_label_from_name(wf.name) or wf.name
         safe_snapshot_nodes, safe_snapshot_configs = mask_workflow_configs_for_frontend(
             exec_rec.snapshot_nodes or [], exec_rec.snapshot_node_configs or {}
@@ -1798,7 +1816,8 @@ async def get_workflow(
             last_execution=hist_exec_dict,
             created_at=exec_rec.created_at or wf.created_at,
             updated_at=exec_rec.created_at or wf.updated_at,
-            is_active=wf.is_active
+            is_active=wf.is_active,
+            workflow_inputs=snapshot_inputs,
         )
 
     wf.datasets = await resolve_all_workflow_datasets(
@@ -1809,6 +1828,7 @@ async def get_workflow(
         node_configs=wf.node_configs or {},
         edges=wf.edges or []
     )
+    wf.workflow_inputs = await _sub_workflow_inputs_detail(db, wf) if wf.is_sub_workflow else []
     wf.workflow_id = wf.id
     wf.name = clean_workbook_name(wf.name) or wf.name
     if wf in db:
