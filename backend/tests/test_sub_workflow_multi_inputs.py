@@ -244,3 +244,24 @@ def test_input_without_parent_columns_uses_its_test_dataset_or_the_workflows():
                  workflow_dataset_id="ds-workflow")
     assert res.node_schemas["in_sales"].columns == ["customer_id", "amount"]
     assert any("ds-sales" in q for q in db.asked) and any("ds-workflow" in q for q in db.asked)
+
+
+# ── GET /workflows/{id} carries the inputs ─────────────────────────────────
+
+def test_get_workflow_response_has_workflow_inputs():
+    from backend.app.workflows import router as wf_router
+    from backend.app.workflows.schemas import WorkflowResponse
+
+    class _DB:
+        async def execute(self, _q):
+            profile = {"columns": {"customer_id": {}, "amount": {}}}
+            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(name="sales_2024", profile=profile))
+
+    child = _enrich_sales_child()
+    wf = SimpleNamespace(nodes=child["nodes"], edges=child["edges"], node_configs=child["node_configs"],
+                         dataset_id="ds-workflow")
+    inputs = asyncio.run(wf_router._sub_workflow_inputs_detail(_DB(), wf))
+    assert [i["name"] for i in inputs] == ["sales", "customers"]
+    assert inputs[0]["dataset_id"] == "ds-workflow" and inputs[0]["dataset_name"] == "sales_2024"
+    assert inputs[0]["columns"] == ["customer_id", "amount"]
+    assert "workflow_inputs" in WorkflowResponse.model_fields

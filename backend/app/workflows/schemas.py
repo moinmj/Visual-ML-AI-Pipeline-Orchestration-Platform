@@ -124,6 +124,13 @@ class WorkflowResponse(BaseModel):
     deleted_at: OptUTCDateTime = None
     created_at: UTCDateTime
     updated_at: UTCDateTime
+    workflow_inputs: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Sub-workflows only: one entry per Workflow Inputs step {name, node_id, label, dataset_id, "
+            "dataset_name, description, columns}, for the 'Input Mapping' of an Add Workflow node"
+        ),
+    )
     model_config = {"from_attributes": True}
 
     @model_validator(mode="after")
