@@ -330,7 +330,17 @@ class LlmAgentRecipe(BaseRecipe):
                 ans = sim_ans
                 trajectory = sim_trajectory
                 if can_route and routed_next_node is None:
-                    routed_next_node = "FINISH"
+                    visited_ids = {
+                        str(o.get("node_id")) for o in prior_obs if isinstance(o, dict) and o.get("node_id")
+                    }
+                    routed_next_node = next(
+                        (
+                            a["node_id"]
+                            for a in available_agents
+                            if a.get("is_cycle_spoke", True) and a["node_id"] not in visited_ids
+                        ),
+                        "FINISH",
+                    )
 
             final_answers.append(ans)
             thoughts.append(trajectory)

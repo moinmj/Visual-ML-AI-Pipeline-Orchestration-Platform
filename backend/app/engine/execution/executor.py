@@ -545,6 +545,19 @@ class DAGExecutor:
         for edge in workflow.edges:
             out_edges_map[edge.source].append(edge)
 
+        def _reaches(start_id: str, target_id: str) -> bool:
+            seen, stack = set(), [start_id]
+            while stack:
+                cur = stack.pop()
+                if cur == target_id:
+                    return True
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                for edge in out_edges_map.get(cur, []):
+                    stack.append(edge.target)
+            return False
+
         available_agents_map: Dict[str, List[Dict[str, Any]]] = {}
         for nid_k, edges_list in out_edges_map.items():
             avail = []
@@ -557,6 +570,7 @@ class DAGExecutor:
                         "label": tgt.label or tgt.recipe_id,
                         "description": (tgt.config or {}).get("agent_description") or tgt.label or tgt.recipe_id,
                         "source_handle": getattr(e, "source_handle", None),
+                        "is_cycle_spoke": is_cyclic and _reaches(tgt.id, nid_k),
                     })
             available_agents_map[nid_k] = avail
 

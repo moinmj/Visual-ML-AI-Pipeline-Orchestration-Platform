@@ -246,7 +246,14 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     if routed_next_node is None:
                         routed_next_node = "FINISH"
             elif can_route and routed_next_node is None:
-                routed_next_node = "FINISH"
+                routed_next_node = next(
+                    (
+                        a["node_id"]
+                        for a in available_agents
+                        if a.get("is_cycle_spoke", True) and a["node_id"] not in visited_ids
+                    ),
+                    "FINISH",
+                )
 
             if not first_worker_dict:
                 first_worker_dict = worker_dict
