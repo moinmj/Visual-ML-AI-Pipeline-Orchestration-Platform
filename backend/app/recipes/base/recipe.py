@@ -31,6 +31,9 @@ class RecipeMetadata(BaseModel):
     # True = implemented and usable. False = planned / "coming soon": listed so the
     # frontend can show it, but it cannot be run, tested or validated yet.
     enabled: bool = True
+    # False = hidden by an administrator in the 'recipes' table: left out of the recipe list,
+    # but workflows that already use it keep running.
+    is_active: bool = True
     # Official recipe icon slug and static asset URL
     icon: Optional[str] = None
     icon_url: Optional[str] = None
