@@ -69,7 +69,7 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    # recipes.connector_id -> connector_types.id, when connector_types exists in this database (PostgreSQL).
+    # workflow_recipes.connector_id -> connector_types.id, when connector_types exists in this database (PostgreSQL).
     # Idempotent: skipped when the constraint is already there.
     if not _IS_SQLITE:
         try:
@@ -79,12 +79,12 @@ async def init_db():
                     "SELECT 1 FROM pg_constraint WHERE conname = 'fk_recipes_connector_id'"))).scalar()
                 if has_ct and not has_fk:
                     await conn.execute(text(
-                        "ALTER TABLE recipes ADD CONSTRAINT fk_recipes_connector_id FOREIGN KEY (connector_id) "
+                        "ALTER TABLE workflow_recipes ADD CONSTRAINT fk_recipes_connector_id FOREIGN KEY (connector_id) "
                         "REFERENCES connector_types (id) ON DELETE SET NULL"))
         except Exception:
             pass
 
-    # Fill the recipes table from the code (never changes is_active) and load which recipes are hidden
+    # Fill the workflow_recipes table from the code (never changes is_active) and load which recipes are hidden
     try:
         import backend.app.recipes  # noqa: F401  registers every recipe
         from backend.app.recipes.catalog import refresh_inactive, sync_recipe_catalog

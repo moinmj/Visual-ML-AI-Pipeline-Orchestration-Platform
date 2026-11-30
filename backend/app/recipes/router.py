@@ -21,14 +21,14 @@ CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 async def list_recipes(
     category: Optional[str] = Query(None, description="Filter by category"),
     enabled: Optional[bool] = Query(None, description="true = only usable recipes, false = only upcoming ones; omit for all"),
-    include_inactive: bool = Query(False, description="true = also list recipes hidden in the recipes table (for admins)"),
+    include_inactive: bool = Query(False, description="true = also list recipes hidden in the workflow_recipes table (for admins)"),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Retrieve the entire recipe catalog. Implemented recipes have "enabled": true;
     planned / coming-soon recipes are included with "enabled": false (show them
     in the list, but they cannot be run yet).
-    Recipes hidden in the 'recipes' table ("is_active": false) are left out unless include_inactive=true.
+    Recipes hidden in the 'workflow_recipes' table ("is_active": false) are left out unless include_inactive=true.
     """
     from backend.app.recipes.catalog import refresh_inactive
     await refresh_inactive(db)   # a change made directly in the table shows on the next request
@@ -60,7 +60,7 @@ async def update_recipe_status(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    **Show or hide a recipe** (stored in the 'recipes' table, applies to all tenants).
+    **Show or hide a recipe** (stored in the 'workflow_recipes' table, applies to all tenants).
 
     A hidden recipe is left out of the recipe list, so nobody can add it to a workflow.
     Workflows that already use it keep running. No code change or redeploy is needed.
@@ -69,7 +69,7 @@ async def update_recipe_status(
     row = await set_recipe_active(db, recipe_id, body.is_active, user_id=getattr(user, "sub", None))
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"Recipe '{recipe_id}' is not in the recipes table.")
+                            detail=f"Recipe '{recipe_id}' is not in the workflow_recipes table.")
     return {
         "recipe_id": row.recipe_id,
         "name": row.name,

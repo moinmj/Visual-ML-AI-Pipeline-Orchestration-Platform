@@ -257,8 +257,11 @@ _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
 class RecipeRegistry:
     def __init__(self):
         self._recipes: Dict[str, BaseRecipe] = {}
-        # Recipes hidden in the 'recipes' table (is_active = false); see backend/app/recipes/catalog.py
+        # Recipes hidden in the 'workflow_recipes' table (is_active = false); see backend/app/recipes/catalog.py
         self._inactive: set = set()
+        # From workflow_recipes: connector_types id per recipe, and rows that have no code ("coming soon")
+        self._connector_ids: Dict[str, int] = {}
+        self._table_only: Dict[str, RecipeMetadata] = {}
         self._aliases: Dict[str, str] = {
             "translation": "text_translation",
             "summarization": "text_summarization",
@@ -626,8 +629,21 @@ class RecipeRegistry:
         logger.debug(f"Registered recipe: {recipe.recipe_id} ({recipe.name})")
 
     def set_inactive(self, recipe_ids) -> None:
-        """Recipes hidden from the recipe list (from the 'recipes' table). They still run."""
+        """Recipes hidden from the recipe list (from the 'workflow_recipes' table). They still run."""
         self._inactive = {str(r) for r in (recipe_ids or [])}
+
+    def set_table_catalog(self, connector_ids: Dict[str, int], table_only: Dict[str, RecipeMetadata]) -> None:
+        """
+        From the workflow_recipes table: connector ids, and recipes that exist only in the table.
+        Those are listed as "coming soon" (enabled: false) until a recipe class with the same
+        recipe_id is written; they cannot run.
+        """
+        self._connector_ids = dict(connector_ids or {})
+        self._table_only = dict(table_only or {})
+
+    def code_metadata(self) -> List[RecipeMetadata]:
+        """Every recipe the code defines (implemented + planned), hidden ones included, no table-only rows."""
+        return [m for m in self.list_all(include_inactive=True) if m.recipe_id not in self._table_only]
 
     def inactive_ids(self) -> set:
         return set(self._inactive)
@@ -645,6 +661,7 @@ class RecipeRegistry:
         meta.group = group
         meta.subgroup = subgroup
         meta.is_active = recipe.recipe_id not in self._inactive
+        meta.connector_id = self._connector_ids.get(recipe.recipe_id)
         if not meta.icon:
             from backend.app.recipes.base.icons import resolve_recipe_icon
             meta.icon, meta.icon_url = resolve_recipe_icon(
@@ -656,12 +673,19 @@ class RecipeRegistry:
         return meta
 
     def _planned(self) -> Dict[str, RecipeMetadata]:
-        """Planned recipes that are not implemented yet (a registered class always wins)."""
+        """
+        Recipes that are not implemented yet (a registered class always wins): the planned list in
+        code, then rows that exist only in the workflow_recipes table.
+        """
         from backend.app.recipes.base.planned_recipes import PLANNED_RECIPES
-        return {
+        out = {
             rid: meta for rid, meta in PLANNED_RECIPES.items()
             if rid not in self._recipes and self._aliases.get(rid) not in self._recipes
         }
+        for rid, meta in self._table_only.items():
+            if rid not in out and rid not in self._recipes and self._aliases.get(rid) not in self._recipes:
+                out[rid] = meta
+        return out
 
     def get(self, recipe_id: str) -> BaseRecipe:
         """
@@ -697,14 +721,15 @@ class RecipeRegistry:
 
     def _planned_with_status(self, meta: RecipeMetadata) -> RecipeMetadata:
         # copy: PLANNED_RECIPES entries are shared and must not be changed
-        return meta.model_copy(update={"is_active": meta.recipe_id not in self._inactive})
+        return meta.model_copy(update={"is_active": meta.recipe_id not in self._inactive,
+                                       "connector_id": self._connector_ids.get(meta.recipe_id)})
 
     def list_all(self, category: Optional[str] = None, enabled: Optional[bool] = None,
                  include_inactive: bool = False) -> List[RecipeMetadata]:
         """
         All recipes for the catalog: implemented ones ("enabled": true) followed by
         planned ones ("enabled": false). Optional filters: category, enabled.
-        Recipes hidden in the 'recipes' table ("is_active": false) are left out unless
+        Recipes hidden in the 'workflow_recipes' table ("is_active": false) are left out unless
         include_inactive is True.
         """
         metas = [self._to_metadata_with_group(r) for r in self._recipes.values()]

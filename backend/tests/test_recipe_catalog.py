@@ -23,7 +23,8 @@ def session_factory():
             await conn.run_sync(Recipe.__table__.create)
     asyncio.run(_create())
     yield async_sessionmaker(engine, expire_on_commit=False)
-    recipe_registry.set_inactive(set())          # don't leak hidden recipes into other tests
+    recipe_registry.set_inactive(set())          # don't leak table state into other tests
+    recipe_registry.set_table_catalog({}, {})
     asyncio.run(engine.dispose())
 
 
@@ -98,3 +99,44 @@ def test_planned_recipe_can_be_hidden_without_changing_the_shared_entry(session_
     assert rid not in {m.recipe_id for m in recipe_registry.list_all()}
     from backend.app.recipes.base.planned_recipes import PLANNED_RECIPES
     assert PLANNED_RECIPES[rid].is_active is True
+
+
+def _add_row(factory, **fields):
+    async def _go(db):
+        db.add(Recipe(**{"is_active": True, "is_implemented": True, "category": "ingestion", **fields}))
+        await db.commit()
+    _run(factory, _go)
+
+
+def test_row_only_in_the_table_is_listed_as_coming_soon(session_factory):
+    _run(session_factory, sync_recipe_catalog)
+    _add_row(session_factory, recipe_id="sap_connector", name="SAP", connector_id=42, description="SAP ERP")
+    _run(session_factory, refresh_inactive)
+
+    listed = {m.recipe_id: m for m in recipe_registry.list_all()}
+    sap = listed["sap_connector"]
+    assert sap.enabled is False                       # no code: coming soon, even though is_implemented is true
+    assert sap.name == "SAP" and sap.connector_id == 42 and sap.outputs[0].type == "dataframe"
+    with pytest.raises(Exception, match="not available yet"):
+        recipe_registry.get("sap_connector")          # cannot run
+    again = _run(session_factory, sync_recipe_catalog)
+    assert again["added"] == 0 and "sap_connector" in again["not_in_code"]   # sync leaves it alone
+
+
+def test_hidden_table_only_row_is_not_listed(session_factory):
+    _run(session_factory, sync_recipe_catalog)
+    _add_row(session_factory, recipe_id="oracle_connector", name="Oracle", is_active=False)
+    _run(session_factory, refresh_inactive)
+    assert "oracle_connector" not in {m.recipe_id for m in recipe_registry.list_all()}
+
+
+def test_code_recipes_carry_their_connector_id(session_factory):
+    _run(session_factory, sync_recipe_catalog)
+
+    async def _map(db):
+        await db.execute(update(Recipe).where(Recipe.recipe_id == "csv_loader").values(connector_id=7))
+        await db.commit()
+    _run(session_factory, _map)
+    _run(session_factory, refresh_inactive)
+    assert recipe_registry.get_metadata("csv_loader").connector_id == 7
+    assert recipe_registry.get_metadata("csv_loader").enabled is True

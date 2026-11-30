@@ -1,10 +1,10 @@
 """
-Recipe catalog table. The code still implements each recipe; this table controls which ones
+Recipe catalog table (workflow_recipes in user_management_db). The code still implements each recipe; this table controls which ones
 users can see, so a recipe can be hidden without changing or redeploying code.
 
 One row per recipe (global, not per tenant). Rows are created and kept in sync with the code
 at startup (backend/app/recipes/catalog.py). The only column people change is is_active:
-  UPDATE recipes SET is_active = false WHERE recipe_id = 'web_scraper';
+  UPDATE workflow_recipes SET is_active = false WHERE recipe_id = 'web_scraper';
 Hidden recipes disappear from the recipe list on the canvas; workflows that already use them
 keep running.
 
@@ -20,7 +20,7 @@ from backend.app.infrastructure.database.session import Base
 
 
 class Recipe(Base):
-    __tablename__ = "recipes"
+    __tablename__ = "workflow_recipes"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     recipe_id = Column(String(100), nullable=False, unique=True)
