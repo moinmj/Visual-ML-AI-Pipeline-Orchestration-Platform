@@ -69,54 +69,62 @@ class GoogleCalendarConnectorRecipe(BaseRecipe):
                     "title": "Event Title (For Create Event)",
                     "input_type": "text",
                     "default": "",
-                    "description": "Optional event title. Auto-generated from upstream lead_name / synthesis if blank."
+                    "description": "Optional event title. Auto-generated from upstream lead_name / synthesis if blank.",
+                    "visible_when": {"field": "resource", "equals": "Create Event"},
                 },
                 "event_start": {
                     "type": "string",
                     "title": "Event Start (ISO-8601)",
                     "input_type": "text",
                     "default": "",
-                    "description": "Optional start datetime (e.g. 2026-12-01T10:00:00Z). Defaults to tomorrow 10:00 UTC."
+                    "description": "Optional start datetime (e.g. 2026-12-01T10:00:00Z). Defaults to tomorrow 10:00 UTC.",
+                    "visible_when": {"field": "resource", "equals": "Create Event"},
                 },
                 "event_end": {
                     "type": "string",
                     "title": "Event End (ISO-8601)",
                     "input_type": "text",
                     "default": "",
-                    "description": "Optional end datetime (e.g. 2026-12-01T11:00:00Z). Defaults to +1 hour."
+                    "description": "Optional end datetime (e.g. 2026-12-01T11:00:00Z). Defaults to +1 hour.",
+                    "visible_when": {"field": "resource", "equals": "Create Event"},
                 },
                 "event_location": {
                     "type": "string",
                     "title": "Event Location (Optional)",
                     "input_type": "text",
                     "default": "Property Viewing / Google Meet",
-                    "description": "Location or meeting link for Create Event."
+                    "description": "Location or meeting link for Create Event.",
+                    "visible_when": {"field": "resource", "equals": "Create Event"},
                 },
                 "calendar_id": {
                     "type": "string",
                     "title": "Calendar ID",
                     "input_type": "text",
                     "default": "primary",
-                    "description": "Calendar identifier (use 'primary' for user's main calendar or a shared calendar email)."
+                    "description": "Calendar identifier (use 'primary' for user's main calendar or a shared calendar email).",
+                    "visible_when": {"field": "simulation_mode", "equals": False},
                 },
                 "time_min": {
                     "type": "string",
                     "title": "Start Time Window (ISO 8601)",
                     "input_type": "text",
                     "default": "2026-01-01T00:00:00Z",
-                    "description": "Lower bound for an event's end time (e.g. 2026-01-01T00:00:00Z)."
+                    "description": "Lower bound for an event's end time (e.g. 2026-01-01T00:00:00Z).",
+                    "visible_when": {"field": "resource", "equals": "Events"},
                 },
                 "access_token": {
                     "type": "string",
                     "title": "Google OAuth Access Token",
                     "input_type": "password",
-                    "description": "Google OAuth 2.0 access token with calendar.readonly scope."
+                    "description": "Google OAuth 2.0 access token with calendar.readonly scope.",
+                    "visible_when": {"field": "simulation_mode", "equals": False},
                 },
                 "credential_id": {
                     "type": "string",
                     "title": "Credential ID",
                     "input_type": "text",
-                    "description": "Saved credential ID containing Google Calendar authentication secrets."
+                    "description": "Saved credential ID containing Google Calendar authentication secrets.",
+                    "visible_when": {"field": "simulation_mode", "equals": False},
                 },
                 "record_limit": {
                     "type": "integer",
@@ -125,7 +133,8 @@ class GoogleCalendarConnectorRecipe(BaseRecipe):
                     "default": 50,
                     "minimum": 1,
                     "maximum": 250,
-                    "description": "Maximum number of events to retrieve."
+                    "description": "Maximum number of events to retrieve.",
+                    "visible_when": {"field": "resource", "equals": "Events"},
                 },
                 "simulation_mode": {
                     "type": "boolean",
@@ -177,7 +186,10 @@ class GoogleCalendarConnectorRecipe(BaseRecipe):
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
         resource = str(config.get("resource", "Events")).strip()
         calendar_id = str(config.get("calendar_id", "primary")).strip()
-        token = str(config.get("access_token", "")).strip() or os.getenv("GOOGLE_ACCESS_TOKEN", "")
+        raw_token = str(config.get("access_token", "")).strip()
+        if set(raw_token) <= {"•", "*"}:
+            raw_token = ""
+        token = raw_token or os.getenv("GOOGLE_ACCESS_TOKEN", "")
         credential_id = str(config.get("credential_id", "")).strip()
         limit = int(config.get("record_limit", 50))
         simulation_mode = bool(config.get("simulation_mode", False))

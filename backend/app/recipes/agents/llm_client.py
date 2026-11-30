@@ -304,7 +304,8 @@ def llm_provider_schema_props() -> Dict[str, Any]:
             "type": "string",
             "title": "LLM Model (Optional)",
             "default": "",
-            "description": "Optional model ID override (e.g. llama-3.3-70b-versatile, gemini-2.5-flash, gpt-4o-mini). Leave blank for default."
+            "description": "Optional model ID override (e.g. llama-3.3-70b-versatile, gemini-2.5-flash, gpt-4o-mini). Leave blank for default.",
+            "visible_when": {"field": "llm_provider", "not_equals": "offline"},
         },
     }
 

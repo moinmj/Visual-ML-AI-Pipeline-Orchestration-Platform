@@ -52,56 +52,65 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "title": "API Key (Optional if set in .env)",
                     "input_type": "password",
                     "default": "",
-                    "description": "Provider API key. Falls back to VAPI_API_KEY, BLAND_API_KEY, or RETELL_API_KEY in .env."
+                    "description": "Provider API key. Falls back to VAPI_API_KEY, BLAND_API_KEY, or RETELL_API_KEY in .env.",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "assistant_id": {
                     "type": "string",
                     "title": "Assistant / Agent ID (Vapi / Retell)",
                     "default": "",
-                    "description": "Assistant ID (Vapi), Agent ID (Retell), or Phone Number ID."
+                    "description": "Assistant ID (Vapi) or Agent ID (Retell). Not used for Bland AI.",
+                    "visible_when": {"field": "provider", "not_equals": "bland"},
                 },
                 "phone_number_id": {
                     "type": "string",
                     "title": "Caller Phone / Phone Number ID",
                     "default": "",
-                    "description": "Outbound caller number (Bland/Retell) or Vapi phoneNumberId."
+                    "description": "Outbound caller number (optional for Bland) or Vapi phoneNumberId.",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "phone_column": {
                     "type": "string",
                     "title": "Lead Phone Column",
                     "default": "phone",
-                    "description": "Column containing lead phone numbers in E.164 format (e.g. +14155551234)."
+                    "description": "Column containing lead phone numbers in E.164 format (e.g. +14155551234).",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "default_phone": {
                     "type": "string",
                     "title": "Fallback Phone Number",
                     "default": "",
-                    "description": "Used if phone_column is absent from input."
+                    "description": "Used if phone_column is absent from input.",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "task_column": {
                     "type": "string",
                     "title": "Call Script / Instruction Column",
                     "default": "",
-                    "description": "Optional column holding per-lead call instructions."
+                    "description": "Optional column holding per-lead call instructions.",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "system_prompt": {
                     "type": "string",
                     "title": "Voice Agent Prompt / Goal",
                     "input_type": "textarea",
                     "default": "You are a friendly sales qualification agent. Confirm budget, timeline, and offer to book a viewing.",
-                    "description": "Conversational instructions sent to the Voice AI call (overridden by Hub instruction if invoked in a cyclic workflow)."
+                    "description": "Conversational instructions sent to the Voice AI call (overridden by Hub instruction if invoked in a cyclic workflow).",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "first_message": {
                     "type": "string",
                     "title": "Opening Greeting",
                     "default": "Hi! Calling to follow up on your inquiry. Do you have a quick minute?",
-                    "description": "First sentence spoken when the lead answers."
+                    "description": "First sentence spoken when the lead answers.",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "language": {
                     "type": "string",
                     "title": "Language",
                     "default": "en",
-                    "description": "Spoken language code (e.g. en, ar, es)."
+                    "description": "Spoken language code (e.g. en, ar, es).",
+                    "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 **worker_description_prop("Calls leads via Voice AI (Vapi/Bland/Retell) to qualify them and return call outcome & transcript."),
             },
@@ -116,7 +125,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
 
     def _resolve_api_key(self, provider: str, config: Dict[str, Any]) -> str:
         explicit = str(config.get("api_key") or "").strip()
-        if explicit:
+        if explicit and not (set(explicit) <= {"•", "*"}):
             return explicit
         env_map = {
             "vapi": "VAPI_API_KEY",
@@ -186,7 +195,9 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 if resp.status_code in (200, 201):
                     data = resp.json()
                     return {"ok": True, "call_id": data.get("call_id", ""), "call_status": data.get("status", "queued"), "raw": data}
-                return {"ok": False, "reason": f"Bland: {_classify_http_error(resp.status_code, resp.text)}"}
+                detail = resp.text[:180].strip() if resp.status_code == 400 else ""
+                err_msg = _classify_http_error(resp.status_code, resp.text)
+                return {"ok": False, "reason": f"Bland: {err_msg}" + (f" ({detail})" if detail else "")}
 
             if provider == "retell":
                 payload = {
@@ -250,6 +261,10 @@ class VoiceAiAgentRecipe(BaseRecipe):
             to_num = str(row.get(phone_col) or default_phone).strip() if phone_col in df.columns else default_phone
             if to_num in ("nan", "None"):
                 to_num = default_phone
+            if to_num.endswith(".0") and to_num[:-2].isdigit():
+                to_num = to_num[:-2]
+            if to_num and not to_num.startswith("+") and to_num.isdigit() and len(to_num) >= 7:
+                to_num = f"+{to_num}"
             row_prompt = str(row.get(task_col) or "").strip() if (task_col and task_col in df.columns) else ""
             active_prompt = hub_instr or row_prompt or base_prompt
 
