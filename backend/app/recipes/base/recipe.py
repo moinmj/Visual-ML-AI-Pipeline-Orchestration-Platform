@@ -31,9 +31,11 @@ class RecipeMetadata(BaseModel):
     # True = implemented and usable. False = planned / "coming soon": listed so the
     # frontend can show it, but it cannot be run, tested or validated yet.
     enabled: bool = True
-    # False = hidden by an administrator in the 'recipes' table: left out of the recipe list,
+    # False = hidden by an administrator in the 'workflow_recipes' table: left out of the recipe list,
     # but workflows that already use it keep running.
     is_active: bool = True
+    # Row of connector_types this recipe belongs to (from workflow_recipes); None when not mapped
+    connector_id: Optional[int] = None
     # Official recipe icon slug and static asset URL
     icon: Optional[str] = None
     icon_url: Optional[str] = None

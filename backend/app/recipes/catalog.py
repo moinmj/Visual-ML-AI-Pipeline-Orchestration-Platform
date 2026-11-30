@@ -1,20 +1,22 @@
 """
-Keeps the 'recipes' table and the code's recipe registry in step.
+Keeps the 'workflow_recipes' table and the code's recipe registry in step.
 
 - sync_recipe_catalog: at startup, adds a row for every recipe in the code (implemented and
   planned) and refreshes name/category/description. It never changes is_active, so a recipe
   someone hid stays hidden after a restart or a deploy.
-- refresh_inactive: reads which recipes are hidden (is_active = false) into the registry, so
-  the recipe list leaves them out. Called at startup and on every recipe-list request, so a
-  change made directly in the table shows on the next request.
+- refresh_inactive: reads the table into the registry: which recipes are hidden (is_active = false),
+  each recipe's connector_id, and rows that exist only in the table (added by an admin, no code
+  yet), which are listed as "coming soon". Called at startup and on every recipe-list request, so
+  a change made directly in the table shows on the next request.
 - set_recipe_active: the API's switch.
 """
-from typing import Optional, Set
+from typing import Dict, Optional, Set
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.logging import logger
+from backend.app.recipes.base.recipe import RecipeMetadata
 from backend.app.recipes.base.registry import recipe_registry
 from backend.app.recipes.models import Recipe
 
@@ -33,7 +35,7 @@ def _catalog_fields(meta) -> dict:
 
 async def sync_recipe_catalog(db: AsyncSession) -> dict:
     """Adds missing recipes and refreshes their details from the code. Returns counts."""
-    metas = recipe_registry.list_all(include_inactive=True)
+    metas = recipe_registry.code_metadata()   # only what the code defines, never the table-only rows
     existing = {r.recipe_id: r for r in (await db.execute(select(Recipe))).scalars().all()}
     added = updated = 0
     for meta in metas:
@@ -48,21 +50,54 @@ async def sync_recipe_catalog(db: AsyncSession) -> dict:
             updated += 1
     await db.commit()
     in_code = {m.recipe_id for m in metas}
-    orphans = sorted(set(existing) - in_code)   # rows for recipes removed from the code: kept, never listed
+    orphans = sorted(set(existing) - in_code)   # rows with no code (added in the table): kept, listed as coming soon
     logger.info(f"Recipe catalog synced: {added} added, {updated} updated, {len(metas)} in code"
                 + (f", {len(orphans)} rows no longer in code" if orphans else ""))
     return {"added": added, "updated": updated, "in_code": len(metas), "not_in_code": orphans}
 
 
+def _coming_soon(row: Recipe) -> RecipeMetadata:
+    """A table-only row as a "coming soon" recipe, in the same shape as the planned ones in code."""
+    from backend.app.recipes.base.icons import resolve_recipe_icon
+    from backend.app.recipes.base.planned_recipes import _PORTS
+    category = row.category or "ingestion"
+    inputs, outputs = _PORTS["source" if category.lower() == "ingestion" else "transform"]
+    icon, icon_url = resolve_recipe_icon(recipe_id=row.recipe_id, category=category)
+    return RecipeMetadata(
+        recipe_id=row.recipe_id,
+        name=row.name or row.recipe_id,
+        version=row.version or "0.0.0",
+        category=category,
+        group=row.group_name,
+        subgroup=row.subgroup,
+        description=row.description or "",
+        input_types=[p.type for p in inputs],
+        output_types=[p.type for p in outputs],
+        inputs=[p.model_copy() for p in inputs],
+        outputs=[p.model_copy() for p in outputs],
+        parameters_schema={"type": "object", "properties": {}},
+        enabled=False,              # no code to run it, whatever is_implemented says
+        icon=icon,
+        icon_url=icon_url,
+    )
+
+
 async def refresh_inactive(db: AsyncSession) -> Set[str]:
-    """Loads the hidden recipes into the registry. On a database error the last known list is kept."""
+    """
+    Loads the table into the registry: hidden recipes, connector ids and table-only ("coming soon")
+    recipes. Returns the hidden recipe ids. On a database error the last known state is kept.
+    """
     try:
-        rows = await db.execute(select(Recipe.recipe_id).where(Recipe.is_active.is_(False)))
-        inactive = {r for (r,) in rows.all()}
+        rows = (await db.execute(select(Recipe))).scalars().all()
     except Exception as e:
-        logger.warning(f"Could not read hidden recipes from the recipes table; keeping the last known list: {e}")
+        logger.warning(f"Could not read the workflow_recipes table; keeping the last known list: {e}")
         return recipe_registry.inactive_ids()
+    inactive = {r.recipe_id for r in rows if not r.is_active}
+    connector_ids: Dict[str, int] = {r.recipe_id: int(r.connector_id) for r in rows if r.connector_id is not None}
+    in_code = {m.recipe_id for m in recipe_registry.code_metadata()}
+    table_only = {r.recipe_id: _coming_soon(r) for r in rows if r.recipe_id not in in_code}
     recipe_registry.set_inactive(inactive)
+    recipe_registry.set_table_catalog(connector_ids, table_only)
     return inactive
 
 
