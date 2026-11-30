@@ -257,6 +257,8 @@ _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
 class RecipeRegistry:
     def __init__(self):
         self._recipes: Dict[str, BaseRecipe] = {}
+        # Recipes hidden in the 'recipes' table (is_active = false); see backend/app/recipes/catalog.py
+        self._inactive: set = set()
         self._aliases: Dict[str, str] = {
             "translation": "text_translation",
             "summarization": "text_summarization",
@@ -623,6 +625,16 @@ class RecipeRegistry:
         self._recipes[recipe.recipe_id] = recipe
         logger.debug(f"Registered recipe: {recipe.recipe_id} ({recipe.name})")
 
+    def set_inactive(self, recipe_ids) -> None:
+        """Recipes hidden from the recipe list (from the 'recipes' table). They still run."""
+        self._inactive = {str(r) for r in (recipe_ids or [])}
+
+    def inactive_ids(self) -> set:
+        return set(self._inactive)
+
+    def is_active(self, recipe_id: str) -> bool:
+        return self._aliases.get(recipe_id, recipe_id) not in self._inactive
+
     def register_alias(self, alias: str, target_id: str):
         self._aliases[alias] = target_id
         logger.debug(f"Registered recipe alias: '{alias}' -> '{target_id}'")
@@ -632,6 +644,7 @@ class RecipeRegistry:
         group, subgroup = _RECIPE_GROUPS.get(recipe.recipe_id, (None, None))
         meta.group = group
         meta.subgroup = subgroup
+        meta.is_active = recipe.recipe_id not in self._inactive
         if not meta.icon:
             from backend.app.recipes.base.icons import resolve_recipe_icon
             meta.icon, meta.icon_url = resolve_recipe_icon(
@@ -679,16 +692,25 @@ class RecipeRegistry:
             return self._to_metadata_with_group(self._recipes[resolved_id])
         planned = self._planned().get(resolved_id)
         if planned:
-            return planned
+            return self._planned_with_status(planned)
         raise NotFoundException("Recipe", recipe_id)
 
-    def list_all(self, category: Optional[str] = None, enabled: Optional[bool] = None) -> List[RecipeMetadata]:
+    def _planned_with_status(self, meta: RecipeMetadata) -> RecipeMetadata:
+        # copy: PLANNED_RECIPES entries are shared and must not be changed
+        return meta.model_copy(update={"is_active": meta.recipe_id not in self._inactive})
+
+    def list_all(self, category: Optional[str] = None, enabled: Optional[bool] = None,
+                 include_inactive: bool = False) -> List[RecipeMetadata]:
         """
         All recipes for the catalog: implemented ones ("enabled": true) followed by
         planned ones ("enabled": false). Optional filters: category, enabled.
+        Recipes hidden in the 'recipes' table ("is_active": false) are left out unless
+        include_inactive is True.
         """
         metas = [self._to_metadata_with_group(r) for r in self._recipes.values()]
-        metas += list(self._planned().values())
+        metas += [self._planned_with_status(m) for m in self._planned().values()]
+        if not include_inactive:
+            metas = [m for m in metas if m.is_active]
         if category:
             metas = [m for m in metas if m.category.lower() == category.lower()]
         if enabled is not None:
