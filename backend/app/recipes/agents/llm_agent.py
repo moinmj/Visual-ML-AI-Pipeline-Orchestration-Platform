@@ -265,6 +265,9 @@ class LlmAgentRecipe(BaseRecipe):
 
         can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Who decided the route: "llm" (valid routing JSON), "llm_no_decision" (prose reply,
+        # treated as FINISH) or "offline_fallback" (no LLM answered).
+        route_source: Optional[str] = None
         # Called by a hub: its instruction is this agent's task.
         hub_instr = ar.hub_instruction(context)
 
@@ -309,6 +312,7 @@ class LlmAgentRecipe(BaseRecipe):
                     if routed_next_node is None:
                         # A prose reply with no routing JSON is a final answer.
                         routed_next_node = nxt or "FINISH"
+                        route_source = "llm" if nxt else "llm_no_decision"
                     if parsed_ans:
                         ans = parsed_ans
                 trajectory = f"{sim_trajectory}\n[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
@@ -317,6 +321,7 @@ class LlmAgentRecipe(BaseRecipe):
                 trajectory = sim_trajectory
                 if can_route and routed_next_node is None:
                     routed_next_node = ar.offline_next(context)
+                    route_source = "offline_fallback"
 
             final_answers.append(ans)
             thoughts.append(trajectory)
@@ -364,6 +369,7 @@ class LlmAgentRecipe(BaseRecipe):
         }
         if routed_next_node is not None:
             result_payload["next_node_id"] = routed_next_node
+            result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
                 result_payload["hub_instruction"] = first_ans
         return result_payload

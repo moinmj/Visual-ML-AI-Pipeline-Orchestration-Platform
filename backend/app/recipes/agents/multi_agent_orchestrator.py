@@ -202,6 +202,9 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
 
         can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Who decided the route: "llm" (valid routing JSON), "llm_no_decision" (prose reply,
+        # treated as FINISH) or "offline_fallback" (no LLM answered).
+        route_source: Optional[str] = None
         # Called by a hub: its instruction is this team's goal.
         hub_instr = ar.hub_instruction(context)
 
@@ -225,10 +228,12 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                 nxt, parsed_ans = ar.parse_route(final_out)
                 if routed_next_node is None:
                     routed_next_node = nxt or "FINISH"
+                    route_source = "llm" if nxt else "llm_no_decision"
                 if parsed_ans:
                     final_out = parsed_ans
             elif can_route and routed_next_node is None:
                 routed_next_node = ar.offline_next(context)
+                route_source = "offline_fallback"
 
             if not first_worker_dict:
                 first_worker_dict = worker_dict
@@ -275,6 +280,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         }
         if routed_next_node is not None:
             result_payload["next_node_id"] = routed_next_node
+            result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
                 result_payload["hub_instruction"] = first_syn
         return result_payload

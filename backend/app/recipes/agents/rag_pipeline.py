@@ -334,7 +334,7 @@ class RagPipelineRecipe(BaseRecipe):
         # At the hub of a cyclic workflow (agentic RAG): decide whether a connected agent
         # should fetch more before the answer is final.
         if ar.can_route(context):
-            nxt, instr = ar.decide_route(
+            nxt, instr, src = ar.decide_route(
                 context,
                 goal=query_list[0] if query_list else "",
                 own_result=first_answer,
@@ -342,5 +342,5 @@ class RagPipelineRecipe(BaseRecipe):
                 provider=llm_provider,
                 model=llm_model,
             )
-            ar.attach_route(result, nxt, instr)
+            ar.attach_route(result, nxt, instr, source=src)
         return result
