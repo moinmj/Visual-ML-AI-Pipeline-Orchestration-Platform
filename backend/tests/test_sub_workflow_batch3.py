@@ -4,6 +4,7 @@ sub-process is a WARNING and the steps after it are SKIPPED (other branches keep
 the Workflow Output's no-op 'pass_through' option is gone.
 """
 import pandas as pd
+import pytest
 
 from backend.app.engine.dag.graph import WorkflowEdge, WorkflowGraph, WorkflowNode
 from backend.app.engine.execution.executor import DAGExecutor
@@ -41,9 +42,16 @@ class _Step(_TestRecipe):
         RAN.append(config.get("step_name"))
         return {"dataframe": inputs["dataframe"]}
 
+@pytest.fixture(autouse=True, scope="module")
+def _test_recipes():
+    """Test-only recipes exist only while this module runs, so recipe lists elsewhere stay clean."""
+    recipes = [_Source(), _Step()]
+    for r in recipes:
+        recipe_registry.register(r)
+    yield
+    for r in recipes:
+        recipe_registry._recipes.pop(r.recipe_id, None)
 
-recipe_registry.register(_Source())
-recipe_registry.register(_Step())
 
 BROKEN_CHILD = {  # Workflow Output not connected to Workflow Inputs
     "id": "wf_broken", "name": "Broken child", "edges": [],

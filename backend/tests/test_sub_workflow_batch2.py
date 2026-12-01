@@ -45,9 +45,15 @@ class _DropAll(_TestRecipe):
     def execute(self, inputs, config, context=None):
         return {"dataframe": inputs["dataframe"].iloc[0:0]}
 
-
-recipe_registry.register(_SlowStep())
-recipe_registry.register(_DropAll())
+@pytest.fixture(autouse=True, scope="module")
+def _test_recipes():
+    """Test-only recipes exist only while this module runs, so recipe lists elsewhere stay clean."""
+    recipes = [_SlowStep(), _DropAll()]
+    for r in recipes:
+        recipe_registry.register(r)
+    yield
+    for r in recipes:
+        recipe_registry._recipes.pop(r.recipe_id, None)
 
 
 def _run(child: dict, in_df: pd.DataFrame, **cfg):
@@ -151,9 +157,12 @@ def test_child_runs_under_its_own_execution_id():
             return {"dataframe": inputs["dataframe"]}
 
     recipe_registry.register(_Spy())
-    child = _chain(("spy", "test_ctx_spy"), wf_id="wf_spy")
-    _run(child, pd.DataFrame({"v": [1]}))
-    _run(child, pd.DataFrame({"v": [1]}))
+    try:
+        child = _chain(("spy", "test_ctx_spy"), wf_id="wf_spy")
+        _run(child, pd.DataFrame({"v": [1]}))
+        _run(child, pd.DataFrame({"v": [1]}))
+    finally:
+        recipe_registry._recipes.pop("test_ctx_spy", None)
     (id1, wf1), (id2, wf2) = seen
     assert id1.startswith("parent-run-1_sub_") and id2.startswith("parent-run-1_sub_")
     assert id1 != id2
