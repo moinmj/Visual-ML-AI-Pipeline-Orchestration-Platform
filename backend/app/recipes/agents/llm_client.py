@@ -8,11 +8,14 @@ so recipes can fall back to deterministic local execution while surfacing clear 
 
 import os
 import base64
+import logging
 import mimetypes
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 def _get_env_or_setting(key: str, default: str = "") -> str:
@@ -101,13 +104,15 @@ def _call_groq(
                 timeout=timeout,
             )
             if resp.status_code == 200:
-                content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+                choice = resp.json()["choices"][0]
+                content = (choice["message"].get("content") or "").strip()
                 if content:
                     return {
                         "ok": True,
                         "content": content,
                         "provider_used": "groq",
                         "model_used": target_model,
+                        "truncated": choice.get("finish_reason") == "length",
                     }
                 last_reason = "Empty response content (model used all tokens in reasoning)"
                 continue
@@ -150,13 +155,19 @@ def _call_gemini(
             except Exception:
                 pass
 
+    generation_config: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
+    # Gemini 2.5 "thinking" tokens count against maxOutputTokens, so short budgets (routing JSON,
+    # chat replies) get cut off. Flash models allow turning thinking off; Pro models do not.
+    if "2.5" in target_model and "flash" in target_model:
+        generation_config["thinkingConfig"] = {"thinkingBudget": 0}
+
     try:
         resp = httpx.post(
             url,
             headers={"Content-Type": "application/json"},
             json={
                 "contents": [{"parts": parts}],
-                "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+                "generationConfig": generation_config,
             },
             timeout=timeout,
         )
@@ -171,6 +182,7 @@ def _call_gemini(
                         "content": text,
                         "provider_used": "gemini",
                         "model_used": target_model,
+                        "truncated": candidates[0].get("finishReason") == "MAX_TOKENS",
                     }
             return {"ok": False, "reason": "Gemini: Empty response candidates"}
         return {"ok": False, "reason": f"Gemini: {_classify_http_error(resp.status_code, resp.text)}"}
@@ -207,12 +219,14 @@ def _call_openai(
             timeout=timeout,
         )
         if resp.status_code == 200:
-            content = resp.json()["choices"][0]["message"]["content"]
+            choice = resp.json()["choices"][0]
+            content = choice["message"]["content"]
             return {
                 "ok": True,
                 "content": content,
                 "provider_used": "openai",
                 "model_used": target_model,
+                "truncated": choice.get("finish_reason") == "length",
             }
         return {"ok": False, "reason": f"OpenAI: {_classify_http_error(resp.status_code, resp.text)}"}
     except Exception as exc:
@@ -271,12 +285,19 @@ def call_live_llm(
             res = _call_openai(system_prompt, user_prompt, model if prov == "openai" else None, temperature, max_tokens, timeout)
 
         if res.get("ok"):
+            truncated = bool(res.get("truncated"))
+            if truncated:
+                logger.warning(
+                    "LLM reply from %s/%s hit max_tokens=%s and was cut off; raise the node's max tokens.",
+                    res["provider_used"], res["model_used"], max_tokens,
+                )
             return {
                 "content": res["content"],
                 "execution_mode": "ONLINE_LIVE",
                 "provider_used": res["provider_used"],
                 "model_used": res["model_used"],
                 "fallback_reason": "None (Live Online LLM)",
+                "truncated": truncated,
             }
         errors.append(res.get("reason", f"{p} failed"))
 

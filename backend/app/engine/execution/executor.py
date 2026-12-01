@@ -1080,6 +1080,12 @@ class DAGExecutor:
                 })
 
                 next_edges = _select_next_edges(node, outputs) if is_cyclic else out_edges_map.get(node.id, [])
+                if is_cyclic and isinstance(outputs, dict) and outputs.get("next_node_id"):
+                    # One line per routing decision, saying whether the LLM or the offline fallback chose it.
+                    logs.append(
+                        f"🧭 `{node.id}` routed to {outputs.get('next_node_id')} "
+                        f"(decided by: {outputs.get('route_source') or 'recipe'})"
+                    )
                 for ne in next_edges:
                     is_back = (ne.source, ne.target) in back_edges
                     _emit(on_event, {

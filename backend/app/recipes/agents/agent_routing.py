@@ -126,12 +126,14 @@ def decide_route(
     provider: str = "auto",
     model: Optional[str] = None,
     fallback: Optional[str] = None,
-) -> Tuple[str, str]:
+) -> Tuple[str, str, str]:
     """
     One routing decision for a recipe whose main job is not routing (RAG, chatbot,
-    handoff router) but which sits at the hub of a loop. Returns (next_node_id, instruction).
-    When no LLM answers, or the reply has no decision, uses `fallback` if given, else
-    offline_next().
+    handoff router) but which sits at the hub of a loop.
+    Returns (next_node_id, instruction, route_source). route_source is "llm" when the LLM
+    returned a valid decision, "llm_unparseable" when it answered without one (e.g. a reply
+    cut off at max_tokens), and "offline_fallback" when no LLM answered. In the last two cases
+    the route comes from `fallback` if given, else offline_next().
     """
     from backend.app.recipes.agents.llm_client import call_live_llm
 
@@ -144,20 +146,26 @@ def decide_route(
         provider=provider,
         model=model,
         temperature=0.0,
-        max_tokens=256,
+        max_tokens=768,
     )
     nxt, ans = parse_route(res.get("content"))
+    source = "llm"
     if nxt is None:
+        source = "llm_unparseable" if res.get("content") else "offline_fallback"
         nxt = fallback if fallback is not None else offline_next(context)
         ans = own_result if nxt.upper() in FINISH_WORDS else f"{goal}"
-    return nxt, (ans or own_result or goal)
+    return nxt, (ans or own_result or goal), source
 
 
-def attach_route(payload: Dict[str, Any], next_node_id: Optional[str], instruction: str) -> Dict[str, Any]:
+def attach_route(
+    payload: Dict[str, Any], next_node_id: Optional[str], instruction: str, source: Optional[str] = None
+) -> Dict[str, Any]:
     """Adds the routing keys the executor reads to a recipe's output dict."""
     if next_node_id is None:
         return payload
     payload["next_node_id"] = next_node_id
+    if source:
+        payload["route_source"] = source
     if next_node_id.upper() not in FINISH_WORDS:
         payload["hub_instruction"] = instruction
     df = payload.get("dataframe")

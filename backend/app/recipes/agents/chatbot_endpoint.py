@@ -111,6 +111,14 @@ class ChatbotEndpointRecipe(BaseRecipe):
                     "default": True,
                     "description": "Generate dynamic action suggestion chips."
                 },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 1024,
+                    "minimum": 64,
+                    "maximum": 8192,
+                    "description": "Upper limit on the length of each assistant reply. Too low cuts replies off mid-sentence."
+                },
                 **__import__("backend.app.recipes.agents.llm_client", fromlist=["worker_description_prop"]).worker_description_prop("Conversational assistant endpoint for user-facing replies."),
                 **__import__("backend.app.recipes.agents.llm_client", fromlist=["llm_provider_schema_props"]).llm_provider_schema_props(),
             }
@@ -156,7 +164,34 @@ class ChatbotEndpointRecipe(BaseRecipe):
         system_persona = str(config.get("system_persona", "Enterprise ML Orchestration Specialist"))
         msg_col = config.get("message_column", "message")
         include_replies = bool(config.get("include_quick_replies", True))
-        session_id = str(inputs.get("session_id") or config.get("session_id") or str(uuid.uuid4())[:8])
+        try:
+            reply_max_tokens = max(64, min(8192, int(config.get("max_tokens") or 1024)))
+        except (TypeError, ValueError):
+            reply_max_tokens = 1024
+
+        # Session id, in order: upstream output, this node's id from an earlier round of the
+        # same loop, a session_id/conversation_id column in the incoming data, the node
+        # config, else a new id. Keeps one conversation id across every round of a loop.
+        ctx = context if isinstance(context, dict) else {}
+        loop_sessions = ctx.setdefault("chat_sessions", {}) if isinstance(context, dict) else {}
+        node_key = str(ctx.get("current_node_id") or "chatbot_endpoint")
+        column_session = None
+        if isinstance(raw_input, pd.DataFrame) and len(raw_input):
+            for sid_col in ("session_id", "conversation_id"):
+                if sid_col in raw_input.columns:
+                    vals = raw_input[sid_col].dropna()
+                    if len(vals) and str(vals.iloc[0]).strip():
+                        column_session = str(vals.iloc[0]).strip()
+                        break
+        session_id = str(
+            inputs.get("session_id")
+            or loop_sessions.get(node_key)
+            or column_session
+            or config.get("session_id")
+            or str(uuid.uuid4())[:8]
+        )
+        if isinstance(context, dict):
+            loop_sessions[node_key] = session_id
 
         def _reply_with_live_fallback(msg_str: str) -> Tuple[str, List[str], Dict[str, Any]]:
             fb_reply, q_rep = _generate_assistant_reply(msg_str, bot_name=bot_name, system_persona=system_persona)
@@ -166,7 +201,7 @@ class ChatbotEndpointRecipe(BaseRecipe):
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.3,
-                max_tokens=300,
+                max_tokens=reply_max_tokens,
             )
             return (llm_res["content"] if llm_res.get("content") else fb_reply), q_rep, llm_res
 
@@ -331,7 +366,7 @@ class ChatbotEndpointRecipe(BaseRecipe):
                         user_msg = str(df.iloc[0][col])
                         break
             result.setdefault("reply", reply)
-            nxt, instr = ar.decide_route(
+            nxt, instr, src = ar.decide_route(
                 context,
                 goal=user_msg or reply,
                 own_result=reply,
@@ -339,5 +374,5 @@ class ChatbotEndpointRecipe(BaseRecipe):
                 provider=str(config.get("llm_provider") or "auto").strip().lower(),
                 model=config.get("llm_model"),
             )
-            ar.attach_route(result, nxt, instr)
+            ar.attach_route(result, nxt, instr, source=src)
         return result

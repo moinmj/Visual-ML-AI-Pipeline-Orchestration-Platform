@@ -290,7 +290,7 @@ class AgentHandoffRouterRecipe(BaseRecipe):
             )
             any_spoke_done = any(a["node_id"] in visited for a in ar.routable_agents(context))
             offline = "FINISH" if any_spoke_done else (match or ar.offline_next(context))
-            nxt, instr = ar.decide_route(
+            nxt, instr, src = ar.decide_route(
                 context,
                 goal=first_msg,
                 own_result=f"Suggested destination: {first_id} ({agent_names[0] if agent_names else first_id}) - {reasons[0] if reasons else ''}",
@@ -299,5 +299,5 @@ class AgentHandoffRouterRecipe(BaseRecipe):
                 model=llm_model,
                 fallback=offline,
             )
-            ar.attach_route(result, nxt, instr if nxt.upper() not in ar.FINISH_WORDS else first_msg)
+            ar.attach_route(result, nxt, instr if nxt.upper() not in ar.FINISH_WORDS else first_msg, source=src)
         return result
