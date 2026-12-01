@@ -742,8 +742,15 @@ class RecipeRegistry:
             metas = [m for m in metas if m.enabled == enabled]
         return metas
 
+    def list_available(self, category: Optional[str] = None) -> List[RecipeMetadata]:
+        """
+        What users can place on the canvas: recipes implemented in code and active in the
+        workflow_recipes table. Planned / table-only ("coming soon") recipes are left out.
+        """
+        return self.list_all(category=category, enabled=True)
+
     def get_categories(self) -> List[str]:
-        return sorted({m.category for m in self.list_all()})
+        return sorted({m.category for m in self.list_available()})
 
 
 recipe_registry = RecipeRegistry()
