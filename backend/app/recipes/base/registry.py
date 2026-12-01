@@ -5,6 +5,7 @@ from backend.app.core.logging import logger
 
 
 _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
+    "speech_ingestion": ("Ingestion & Orchestration", "File & Web Ingestion"),
     "webhook_trigger": ("Ingestion & Orchestration", "Triggers"),
     "cron_trigger": ("Ingestion & Orchestration", "Triggers"),
     "email_trigger_imap": ("Ingestion & Orchestration", "Triggers"),

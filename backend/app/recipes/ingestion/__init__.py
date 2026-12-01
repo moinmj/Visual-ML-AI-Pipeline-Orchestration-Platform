@@ -25,6 +25,7 @@ from backend.app.recipes.ingestion.email_attachment_extractor import EmailAttach
 from backend.app.recipes.ingestion.web_scraper import WebScraperRecipe
 from backend.app.recipes.ingestion.rss_atom_aggregator import RSSAtomAggregatorRecipe
 from backend.app.recipes.ingestion.archive_unpacker import ArchiveUnpackerRecipe
+from backend.app.recipes.ingestion.speech_ingestion import SpeechIngestionRecipe
 
 __all__ = [
     "CSVLoaderRecipe",
@@ -54,4 +55,5 @@ __all__ = [
     "WebScraperRecipe",
     "RSSAtomAggregatorRecipe",
     "ArchiveUnpackerRecipe",
+    "SpeechIngestionRecipe",
 ]
