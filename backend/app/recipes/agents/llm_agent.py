@@ -261,16 +261,18 @@ class LlmAgentRecipe(BaseRecipe):
         providers_used: List[str] = []
         fallback_reasons: List[str] = []
 
-        available_agents = context.get("available_agents", []) if isinstance(context, dict) else []
-        prior_obs = context.get("agent_observations", []) if isinstance(context, dict) else []
-        can_route = len(available_agents) > 1 or (len(available_agents) == 1 and len(prior_obs) > 0)
+        from backend.app.recipes.agents import agent_routing as ar
+
+        can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Called by a hub: its instruction is this agent's task.
+        hub_instr = ar.hub_instruction(context)
 
         direct_query = str(config.get("query") or "").strip()
         for i in range(len(df)):
             row = df.iloc[i]
             row_task = str(row[task_col]) if pd.notna(row[task_col]) else ""
-            task_val = direct_query if direct_query else row_task
+            task_val = hub_instr or direct_query or row_task
             row_dict = row.to_dict()
 
             # Run local tools first as context, then call live online LLM as primary
@@ -281,18 +283,8 @@ class LlmAgentRecipe(BaseRecipe):
                 max_iterations=max_iters
             )
 
-            obs_block = f"\nPrior Agent Observations: {json.dumps(prior_obs, default=str)[:1500]}" if prior_obs else ""
-            routing_instr = ""
-            if can_route:
-                agents_desc = ", ".join(
-                    f"{a['node_id']} ({a['recipe_id']}: {a.get('description') or a['label']})"
-                    for a in available_agents
-                )
-                routing_instr = (
-                    f"\nConnected Downstream Agents: [{agents_desc}]\n"
-                    'If you need a connected agent to perform a sub-task, respond strictly in JSON: {"next_node_id": "<node_id>", "answer": "<instruction/reason>"}.\n'
-                    'If you have enough information to produce the final answer, respond strictly in JSON: {"next_node_id": "FINISH", "answer": "<final answer>"}.'
-                )
+            obs_block = ar.format_observations(context)
+            routing_instr = ar.routing_instructions(context) if can_route else ""
 
             user_prompt = (
                 f"Task: {task_val}\n"
@@ -313,34 +305,18 @@ class LlmAgentRecipe(BaseRecipe):
             if llm_res.get("content"):
                 ans = llm_res["content"]
                 if can_route:
-                    try:
-                        raw_txt = ans.strip().strip("`")
-                        if raw_txt.startswith("json"):
-                            raw_txt = raw_txt[4:].strip()
-                        parsed = json.loads(raw_txt)
-                        if isinstance(parsed, dict) and "next_node_id" in parsed:
-                            if routed_next_node is None:
-                                routed_next_node = str(parsed["next_node_id"]).strip()
-                            ans = str(parsed.get("answer") or ans)
-                    except Exception:
-                        if routed_next_node is None:
-                            routed_next_node = "FINISH"
+                    nxt, parsed_ans = ar.parse_route(ans)
+                    if routed_next_node is None:
+                        # A prose reply with no routing JSON is a final answer.
+                        routed_next_node = nxt or "FINISH"
+                    if parsed_ans:
+                        ans = parsed_ans
                 trajectory = f"{sim_trajectory}\n[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
             else:
                 ans = sim_ans
                 trajectory = sim_trajectory
                 if can_route and routed_next_node is None:
-                    visited_ids = {
-                        str(o.get("node_id")) for o in prior_obs if isinstance(o, dict) and o.get("node_id")
-                    }
-                    routed_next_node = next(
-                        (
-                            a["node_id"]
-                            for a in available_agents
-                            if a.get("is_cycle_spoke", True) and a["node_id"] not in visited_ids
-                        ),
-                        "FINISH",
-                    )
+                    routed_next_node = ar.offline_next(context)
 
             final_answers.append(ans)
             thoughts.append(trajectory)

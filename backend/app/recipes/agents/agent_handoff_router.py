@@ -265,10 +265,39 @@ class AgentHandoffRouterRecipe(BaseRecipe):
         first_id = agent_ids[0] if agent_ids else fallback_id
         first_conf = confidences[0] if confidences else 0.0
 
-        return {
+        result = {
             "dataframe": out_df,
             "status": "success",
             "routed_agent_id": first_id,
             "confidence_score": first_conf,
             "summary": summary
         }
+
+        # At the hub of a cyclic workflow: hand off to a CONNECTED agent node on the canvas.
+        from backend.app.recipes.agents import agent_routing as ar
+        if ar.can_route(context):
+            first_msg = str(df.iloc[0][msg_col]) if len(df) else ""
+            visited = set(ar.visited_ids(context))
+            # Offline choice: the connected node that matches the chosen agent domain, handed off once.
+            wanted = f"{first_id} {agent_names[0] if agent_names else ''}".lower()
+            match = next(
+                (a["node_id"] for a in ar.routable_agents(context)
+                 if a["node_id"] not in visited and any(
+                     tok and (tok.lower() in wanted or wanted.split(" ")[0] in tok.lower())
+                     for tok in (a["node_id"], str(a.get("label") or ""), str(a.get("description") or ""))
+                 )),
+                None,
+            )
+            any_spoke_done = any(a["node_id"] in visited for a in ar.routable_agents(context))
+            offline = "FINISH" if any_spoke_done else (match or ar.offline_next(context))
+            nxt, instr = ar.decide_route(
+                context,
+                goal=first_msg,
+                own_result=f"Suggested destination: {first_id} ({agent_names[0] if agent_names else first_id}) - {reasons[0] if reasons else ''}",
+                role="handoff router",
+                provider=llm_provider,
+                model=llm_model,
+                fallback=offline,
+            )
+            ar.attach_route(result, nxt, instr if nxt.upper() not in ar.FINISH_WORDS else first_msg)
+        return result

@@ -242,6 +242,23 @@ class ConversationMemoryRecipe(BaseRecipe):
 
         src_df = df.copy()
 
+        # Inside a cyclic agent workflow: what the loop has said so far (each agent's
+        # observation) and the hub's latest instruction become turns of this conversation.
+        from backend.app.recipes.agents import agent_routing as ar
+        loop_turns = []
+        for obs in ar.prior_observations(context):
+            text = str(obs.get("observation") or "").strip()
+            if text and obs.get("node_id") != (context or {}).get("current_node_id"):
+                loop_turns.append(("assistant", f"[{obs.get('node_id')}] {text}"))
+        hub_instr = ar.hub_instruction(context)
+        if hub_instr:
+            loop_turns.append(("user", hub_instr))
+        if hub_instr and loop_turns:
+            extra = pd.DataFrame([{msg_col: m, role_col: r} for r, m in loop_turns])
+            if session_col and session_col in src_df.columns and len(src_df):
+                extra[session_col] = src_df[session_col].iloc[-1]
+            src_df = pd.concat([src_df, extra], ignore_index=True)
+
         # Handle empty dataframe edge case
         if len(src_df) == 0:
             if output_mode == "aggregate_per_session":
