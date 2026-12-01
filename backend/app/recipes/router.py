@@ -20,18 +20,20 @@ CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 @router.get("/", response_model=List[RecipeMetadata])
 async def list_recipes(
     category: Optional[str] = Query(None, description="Filter by category"),
-    enabled: Optional[bool] = Query(None, description="true = only usable recipes, false = only upcoming ones; omit for all"),
+    enabled: Optional[bool] = Query(None, description="Only with include_coming_soon=true: true = only usable recipes, false = only upcoming ones"),
+    include_coming_soon: bool = Query(False, description="true = also list recipes not implemented yet (enabled: false)"),
     include_inactive: bool = Query(False, description="true = also list recipes hidden in the workflow_recipes table (for admins)"),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Retrieve the entire recipe catalog. Implemented recipes have "enabled": true;
-    planned / coming-soon recipes are included with "enabled": false (show them
-    in the list, but they cannot be run yet).
-    Recipes hidden in the 'workflow_recipes' table ("is_active": false) are left out unless include_inactive=true.
+    The recipes users can use: implemented in code and active in the 'workflow_recipes' table.
+    Recipes not implemented yet (planned in code, or rows that exist only in the table) and
+    recipes hidden in the table (is_active = false) are left out by default.
     """
     from backend.app.recipes.catalog import refresh_inactive
     await refresh_inactive(db)   # a change made directly in the table shows on the next request
+    if not include_coming_soon:
+        enabled = True
     return recipe_registry.list_all(category=category, enabled=enabled, include_inactive=include_inactive)
 
 

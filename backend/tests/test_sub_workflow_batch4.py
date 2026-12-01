@@ -48,8 +48,15 @@ class _Spy(BaseRecipe):
                      "params": dict((context or {}).get("sub_workflow_params") or {})})
         return {"dataframe": inputs["dataframe"]}
 
-
-recipe_registry.register(_Spy())
+@pytest.fixture(autouse=True, scope="module")
+def _test_recipes():
+    """Test-only recipes exist only while this module runs, so recipe lists elsewhere stay clean."""
+    recipes = [_Spy()]
+    for r in recipes:
+        recipe_registry.register(r)
+    yield
+    for r in recipes:
+        recipe_registry._recipes.pop(r.recipe_id, None)
 
 
 def _child(start_cfg=None, spy_cfg=None, wf_id="wf_b4"):

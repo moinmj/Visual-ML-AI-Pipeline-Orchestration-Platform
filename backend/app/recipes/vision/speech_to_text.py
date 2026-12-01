@@ -4,8 +4,17 @@ Speech-to-Text recipe (Modeling -> Computer Vision & Audio).
 Transcribes audio recordings with Whisper (via faster-whisper). Returns the full
 transcript, the detected language and timed segments.
 
-Audio comes from 'audio_files' (picked from unstructured/; same rules and security checks
-as the image/video recipes, see _common.py). There is no table / column input.
+This recipe does NO ingestion. Audio arrives from a Speech Ingestion node (recipes/ingestion/
+speech_ingestion.py) connected to the input port, as a table with one row per audio file:
+
+    audio_path       Ozone key of the file (picked from unstructured/)
+    source_type      what kind of audio the row is - "upload" today; live sources are added later
+    ingestion_error  set by the node when it refused the file (the recipe passes it through)
+
+The recipe knows the source_type of every row, but it never picks, lists or validates what to
+transcribe - it only reads the bytes behind each path it is handed. Reading still goes through
+_common.read_media_bytes (tenant folder, extension, size and content checks) because a table can be
+edited by any node between the ingestion node and this one, so the paths are never trusted blindly.
 
 Place this file at:  backend/app/recipes/vision/speech_to_text.py
 Needs:               pip install faster-whisper "av<19"
@@ -27,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from backend.app.recipes.base.recipe import BaseRecipe
+from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
 from backend.app.recipes.vision import _common as c
 
 SUPPORTED_MODELS = ["tiny", "base", "small", "medium"]  # multilingual Whisper sizes
@@ -39,6 +48,13 @@ TASKS = ("transcribe", "translate")  # translate = speech in any language -> Eng
 OUTPUT_FORMATS = ("one_row_per_audio", "one_row_per_segment")
 MAX_AUDIO_SECONDS = 30 * 60
 BEAM_SIZE = 5
+
+# ---- the table contract with the Speech Ingestion node ----
+AUDIO_PATH_COLUMN = "audio_path"
+SOURCE_TYPE_COLUMN = "source_type"
+INGESTION_ERROR_COLUMN = "ingestion_error"
+SOURCE_UPLOAD = "upload"
+SOURCE_TYPES = (SOURCE_UPLOAD,)  # live microphone / meeting are added together with their ingestion modes
 
 _MODEL_CACHE: Dict[str, Tuple[Any, threading.Lock]] = {}
 _MODEL_LOCK = threading.Lock()
@@ -96,6 +112,21 @@ def _transcribe(model_name: str, data: bytes, language: Optional[str], task: str
     return out, info
 
 
+def _resolve_input(inputs: Dict[str, Any], recipe_name: str) -> pd.DataFrame:
+    """The table handed over by the Speech Ingestion node. Raises a clear ValueError if there is none."""
+    df = (inputs or {}).get("dataframe")
+    if not isinstance(df, pd.DataFrame):
+        raise ValueError(f"{recipe_name} needs audio from a Speech Ingestion node. Connect one to this node's input.")
+    if AUDIO_PATH_COLUMN not in df.columns:
+        raise ValueError(f"{recipe_name} input has no '{AUDIO_PATH_COLUMN}' column. Connect a Speech Ingestion node.")
+    if df.empty:
+        raise ValueError(f"{recipe_name} received no audio files.")
+    limit = c.max_per_run("audio")
+    if len(df) > limit:
+        raise ValueError(f"Too many audio files ({len(df)}). The limit is {limit} per run.")
+    return df.reset_index(drop=True)
+
+
 class SpeechToTextRecipe(BaseRecipe):
     recipe_id = "speech_to_text"
     name = "Speech-to-Text"
@@ -103,15 +134,19 @@ class SpeechToTextRecipe(BaseRecipe):
     category = "vision_audio"
     media_type = "audio"
     description = "Transcribes audio recordings into text."
-    input_types = ["dataframe"]  # source node: reads its own files, takes no input
+    input_types = ["dataframe"]  # the audio table from a Speech Ingestion node
     output_types = ["dataframe"]
+    inputs = [
+        RecipePort(
+            id="input", label="Audio (from Speech Ingestion)", type="dataframe", required=True, max_connections=1,
+            description="Table from a Speech Ingestion node: one row per audio file (audio_path, source_type).",
+        )
+    ]
 
     def get_schema(self) -> Dict[str, Any]:
-        source = c.source_schema("audio")
         return {
             "type": "object",
             "properties": {
-                **source,
                 "model": {
                     "type": "select", "title": "Model Size", "input_type": "dropdown",
                     "enum": SUPPORTED_MODELS, "default": DEFAULT_MODEL,
@@ -141,7 +176,10 @@ class SpeechToTextRecipe(BaseRecipe):
         }
 
     def validate_config(self, config: Dict[str, Any]) -> List[str]:
-        errors = c.validate_source(config, "audio")
+        errors: List[str] = []
+        if config.get("audio_files"):  # workflows saved before the Speech Ingestion node existed
+            errors.append("Audio files are now picked in the Speech Ingestion node. Connect one to this node's "
+                          "input and remove 'audio_files' from this node.")
         if config.get("model", DEFAULT_MODEL) not in SUPPORTED_MODELS:
             errors.append(f"Unknown model '{config.get('model')}'. Choose one of: {', '.join(SUPPORTED_MODELS)}.")
         if config.get("language", "auto") not in SUPPORTED_LANGUAGES:
@@ -157,7 +195,7 @@ class SpeechToTextRecipe(BaseRecipe):
         if errors:
             raise ValueError("; ".join(errors))
         tenant_id = c.require_tenant(config, self.name, "audio files")
-        df, audio_col, from_files = c.resolve_source(inputs, config, self.name, "audio")
+        df = _resolve_input(inputs, self.name)
 
         model_name = config.get("model", DEFAULT_MODEL)
         language = config.get("language", "auto")
@@ -166,13 +204,21 @@ class SpeechToTextRecipe(BaseRecipe):
         out_format = config.get("output_format", "one_row_per_audio")
         _load_model(model_name)  # fail the whole run early if faster-whisper / the model is missing
 
-        values = df[audio_col].tolist()
+        values = df[AUDIO_PATH_COLUMN].tolist()
+        source_types = [SOURCE_UPLOAD if c.is_empty(v) else str(v).strip().lower()
+                        for v in (df[SOURCE_TYPE_COLUMN].tolist() if SOURCE_TYPE_COLUMN in df.columns else [None] * len(df))]
+        upstream_errors = df[INGESTION_ERROR_COLUMN].tolist() if INGESTION_ERROR_COLUMN in df.columns else [None] * len(df)
         per_audio: List[Dict[str, Any]] = []
-        for value in values:
+        for value, source_type, upstream_error in zip(values, source_types, upstream_errors):
             row: Dict[str, Any] = {"segments": [], "language": None, "language_probability": None,
                                    "duration_s": None, "error": None}
             try:
-                data, _ext = c.read_media_bytes(value, tenant_id, from_files, "audio")
+                if not c.is_empty(upstream_error):  # the ingestion node already refused this file
+                    raise ValueError(str(upstream_error))
+                if source_type not in SOURCE_TYPES:
+                    raise ValueError(f"Unsupported source_type '{source_type}'. Supported: {', '.join(SOURCE_TYPES)}.")
+                # source_type "upload": a file picked from unstructured/ (re-checked here, see the module docstring)
+                data, _ext = c.read_media_bytes(value, tenant_id, True, "audio")
                 segments, info = _transcribe(model_name, data, None if language == "auto" else language, task, vad)
                 prob = getattr(info, "language_probability", None)
                 row.update(
@@ -214,7 +260,7 @@ class SpeechToTextRecipe(BaseRecipe):
 
         failed = [r for r in per_audio if r["error"]]
         previews = []
-        for v, r in zip(values, per_audio):
+        for v, r, st in zip(values, per_audio, source_types):
             item = c.preview_item(
                 original=v,
                 text=" ".join(s["text"] for s in r["segments"] if s["text"]).strip(),  # the transcript
@@ -223,6 +269,7 @@ class SpeechToTextRecipe(BaseRecipe):
                 detected_language=r["language"],
                 duration_s=r["duration_s"],
                 num_segments=len(r["segments"]),
+                source_type=st,
             )
             previews.append(item)
         metrics = {
@@ -230,7 +277,8 @@ class SpeechToTextRecipe(BaseRecipe):
             "model": model_name,
             "task": task,
             "language": language,
-            "input_source": "audio_files",
+            "input_source": "speech_ingestion",
+            "source_types": sorted(set(source_types)),
             "items_processed": len(per_audio) - len(failed),
             "items_failed": len(failed),
             "total_duration_s": round(sum(r["duration_s"] or 0 for r in per_audio), 3),
@@ -241,8 +289,7 @@ class SpeechToTextRecipe(BaseRecipe):
         return {"dataframe": out_df, "metrics": metrics, "output_summary": metrics, "task_type": "speech_to_text"}
 
     def to_code(self, config: Dict[str, Any]) -> str:
-        files = c.image_files(config, "audio")
-        source = repr(files[0]) if files else "'unstructured/<audio>'"
+        source = "'unstructured/<audio>'"  # the file comes from the Speech Ingestion node
         language = config.get("language", "auto")
         return (
             "from faster_whisper import WhisperModel\n\n"

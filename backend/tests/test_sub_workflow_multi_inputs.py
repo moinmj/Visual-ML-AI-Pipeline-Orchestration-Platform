@@ -41,8 +41,15 @@ class _TableFromConfig(BaseRecipe):
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None):
         return {"dataframe": self.TABLES[config["table"]].copy()}
 
-
-recipe_registry.register(_TableFromConfig())
+@pytest.fixture(autouse=True, scope="module")
+def _test_recipes():
+    """Test-only recipes exist only while this module runs, so recipe lists elsewhere stay clean."""
+    recipes = [_TableFromConfig()]
+    for r in recipes:
+        recipe_registry.register(r)
+    yield
+    for r in recipes:
+        recipe_registry._recipes.pop(r.recipe_id, None)
 
 
 def _enrich_sales_child(names=("sales", "customers"), expected=None):

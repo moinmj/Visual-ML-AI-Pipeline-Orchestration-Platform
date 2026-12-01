@@ -46,6 +46,13 @@ def _stt_patches(model, audio=b"RIFFxxxxWAVE"):
     )
 
 
+def _audio_table(*paths, source_type="upload", **extra):
+    """The table a Speech Ingestion node hands to Speech-to-Text."""
+    data = {"audio_path": list(paths), "source_type": [source_type] * len(paths)}
+    data.update({k: [v] * len(paths) for k, v in extra.items()})
+    return pd.DataFrame(data)
+
+
 # ------------------------------------------------------------------ registration / validation
 def test_registered_and_enabled():
     for rid, media in (("speech_to_text", "audio"), ("text_to_speech", None)):
@@ -56,13 +63,13 @@ def test_registered_and_enabled():
 
 def test_validation():
     s, t = SpeechToTextRecipe(), TextToSpeechRecipe()
-    assert s.validate_config({"audio_files": ["unstructured/a.wav"]}) == []
-    assert s.validate_config({})
-    assert s.validate_config({"audio_files": ["a.wav"] * 11})            # over the 10-file limit
-    assert s.validate_config({"audio_files": ["a.wav"], "model": "../evil"})
-    assert s.validate_config({"audio_files": ["a.wav"], "language": "xx"})
-    assert s.validate_config({"audio_files": ["a.wav"], "task": "dance"})
-    assert s.validate_config({"audio_files": ["a.wav"], "output_format": "xml"})
+    assert s.validate_config({}) == []                                    # the audio comes from the ingestion node
+    assert s.validate_config({"model": "base", "language": "en", "task": "translate"}) == []
+    assert any("Speech Ingestion" in e for e in s.validate_config({"audio_files": ["unstructured/a.wav"]}))
+    assert s.validate_config({"model": "../evil"})
+    assert s.validate_config({"language": "xx"})
+    assert s.validate_config({"task": "dance"})
+    assert s.validate_config({"output_format": "xml"})
     assert t.validate_config({"text": "Hello there"}) == []
     assert t.validate_config({})                                       # no text
     assert t.validate_config({"text": "   "})                          # blank text counts as missing
@@ -75,33 +82,40 @@ def test_validation():
 
 
 # ------------------------------------------------------------------ speech to text
+def test_stt_has_an_input_port_and_no_file_picker():
+    r = SpeechToTextRecipe()
+    assert [p.id for p in r.get_inputs()] == ["input"] and r.get_inputs()[0].required is True
+    assert "audio_files" not in r.get_schema()["properties"]      # picking files is the ingestion node's job
+
+
 def test_stt_per_audio():
     model = _fake_whisper()
     p1, p2 = _stt_patches(model)
     with p1, p2:
-        out = SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     row = out["dataframe"].iloc[0]
     assert row["transcript"] == "Hello world. Second part."
     assert row["detected_language"] == "en" and row["duration_s"] == 5.0 and row["num_segments"] == 2
+    assert row["source_type"] == "upload"                                    # carried through from the node
     segs = json.loads(row["segments"])
     assert segs[0]["start_s"] == 0.0 and segs[1]["end_s"] == 5.0 and 0 < segs[0]["confidence"] <= 1
     assert row["original_preview_url"].endswith("key=unstructured/a.wav")
     m = out["metrics"]
     assert m["items_processed"] == 1 and m["items_failed"] == 0 and m["total_segments"] == 2
+    assert m["input_source"] == "speech_ingestion" and m["source_types"] == ["upload"]
     item = m["preview_items"][0]
     assert m["total_duration_s"] == 5.0 and item["text"] == "Hello world. Second part."
     assert item["original_preview_url"].endswith("key=unstructured/a.wav") and item["num_segments"] == 2
-    assert item["detected_language"] == "en" and len(item["segments"]) == 2
+    assert item["detected_language"] == "en" and len(item["segments"]) == 2 and item["source_type"] == "upload"
     assert "media_path" not in item and "media_preview_url" not in item        # no output file
 
 
 def test_stt_per_segment_and_options_passed_to_model():
     model = _fake_whisper()
     p1, p2 = _stt_patches(model)
-    cfg = {"audio_files": ["unstructured/a.wav"], "tenant_id": 1, "output_format": "one_row_per_segment",
-           "language": "ur", "task": "translate", "vad_filter": True}
+    cfg = {"tenant_id": 1, "output_format": "one_row_per_segment", "language": "ur", "task": "translate", "vad_filter": True}
     with p1, p2:
-        out = SpeechToTextRecipe().execute({}, cfg)
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, cfg)
     df = out["dataframe"]
     assert len(df) == 2 and list(df["segment_index"]) == [0, 1] and list(df["text"]) == ["Hello world.", "Second part."]
     assert "transcript" not in df.columns and "segments" not in df.columns
@@ -113,27 +127,75 @@ def test_stt_auto_language_means_none():
     model = _fake_whisper()
     p1, p2 = _stt_patches(model)
     with p1, p2:
-        SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     assert model.transcribe.call_args.kwargs["language"] is None
 
 
-def test_stt_takes_files_only_and_ignores_a_connected_table():
-    assert "audio_column" not in SpeechToTextRecipe().get_schema()["properties"]
-    assert SpeechToTextRecipe().validate_config({"audio_column": "rec"})            # a column alone is not a source
+def test_stt_takes_its_audio_from_the_connected_table_and_keeps_its_columns():
     model = _fake_whisper()
     p1, p2 = _stt_patches(model)
-    df = pd.DataFrame({"call_id": [7], "rec": ["unstructured/other.wav"]})
+    df = _audio_table("unstructured/a.wav", call_id=7)
     with p1, p2:
-        out = SpeechToTextRecipe().execute({"dataframe": df}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
-    assert "call_id" not in out["dataframe"].columns and out["metrics"]["input_source"] == "audio_files"
-    assert list(out["dataframe"]["audio_path"]) == ["unstructured/a.wav"]
+        out = SpeechToTextRecipe().execute({"dataframe": df}, {"tenant_id": 1})
+    assert list(out["dataframe"]["call_id"]) == [7] and list(out["dataframe"]["audio_path"]) == ["unstructured/a.wav"]
+
+
+def test_stt_without_input_says_to_connect_the_ingestion_node():
+    with pytest.raises(ValueError, match="Speech Ingestion"):
+        SpeechToTextRecipe().execute({}, {"tenant_id": 1})
+    with pytest.raises(ValueError, match="audio_path"):
+        SpeechToTextRecipe().execute({"dataframe": pd.DataFrame({"x": [1]})}, {"tenant_id": 1})
+    with pytest.raises(ValueError, match="no audio"):
+        SpeechToTextRecipe().execute({"dataframe": _audio_table()}, {"tenant_id": 1})
+    with pytest.raises(ValueError, match="Too many"):
+        SpeechToTextRecipe().execute({"dataframe": _audio_table(*["unstructured/a.wav"] * 11)}, {"tenant_id": 1})
+
+
+def test_stt_missing_source_type_column_is_treated_as_upload():
+    model = _fake_whisper()
+    p1, p2 = _stt_patches(model)
+    df = pd.DataFrame({"audio_path": ["unstructured/a.wav"]})
+    with p1, p2:
+        out = SpeechToTextRecipe().execute({"dataframe": df}, {"tenant_id": 1})
+    assert out["metrics"]["source_types"] == ["upload"] and out["dataframe"]["transcript"].iloc[0]
+
+
+def test_stt_unknown_source_type_is_an_error_row_not_a_failed_run():
+    model = _fake_whisper()
+    p1, p2 = _stt_patches(model)
+    df = pd.concat([_audio_table("unstructured/a.wav"), _audio_table("unstructured/b.wav", source_type="radio")], ignore_index=True)
+    with p1 as read, p2:
+        out = SpeechToTextRecipe().execute({"dataframe": df}, {"tenant_id": 1})
+    rows = out["dataframe"]
+    assert rows["transcription_error"].iloc[0] is None and "Unsupported source_type 'radio'" in rows["transcription_error"].iloc[1]
+    assert read.call_count == 1                                                # the unknown row was never read
+    assert out["metrics"]["items_processed"] == 1 and out["metrics"]["items_failed"] == 1
+
+
+def test_stt_passes_the_ingestion_nodes_error_through_without_reading_the_file():
+    model = _fake_whisper()
+    p1, p2 = _stt_patches(model)
+    df = _audio_table("unstructured/a.exe", ingestion_error="Unsupported audio type: exe")
+    with p1 as read, p2:
+        out = SpeechToTextRecipe().execute({"dataframe": df}, {"tenant_id": 1})
+    assert out["dataframe"]["transcription_error"].iloc[0] == "Unsupported audio type: exe"
+    assert read.call_count == 0 and out["metrics"]["items_failed"] == 1
+
+
+def test_stt_still_checks_every_path_itself():
+    """A table can be edited between the nodes, so the recipe re-runs the tenant/type/size checks when it reads."""
+    model = _fake_whisper()
+    p1, p2 = _stt_patches(model)
+    with p1 as read, p2:
+        SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 5})
+    assert read.call_args[0] == ("unstructured/a.wav", 5, True, "audio")
 
 
 def test_stt_bad_file_does_not_fail_run():
     model = _fake_whisper()
     with patch("backend.app.recipes.vision._common.read_media_bytes", side_effect=ValueError("Unsupported audio type: exe")), \
          patch("backend.app.recipes.vision.speech_to_text._load_model", return_value=(model, threading.Lock())):
-        out = SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     row = out["dataframe"].iloc[0]
     assert row["transcription_error"] == "Unsupported audio type: exe" and pd.isna(row["transcript"])
     assert out["metrics"]["items_failed"] == 1 and out["metrics"]["errors_sample"]
@@ -141,7 +203,7 @@ def test_stt_bad_file_does_not_fail_run():
     with patch("backend.app.recipes.vision._common.read_media_bytes", side_effect=ValueError("bad")), \
          patch("backend.app.recipes.vision.speech_to_text._load_model", return_value=(model, threading.Lock())):
         out2 = SpeechToTextRecipe().execute(
-            {}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1, "output_format": "one_row_per_segment"})
+            {"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1, "output_format": "one_row_per_segment"})
     assert len(out2["dataframe"]) == 1 and out2["dataframe"]["transcription_error"].iloc[0] == "bad"
 
 
@@ -149,7 +211,7 @@ def test_stt_too_long_audio_is_refused():
     model = _fake_whisper(duration=stt.MAX_AUDIO_SECONDS + 1)
     p1, p2 = _stt_patches(model)
     with p1, p2:
-        out = SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     assert "longer than" in out["dataframe"]["transcription_error"].iloc[0]
 
 
@@ -158,7 +220,7 @@ def test_stt_silence_gives_empty_transcript_not_error():
     model.transcribe.return_value = (iter([]), SimpleNamespace(language="en", language_probability=0.5, duration=3.0))
     p1, p2 = _stt_patches(model)
     with p1, p2:
-        out = SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     row = out["dataframe"].iloc[0]
     assert row["transcript"] == "" and row["num_segments"] == 0 and pd.isna(row["transcription_error"])
 
@@ -168,19 +230,19 @@ def test_stt_pyav_mismatch_gives_clear_error():
     model.transcribe.side_effect = TypeError("open() got an unexpected keyword argument 'metadata_errors'")
     p1, p2 = _stt_patches(model)
     with p1, p2:
-        out = SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+        out = SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
     assert 'pip install "av<19"' in out["dataframe"]["transcription_error"].iloc[0]
 
 
 def test_stt_missing_package_fails_whole_run():
     with patch("backend.app.recipes.vision.speech_to_text._load_model", side_effect=RuntimeError("needs faster-whisper")):
         with pytest.raises(RuntimeError):
-            SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"], "tenant_id": 1})
+            SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {"tenant_id": 1})
 
 
 def test_stt_needs_tenant():
     with pytest.raises(PermissionError):
-        SpeechToTextRecipe().execute({}, {"audio_files": ["unstructured/a.wav"]})
+        SpeechToTextRecipe().execute({"dataframe": _audio_table("unstructured/a.wav")}, {})
 
 
 # ------------------------------------------------------------------ text to speech

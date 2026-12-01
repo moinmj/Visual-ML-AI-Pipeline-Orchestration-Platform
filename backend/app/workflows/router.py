@@ -16,6 +16,7 @@ from backend.app.core.crypto import (
     decrypt_node_config_secrets,
     is_encrypted_token,
     is_masked_value,
+    is_secret_config_key,
     mask_node_config_secrets,
     merge_masked_secrets,
 )
@@ -192,6 +193,107 @@ VAULTED_SENSITIVE_KEYS = (
 )
 
 
+def _stored_config_maps(wf: Optional[Any]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """A saved workflow's configs by node id: (node_configs, configs kept on the nodes, recipe ids)."""
+    configs = (getattr(wf, "node_configs", None) or {}) if wf is not None else {}
+    if not isinstance(configs, dict):
+        configs = {}
+    node_cfgs: Dict[str, Any] = {}
+    recipes: Dict[str, Any] = {}
+    for en in ((getattr(wf, "nodes", None) or []) if wf is not None else []):
+        if not isinstance(en, dict):
+            continue
+        nid = en.get("id")
+        recipes[nid] = en.get("recipe_id") or (en.get("data") or {}).get("recipe_id")
+        if isinstance(en.get("data"), dict) and isinstance(en["data"].get("config"), dict):
+            node_cfgs[nid] = en["data"]["config"]
+        elif isinstance(en.get("config"), dict):
+            node_cfgs[nid] = en["config"]
+    return configs, node_cfgs, recipes
+
+
+def restore_stored_secrets(cfg: Dict[str, Any], old_cfg: Any) -> Dict[str, Any]:
+    """
+    Puts the stored (encrypted) secret back wherever the incoming config shows it masked
+    ('••••••••'), empty, or leaves it out. The browser only ever sees masks, so whatever it
+    sends back for a secret is never the real value. Uses the same rule as encryption and
+    masking (is_secret_config_key), so every secret that was encrypted can come back.
+    """
+    if not isinstance(old_cfg, dict) or not old_cfg:
+        return dict(cfg or {})
+    merged = merge_masked_secrets(dict(cfg or {}), old_cfg)    # nested masks
+    for k, old_v in old_cfg.items():
+        if not is_secret_config_key(k) or not isinstance(old_v, str) or not old_v.strip() or is_masked_value(old_v):
+            continue
+        cur = merged.get(k)
+        if cur is None or is_masked_value(cur) or (isinstance(cur, str) and not cur.strip()):
+            merged[k] = old_v
+    return merged
+
+
+def restore_run_secrets(workflow: Any, saved_wf: Optional[Any]) -> int:
+    """
+    Before a run: fills masked or missing secrets in the graph from the saved workflow, so a
+    workflow opened in the browser (secrets shown as '••••••••') runs with its real credentials.
+    Nodes linked to a vaulted credential (credential_id) are left to preload_workflow_credentials.
+    Returns how many nodes were changed.
+    """
+    if saved_wf is None or workflow is None:
+        return 0
+    configs, node_cfgs, recipes = _stored_config_maps(saved_wf)
+    changed = 0
+    for node in getattr(workflow, "nodes", None) or []:
+        cfg = node.config or {}
+        if cfg.get("credential_id"):
+            continue
+        saved_recipe = recipes.get(node.id)
+        if saved_recipe and node.recipe_id and saved_recipe != node.recipe_id:
+            continue    # a different step now uses this id; its secrets don't belong here
+        old = {**(configs.get(node.id) or {}), **(node_cfgs.get(node.id) or {})}
+        restored = restore_stored_secrets(cfg, old)
+        if restored != cfg:
+            node.config = restored
+            changed += 1
+    return changed
+
+
+async def _load_saved_workflow(db: AsyncSession, workflow_id: Optional[Any]) -> Optional[Workflow]:
+    """The saved workflow with this id for the current tenant (tenant guard), or None."""
+    if not workflow_id:
+        return None
+    try:
+        res = await db.execute(select(Workflow).where(Workflow.id == str(workflow_id)))
+        return res.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"Could not load workflow {workflow_id} to restore its secrets: {e}")
+        return None
+
+
+async def _find_workflow_id_by_name(db: AsyncSession, name: Optional[str]) -> Optional[str]:
+    """
+    The saved workflow a run belongs to, by its name. Runs are often named '<name> (Run #3)',
+    so the name without that label is tried too.
+    """
+    if not name or name in ("Untitled Pipeline", "Workflow Pipeline"):
+        return None
+    candidates = [name]
+    cleaned = clean_workbook_name(name)
+    if cleaned and cleaned != name:
+        candidates.append(cleaned)
+    for candidate in candidates:
+        try:
+            res = await db.execute(
+                select(Workflow.id).where(Workflow.name == candidate, Workflow.is_active == True)
+                .order_by(Workflow.updated_at.desc())
+            )
+            found = res.scalars().first()
+        except Exception:
+            found = None
+        if found:
+            return found
+    return None
+
+
 def sanitize_vaulted_node_configs(
     nodes: Optional[List[Dict[str, Any]]],
     node_configs: Optional[Dict[str, Any]],
@@ -207,32 +309,15 @@ def sanitize_vaulted_node_configs(
     clean_configs = dict(node_configs) if isinstance(node_configs, dict) else None
     clean_nodes = list(nodes) if isinstance(nodes, list) else None
 
-    existing_configs = (getattr(existing_wf, "node_configs", None) or {}) if existing_wf else {}
-    if not isinstance(existing_configs, dict):
-        existing_configs = {}
-    existing_node_cfgs: Dict[str, Any] = {}
-    for en in ((getattr(existing_wf, "nodes", None) or []) if existing_wf else []):
-        if not isinstance(en, dict):
-            continue
-        if isinstance(en.get("data"), dict) and isinstance(en["data"].get("config"), dict):
-            existing_node_cfgs[en.get("id")] = en["data"]["config"]
-        elif isinstance(en.get("config"), dict):
-            existing_node_cfgs[en.get("id")] = en["config"]
+    existing_configs, existing_node_cfgs, _ = _stored_config_maps(existing_wf)
 
     def _restore_masked(nid: Any, cfg: Dict[str, Any], prefer_node: bool = False) -> Dict[str, Any]:
-        """Swap masked placeholders ('********' / '••••••••') for the stored ciphertext."""
+        """Swap masked or missing secrets for the stored ciphertext."""
         if prefer_node:
             old_cfg = existing_node_cfgs.get(nid) or existing_configs.get(nid) or {}
         else:
             old_cfg = existing_configs.get(nid) or existing_node_cfgs.get(nid) or {}
-        # Nested placeholders (the frontend masks nested secrets too) get their stored value back
-        merged = merge_masked_secrets(cfg, old_cfg if isinstance(old_cfg, dict) else {})
-        for k, v in list(merged.items()):
-            k_lower = str(k).lower().strip()
-            if any(s in k_lower for s in VAULTED_SENSITIVE_KEYS) and isinstance(old_cfg, dict) and k in old_cfg:
-                if is_masked_value(v) or (isinstance(v, str) and not v.strip()):
-                    merged[k] = old_cfg[k]
-        return merged
+        return restore_stored_secrets(cfg, old_cfg)
 
     # Check each node_config
     if clean_configs:
@@ -2688,14 +2773,8 @@ async def execute_workflow(
     )
     if not target_id:
         target_id = extract_workflow_id_from_context(request)
-    if not target_id and workflow.name and workflow.name not in ("Untitled Pipeline", "Workflow Pipeline"):
-        try:
-            wf_match = await db.execute(
-                select(Workflow.id).where(Workflow.name == workflow.name, Workflow.is_active == True).order_by(Workflow.updated_at.desc())
-            )
-            target_id = wf_match.scalars().first()
-        except Exception:
-            pass
+    if not target_id:
+        target_id = await _find_workflow_id_by_name(db, workflow.name)
     if auto_save:
         target_id = await _autosave_workflow(db, workflow, target_id, workflow_name)
 
@@ -2705,6 +2784,7 @@ async def execute_workflow(
         set_current_workflow_id(str(target_id))
     set_current_execution_id(str(execution_id))
     tid = get_current_tenant_id()
+    restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
     await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
     await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
@@ -2761,8 +2841,10 @@ async def execute_workflow_by_id(
         )
 
     if workflow is not None:
+        restore_run_secrets(workflow, wf)     # the browser sends secrets masked or leaves them out
         if auto_save:
             nodes_payload, edges_payload, node_configs = workflow_graph_to_db_payload(workflow)
+            nodes_payload, node_configs = sanitize_vaulted_node_configs(nodes_payload, node_configs, existing_wf=wf)
             ds_id, ds_name = await resolve_workflow_dataset(
                 db=db,
                 dataset_id=workflow.dataset_id,
@@ -2943,18 +3025,13 @@ async def submit_async_workflow(
         )
         if not target_id:
             target_id = extract_workflow_id_from_context(request)
-        if not target_id and workflow.name and workflow.name not in ("Untitled Pipeline", "Workflow Pipeline"):
-            try:
-                wf_match = await db.execute(
-                    select(Workflow.id).where(Workflow.name == workflow.name, Workflow.is_active == True).order_by(Workflow.updated_at.desc())
-                )
-                target_id = wf_match.scalars().first()
-            except Exception:
-                pass
+        if not target_id:
+            target_id = await _find_workflow_id_by_name(db, workflow.name)
         if auto_save:
             target_id = await _autosave_workflow(db, workflow, target_id, workflow_name)
 
         _require_resumable(resume_from)
+        restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
         await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_sub_workflows(
@@ -3583,6 +3660,12 @@ async def test_workflow_node_step(
             edges = wf.edges or []
             if not node_configs and wf.node_configs:
                 node_configs = wf.node_configs
+    elif wf_id:
+        saved_wf = await _load_saved_workflow(db, wf_id)
+        if saved_wf is not None:
+            # Secrets come back from the browser masked or left out: use the stored ones
+            nodes, node_configs = sanitize_vaulted_node_configs(nodes, node_configs, existing_wf=saved_wf)
+            nodes, node_configs = nodes or [], node_configs or {}
 
     session_id = payload.session_id or wf_id or f"draft_{uuid.uuid4().hex[:12]}"
     if wf_id:

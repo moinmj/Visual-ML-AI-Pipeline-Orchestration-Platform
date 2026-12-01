@@ -97,7 +97,6 @@ def test_planned_recipe_can_be_hidden_without_changing_the_shared_entry(session_
     _run(session_factory, sync_recipe_catalog)
     _run(session_factory, lambda db: set_recipe_active(db, rid, False))
     assert rid not in {m.recipe_id for m in recipe_registry.list_all()}
-    from backend.app.recipes.base.planned_recipes import PLANNED_RECIPES
     assert PLANNED_RECIPES[rid].is_active is True
 
 
@@ -140,3 +139,35 @@ def test_code_recipes_carry_their_connector_id(session_factory):
     _run(session_factory, refresh_inactive)
     assert recipe_registry.get_metadata("csv_loader").connector_id == 7
     assert recipe_registry.get_metadata("csv_loader").enabled is True
+
+
+def test_list_endpoint_returns_only_implemented_and_active_recipes(session_factory):
+    from backend.app.recipes.router import get_recipe_categories, list_recipes
+    _run(session_factory, sync_recipe_catalog)
+
+    async def _table_rows(db):
+        db.add(Recipe(recipe_id="table_only_connector", name="Imported", category="ingestion",
+                      is_implemented=False, is_active=True, connector_id=7))
+        await db.execute(update(Recipe).where(Recipe.recipe_id == "web_scraper").values(is_active=False))
+        await db.commit()
+    _run(session_factory, _table_rows)
+
+    def _list(**kw):
+        params = {"category": None, "enabled": None, "include_coming_soon": False, "include_inactive": False}
+        params.update(kw)
+        return _run(session_factory, lambda db: list_recipes(db=db, **params))
+
+    default = _list()
+    ids = {m.recipe_id for m in default}
+    assert default and all(m.enabled and m.is_active for m in default)
+    assert "table_only_connector" not in ids                     # not implemented
+    assert "web_scraper" not in ids                              # inactive in the table
+    not_implemented = {m.recipe_id for m in recipe_registry.list_all(enabled=False, include_inactive=True)}
+    assert not_implemented and not ids & not_implemented          # planned in code or table-only
+    assert "add_workflow" in ids
+
+    with_soon = {m.recipe_id for m in _list(include_coming_soon=True)}
+    assert "table_only_connector" in with_soon and "web_scraper" not in with_soon
+
+    categories = _run(session_factory, lambda db: get_recipe_categories(db=db))
+    assert set(categories) == {m.category for m in default}

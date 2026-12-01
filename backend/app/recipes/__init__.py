@@ -28,6 +28,7 @@ from backend.app.recipes.ingestion.rss_atom_aggregator import RSSAtomAggregatorR
 from backend.app.recipes.ingestion.archive_unpacker import ArchiveUnpackerRecipe
 from backend.app.recipes.preprocessing.custom_python_step import CustomPythonStepRecipe
 from backend.app.recipes.preprocessing.missing_values import MissingValueImputerRecipe
+from backend.app.recipes.ingestion.speech_ingestion import SpeechIngestionRecipe
 from backend.app.recipes.preprocessing.scaling import FeatureScalerRecipe
 from backend.app.recipes.preprocessing.encoding import CategoricalEncoderRecipe
 from backend.app.recipes.preprocessing.duplicates import (
@@ -273,6 +274,7 @@ def register_all_recipes():
     recipe_registry.register(ManualDataEntryRecipe())
     recipe_registry.register(ExportWriterRecipe())
     recipe_registry.register(NotificationsRecipe())
+    recipe_registry.register(SpeechIngestionRecipe())
     recipe_registry.register(ApiResponseEndpointRecipe())
     recipe_registry.register(PostgreSQLConnectorRecipe())
     recipe_registry.register(MySQLConnectorRecipe())
