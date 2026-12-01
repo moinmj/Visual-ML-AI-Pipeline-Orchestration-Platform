@@ -5,6 +5,15 @@ from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
 from backend.app.core.logging import logger
 
 
+class _TelegramHTTPError(Exception):
+    """An error reply from the Telegram API, with its description already read."""
+
+    def __init__(self, code: int, text: str):
+        super().__init__(f"{code}: {text}")
+        self.code = code
+        self.text = text
+
+
 class TelegramRecipe(BaseRecipe):
     recipe_id = "telegram"
     name = "Telegram"
@@ -82,34 +91,53 @@ class TelegramRecipe(BaseRecipe):
         status_msg = "Telegram notification simulated (Token or Chat ID not provided)."
 
         if bot_token and chat_id:
-            try:
-                url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-                payload = {
-                    "chat_id": chat_id,
-                    "text": message,
-                    "parse_mode": parse_mode
-                }
-                data = json.dumps(payload).encode("utf-8")
+            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+
+            def _send(mode: Optional[str]) -> int:
+                payload = {"chat_id": chat_id, "text": message}
+                if mode and str(mode).lower() not in ("plain", "none", "text"):
+                    payload["parse_mode"] = mode
                 req = urllib.request.Request(
                     url,
-                    data=data,
+                    data=json.dumps(payload).encode("utf-8"),
                     headers={"Content-Type": "application/json"}
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
-                    if resp.status == 200:
-                        delivery_status = "SENT"
-                        status_msg = f"Telegram message sent to chat {chat_id}."
-            except urllib.error.HTTPError as he:
-                error_body = ""
+                    return resp.status
+
+            def _error_text(he: urllib.error.HTTPError) -> str:
                 try:
                     raw_body = he.read().decode("utf-8")
-                    parsed = json.loads(raw_body)
-                    error_body = parsed.get("description", raw_body)
+                    try:
+                        return json.loads(raw_body).get("description", raw_body)
+                    except Exception:
+                        return raw_body
                 except Exception:
-                    error_body = str(he)
-                logger.warning(f"Telegram HTTP Error {he.code}: {error_body}")
+                    return str(he)
+
+            try:
+                plain_fallback = False
+                try:
+                    status_code = _send(parse_mode)
+                except urllib.error.HTTPError as first:
+                    first_error = _error_text(first)     # the body can be read only once
+                    # Text like 'cust_1042' or '*' breaks Markdown/HTML parsing: send it as plain text instead
+                    if not (first.code == 400 and "parse entities" in first_error.lower() and parse_mode):
+                        raise _TelegramHTTPError(first.code, first_error)
+                    logger.info(f"Telegram rejected the {parse_mode} formatting ({first_error}); sending as plain text")
+                    try:
+                        status_code = _send(None)
+                    except urllib.error.HTTPError as second:
+                        raise _TelegramHTTPError(second.code, _error_text(second))
+                    plain_fallback = True
+                if status_code == 200:
+                    delivery_status = "SENT"
+                    status_msg = f"Telegram message sent to chat {chat_id}." + (
+                        f" Sent as plain text: the message is not valid {parse_mode}." if plain_fallback else "")
+            except _TelegramHTTPError as he:
+                logger.warning(f"Telegram HTTP Error {he.code}: {he.text}")
                 delivery_status = "FAILED"
-                status_msg = f"Telegram error ({he.code}): {error_body}"
+                status_msg = f"Telegram error ({he.code}): {he.text}"
             except Exception as e:
                 logger.warning(f"Telegram send failed: {e}")
                 delivery_status = "FAILED"
