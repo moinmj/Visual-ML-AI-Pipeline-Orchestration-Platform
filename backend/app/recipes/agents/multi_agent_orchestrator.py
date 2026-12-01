@@ -119,10 +119,13 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             "required": ["worker_roles"]
         }
 
+
     def validate_config(self, config: Dict[str, Any]) -> List[str]:
         errors = []
-        roles = config.get("worker_roles", [])
-        if not roles or not isinstance(roles, list):
+        # Missing = use the default roles (execute() falls back to them). Only a value that
+        # was set and is unusable is an error.
+        roles = config.get("worker_roles")
+        if roles is not None and (not isinstance(roles, list) or not [r for r in roles if str(r).strip()]):
             errors.append("worker_roles must be a non-empty list of role names.")
         return errors
 
@@ -195,34 +198,20 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         fallback_reasons: List[str] = []
         first_worker_dict = {}
 
-        available_agents = context.get("available_agents", []) if isinstance(context, dict) else []
-        prior_obs = context.get("agent_observations", []) if isinstance(context, dict) else []
-        can_route = len(available_agents) > 1 or (len(available_agents) == 1 and len(prior_obs) > 0)
+        from backend.app.recipes.agents import agent_routing as ar
+
+        can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Called by a hub: its instruction is this team's goal.
+        hub_instr = ar.hub_instruction(context)
 
         direct_query = str(config.get("query") or "").strip()
         custom_sys = str(config.get("system_prompt") or f"You are a Multi-Agent Supervisor coordinating these worker roles: {', '.join(worker_roles)}. Synthesize a structured plan and final team answer.").strip()
         for val in df[task_col]:
-            goal_str = direct_query if direct_query else str(val or "")
+            goal_str = hub_instr or direct_query or str(val or "")
             plan, worker_dict, fallback_out = _orchestrate_team(goal_str, worker_roles)
-            visited_ids = list(dict.fromkeys(
-                str(o.get("node_id")) for o in prior_obs if isinstance(o, dict) and o.get("node_id")
-            ))
-            obs_block = f"\nPrior Agent Observations: {json.dumps(prior_obs, default=str)[:1500]}" if prior_obs else ""
-            visited_block = (
-                f"\nAlready Visited Agents: [{', '.join(visited_ids)}] — do NOT re-route to an already-visited agent unless retrying a failure; pick the next unvisited agent or FINISH."
-                if visited_ids else ""
-            )
-            routing_instr = ""
-            if can_route:
-                agents_desc = ", ".join(
-                    f"{a['node_id']} ({a['recipe_id']}: {a.get('description') or a['label']})"
-                    for a in available_agents
-                )
-                routing_instr = (
-                    f"\nConnected Downstream Agents: [{agents_desc}]{visited_block}\n"
-                    'Reply strictly in JSON: {"next_node_id": "<node_id or FINISH>", "answer": "<instruction or final synthesis>"}.'
-                )
+            obs_block = ar.format_observations(context)
+            routing_instr = ar.routing_instructions(context) if can_route else ""
             llm_res = call_live_llm(
                 system_prompt=f"{custom_sys}{routing_instr}",
                 user_prompt=f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\nProduce a concise, actionable synthesized response.",
@@ -233,27 +222,13 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             )
             final_out = llm_res["content"] if llm_res.get("content") else fallback_out
             if can_route and llm_res.get("content"):
-                try:
-                    raw_txt = final_out.strip().strip("`")
-                    if raw_txt.startswith("json"):
-                        raw_txt = raw_txt[4:].strip()
-                    parsed = json.loads(raw_txt)
-                    if isinstance(parsed, dict) and "next_node_id" in parsed:
-                        if routed_next_node is None:
-                            routed_next_node = str(parsed["next_node_id"]).strip()
-                        final_out = str(parsed.get("answer") or final_out)
-                except Exception:
-                    if routed_next_node is None:
-                        routed_next_node = "FINISH"
+                nxt, parsed_ans = ar.parse_route(final_out)
+                if routed_next_node is None:
+                    routed_next_node = nxt or "FINISH"
+                if parsed_ans:
+                    final_out = parsed_ans
             elif can_route and routed_next_node is None:
-                routed_next_node = next(
-                    (
-                        a["node_id"]
-                        for a in available_agents
-                        if a.get("is_cycle_spoke", True) and a["node_id"] not in visited_ids
-                    ),
-                    "FINISH",
-                )
+                routed_next_node = ar.offline_next(context)
 
             if not first_worker_dict:
                 first_worker_dict = worker_dict

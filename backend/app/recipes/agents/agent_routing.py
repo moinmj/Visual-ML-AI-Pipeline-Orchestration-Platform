@@ -1,0 +1,172 @@
+"""
+Shared routing helpers for agents that drive cyclic (hub-and-spoke) workflows.
+
+The executor (engine/execution/executor.py) gives every node in a cyclic workflow:
+  context["available_agents"]  connected nodes this node may ROUTE to (forward edges only;
+                               the edge back to the hub that called it is not listed)
+  context["return_agents"]     the hub(s) this node returns to when it is done
+  context["agent_observations"] what every step so far produced (oldest first)
+  context["hub_instruction"]   the instruction the calling hub wrote for THIS node, if any
+
+A routing node answers by putting "next_node_id" in its outputs: a connected node id, or
+"FINISH". FINISH means "I am done": the executor then returns to the calling hub (if any)
+and otherwise leaves the loop through the node's exit edges.
+"""
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+FINISH_WORDS = ("FINISH", "DONE", "NONE", "")
+
+_JSON_OBJ = re.compile(r"\{.*\}", re.S)
+
+
+def _ctx(context: Any) -> Dict[str, Any]:
+    return context if isinstance(context, dict) else {}
+
+
+def routable_agents(context: Any) -> List[Dict[str, Any]]:
+    return [a for a in (_ctx(context).get("available_agents") or []) if isinstance(a, dict) and a.get("node_id")]
+
+
+def prior_observations(context: Any) -> List[Dict[str, Any]]:
+    return [o for o in (_ctx(context).get("agent_observations") or []) if isinstance(o, dict)]
+
+
+def hub_instruction(context: Any) -> str:
+    return str(_ctx(context).get("hub_instruction") or "").strip()
+
+
+def can_route(context: Any) -> bool:
+    """True when this node is a hub with somewhere to send work.
+
+    One connected agent on the very first step is a plain pipeline edge, not a choice,
+    so routing starts only once something has been observed."""
+    agents = routable_agents(context)
+    return len(agents) > 1 or (len(agents) == 1 and len(prior_observations(context)) > 0)
+
+
+def visited_ids(context: Any) -> List[str]:
+    return list(dict.fromkeys(str(o.get("node_id")) for o in prior_observations(context) if o.get("node_id")))
+
+
+def format_observations(context: Any, budget: int = 1500) -> str:
+    """The MOST RECENT observations that fit the budget, oldest of those first."""
+    picked: List[str] = []
+    used = 0
+    for obs in reversed(prior_observations(context)):
+        item = json.dumps(obs, default=str)
+        if used + len(item) + 2 > budget:
+            break
+        picked.append(item)
+        used += len(item) + 2
+    if not picked:
+        return ""
+    dropped = len(prior_observations(context)) - len(picked)
+    head = f"(+{dropped} earlier observations omitted) " if dropped else ""
+    return f"\nPrior Agent Observations: {head}[{', '.join(reversed(picked))}]"
+
+
+def routing_instructions(context: Any) -> str:
+    agents = routable_agents(context)
+    if not agents:
+        return ""
+    desc = ", ".join(
+        f"{a['node_id']} ({a.get('recipe_id')}: {a.get('description') or a.get('label') or a.get('recipe_id')})"
+        for a in agents
+    )
+    seen = visited_ids(context)
+    seen_line = (
+        f"\nAlready Visited Agents: [{', '.join(seen)}] - do not route to an agent again unless its result was missing or failed."
+        if seen else ""
+    )
+    return (
+        f"\nConnected Downstream Agents: [{desc}]{seen_line}\n"
+        'To delegate a sub-task reply strictly in JSON: {"next_node_id": "<node_id>", "answer": "<instruction for that agent>"}.\n'
+        'When you have enough to answer reply strictly in JSON: {"next_node_id": "FINISH", "answer": "<final answer>"}.'
+    )
+
+
+def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(next_node_id, answer) from an LLM reply. Accepts bare JSON, ```json fences, or JSON
+    inside prose. Returns (None, None) when the reply carries no routing decision."""
+    if not content:
+        return None, None
+    text = str(content).strip()
+    candidates = [text.strip("`").removeprefix("json").strip()]
+    m = _JSON_OBJ.search(text)
+    if m:
+        candidates.append(m.group(0))
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(parsed, dict) and "next_node_id" in parsed:
+            nxt = str(parsed.get("next_node_id") or "").strip() or "FINISH"
+            ans = parsed.get("answer")
+            return nxt, (str(ans) if ans is not None else None)
+    return None, None
+
+
+def offline_next(context: Any) -> str:
+    """Deterministic choice when no LLM answered: next unvisited connected agent, else FINISH."""
+    seen = set(visited_ids(context))
+    for a in routable_agents(context):
+        if a.get("is_cycle_spoke", True) and a["node_id"] not in seen:
+            return a["node_id"]
+    return "FINISH"
+
+
+def decide_route(
+    context: Any,
+    goal: str,
+    own_result: str,
+    role: str,
+    provider: str = "auto",
+    model: Optional[str] = None,
+    fallback: Optional[str] = None,
+) -> Tuple[str, str]:
+    """
+    One routing decision for a recipe whose main job is not routing (RAG, chatbot,
+    handoff router) but which sits at the hub of a loop. Returns (next_node_id, instruction).
+    When no LLM answers, or the reply has no decision, uses `fallback` if given, else
+    offline_next().
+    """
+    from backend.app.recipes.agents.llm_client import call_live_llm
+
+    res = call_live_llm(
+        system_prompt=f"You are the {role} at the hub of a multi-agent workflow.{routing_instructions(context)}",
+        user_prompt=(
+            f"Goal: {goal}\nYour own result so far: {str(own_result)[:800]}"
+            f"{format_observations(context)}\nDecide the next step."
+        ),
+        provider=provider,
+        model=model,
+        temperature=0.0,
+        max_tokens=256,
+    )
+    nxt, ans = parse_route(res.get("content"))
+    if nxt is None:
+        nxt = fallback if fallback is not None else offline_next(context)
+        ans = own_result if nxt.upper() in FINISH_WORDS else f"{goal}"
+    return nxt, (ans or own_result or goal)
+
+
+def attach_route(payload: Dict[str, Any], next_node_id: Optional[str], instruction: str) -> Dict[str, Any]:
+    """Adds the routing keys the executor reads to a recipe's output dict."""
+    if next_node_id is None:
+        return payload
+    payload["next_node_id"] = next_node_id
+    if next_node_id.upper() not in FINISH_WORDS:
+        payload["hub_instruction"] = instruction
+    df = payload.get("dataframe")
+    try:
+        if df is not None and len(df) > 0:
+            df["next_node_id"] = next_node_id
+    except Exception:
+        pass
+    summary = payload.get("summary")
+    if isinstance(summary, dict):
+        summary["next_node_id"] = next_node_id
+    return payload

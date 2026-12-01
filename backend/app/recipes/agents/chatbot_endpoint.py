@@ -119,7 +119,7 @@ class ChatbotEndpointRecipe(BaseRecipe):
     def validate_config(self, config: Dict[str, Any]) -> List[str]:
         return []
 
-    def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
+    def _execute_core(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
         """
         Executes chatbot endpoint wrapping.
 
@@ -313,3 +313,31 @@ class ChatbotEndpointRecipe(BaseRecipe):
                 "fallback_reason": llm_res["fallback_reason"],
             }
         }
+
+    def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
+        result = self._execute_core(inputs, config, context)
+        # At the hub of a cyclic workflow: decide whether a connected agent should handle
+        # the next turn (e.g. a booking or lookup agent) or the conversation is answered.
+        from backend.app.recipes.agents import agent_routing as ar
+        if ar.can_route(context) and isinstance(result, dict):
+            df = result.get("dataframe")
+            reply = str(result.get("reply") or "")
+            user_msg = ""
+            if isinstance(df, pd.DataFrame) and len(df):
+                if not reply and "assistant_reply" in df.columns:
+                    reply = str(df.iloc[0]["assistant_reply"])
+                for col in ("user_message", str(config.get("message_column") or "message"), "message", "query", "text"):
+                    if col in df.columns:
+                        user_msg = str(df.iloc[0][col])
+                        break
+            result.setdefault("reply", reply)
+            nxt, instr = ar.decide_route(
+                context,
+                goal=user_msg or reply,
+                own_result=reply,
+                role="conversational assistant",
+                provider=str(config.get("llm_provider") or "auto").strip().lower(),
+                model=config.get("llm_model"),
+            )
+            ar.attach_route(result, nxt, instr)
+        return result
