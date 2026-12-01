@@ -475,6 +475,11 @@ class WorkflowSchemaInferencer:
             elif recipe_id in ["linkedin_connector", "linkedin"]:
                 parent_cols = ["post_urn", "author_urn", "published_at", "commentary_text", "content_format", "like_count", "comment_count", "share_count", "impression_count", "click_count", "engagement_rate"]
                 parent_details = [NodeColumnInfo(name=c, type="numeric" if "count" in c or "rate" in c else "string") for c in parent_cols]
+            elif recipe_id == "telegram_trigger":
+                parent_cols = ["chat_id", "session_id", "message", "user_name", "username", "message_id", "update_id", "chat_type", "channel"]
+                extra = config.get("extra_columns") if isinstance(config.get("extra_columns"), dict) else {}
+                parent_cols += [str(k) for k in extra if str(k) not in parent_cols]
+                parent_details = [NodeColumnInfo(name=c, type="numeric" if c in ("message_id", "update_id") else "string") for c in parent_cols]
             elif recipe_id in ["cron_trigger", "webhook_trigger"]:
                 parent_cols = ["timestamp", "trigger_time", "payload"]
                 parent_details = [NodeColumnInfo(name=c, type="string") for c in parent_cols]

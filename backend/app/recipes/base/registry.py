@@ -9,6 +9,7 @@ _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
     "webhook_trigger": ("Ingestion & Orchestration", "Triggers"),
     "cron_trigger": ("Ingestion & Orchestration", "Triggers"),
     "email_trigger_imap": ("Ingestion & Orchestration", "Triggers"),
+    "telegram_trigger": ("Ingestion & Orchestration", "Triggers"),
     "csv_loader": ("Ingestion & Orchestration", "Load"),
     "manual_data_entry": ("Ingestion & Orchestration", "Load"),
     "export_writer": ("Ingestion & Orchestration", "Output"),

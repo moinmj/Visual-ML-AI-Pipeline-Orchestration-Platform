@@ -106,6 +106,7 @@ from backend.app.recipes.preprocessing.compliance_tokenization import Compliance
 from backend.app.recipes.preprocessing.sampling_operator import SamplingOperatorRecipe
 from backend.app.recipes.governance.mlflow_tracker import MLflowTrackerRecipe
 from backend.app.recipes.triggers.webhook_trigger import WebhookTriggerRecipe
+from backend.app.recipes.triggers.telegram_trigger import TelegramTriggerRecipe
 from backend.app.recipes.triggers.cron_trigger import CronScheduleTriggerRecipe
 from backend.app.recipes.triggers.email_trigger_imap import EmailTriggerIMAPRecipe
 
@@ -300,6 +301,7 @@ def register_all_recipes():
     recipe_registry.register(ArchiveUnpackerRecipe())
     recipe_registry.register(DatasetJoinRecipe())
     recipe_registry.register(WebhookTriggerRecipe())
+    recipe_registry.register(TelegramTriggerRecipe())
     recipe_registry.register(CronScheduleTriggerRecipe())
     recipe_registry.register(EmailTriggerIMAPRecipe())
     recipe_registry.register(ColumnSelectorRecipe())

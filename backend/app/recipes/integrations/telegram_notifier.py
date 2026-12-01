@@ -77,6 +77,12 @@ class TelegramRecipe(BaseRecipe):
                     "default": "",
                     "description": "Send to the chat id in this column (e.g. chat_id from an incoming Telegram message). Leave empty to use Chat / Channel ID."
                 },
+                "reply_to_sender": {
+                    "type": "boolean",
+                    "title": "Reply to Sender",
+                    "default": True,
+                    "description": "When the run was started by a Telegram Trigger, send to the chat that wrote in (overrides Chat / Channel ID)."
+                },
                 "send_mode": {
                     "type": "string",
                     "title": "Send Mode",
@@ -146,6 +152,9 @@ class TelegramRecipe(BaseRecipe):
             # Strip redundant 'bot' prefix if user typed 'bot123456:ABC...'
             bot_token = bot_token[3:].strip()
         static_chat_id = str(config.get("chat_id", "")).strip().strip("'\"<>")
+        sender_chat_id = str((context or {}).get("telegram_chat_id") or "").strip() if isinstance(context, dict) else ""
+        if sender_chat_id and config.get("reply_to_sender", True):
+            static_chat_id = sender_chat_id  # a customer wrote to the bot: answer them
         template = str(config.get("message", "Pipeline Notification"))
         parse_mode = str(config.get("parse_mode", "Markdown") or "Plain")
         message_col = str(config.get("message_column") or "").strip()

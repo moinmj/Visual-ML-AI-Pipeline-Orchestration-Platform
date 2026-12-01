@@ -1418,6 +1418,12 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "color": "#0284C7",
         "label": "Web Scraper",
     },
+    "telegram_trigger": {
+        "icon": "telegram",
+        "svg": "telegram.svg",
+        "color": "#229ED9",
+        "label": "Telegram Trigger",
+    },
     "webhook_trigger": {
         "icon": "webhook",
         "svg": "webhook.svg",
