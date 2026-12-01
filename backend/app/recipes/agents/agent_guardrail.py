@@ -296,7 +296,16 @@ class AgentGuardrailRecipe(BaseRecipe):
             "duration_ms": duration_ms
         }
 
+        # One-line verdict for hubs in agent loops (read from "answer" into the loop's observations).
+        flagged = sorted({v for vs in violations_list for v in json.loads(vs)})
+        if total_violations:
+            verdict = (f"UNSAFE: {total_violations}/{len(out_df)} item(s) in '{target_col}' flagged "
+                       f"{flagged}; max risk {max(risk_score_list):.2f}; action {action}.")
+        else:
+            verdict = f"SAFE: no violations in '{target_col}' ({len(out_df)} item(s) scanned)."
         return {
             "dataframe": out_df,
+            "answer": verdict,
+            "is_safe": total_violations == 0,
             "summary": summary
         }

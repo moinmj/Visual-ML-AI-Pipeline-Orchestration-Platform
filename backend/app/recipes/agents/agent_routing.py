@@ -109,6 +109,21 @@ def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+def worker_findings(context: Any) -> List[Dict[str, Any]]:
+    """Latest observation from each agent this node can route to (its workers), oldest first.
+    Ignores the node itself and anything upstream of the loop (e.g. the data-entry node)."""
+    ctx = _ctx(context)
+    me = ctx.get("current_node_id")
+    workers = {a["node_id"] for a in routable_agents(context)}
+    latest: Dict[str, Dict[str, Any]] = {}
+    for obs in prior_observations(context):
+        nid = obs.get("node_id")
+        if nid and nid != me and nid in workers and str(obs.get("observation") or "").strip():
+            latest.pop(nid, None)
+            latest[nid] = obs
+    return list(latest.values())
+
+
 def offline_next(context: Any) -> str:
     """Deterministic choice when no LLM answered: next unvisited connected agent, else FINISH."""
     seen = set(visited_ids(context))
