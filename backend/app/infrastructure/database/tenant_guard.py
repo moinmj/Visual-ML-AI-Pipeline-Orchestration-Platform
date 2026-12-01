@@ -25,8 +25,9 @@ from sqlalchemy.orm import Session, with_loader_criteria
 from backend.app.core.tenant_context import get_current_tenant_id, get_current_user_id
 from backend.app.workflows.models import Workflow, WorkflowExecution, WorkflowVersion
 from backend.app.datasets.models import Dataset
+from backend.app.conversations.models import ChatMessage
 
-TENANT_SCOPED_MODELS = (Workflow, WorkflowExecution, WorkflowVersion, Dataset)
+TENANT_SCOPED_MODELS = (Workflow, WorkflowExecution, WorkflowVersion, Dataset, ChatMessage)
 _NO_TENANT = -1  # matches no row: used when there is no tenant in context
 
 
