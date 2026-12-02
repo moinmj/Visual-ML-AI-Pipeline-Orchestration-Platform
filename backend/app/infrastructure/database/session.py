@@ -67,6 +67,7 @@ async def init_db():
     import backend.app.datasets.models
     import backend.app.recipes.models    # recipes catalog (show / hide recipes)
     import backend.app.conversations.models  # chatbot conversation history (chat_messages)
+    import backend.app.voice.models          # Voice AI call transcripts (call_transcripts)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

@@ -26,8 +26,9 @@ from backend.app.core.tenant_context import get_current_tenant_id, get_current_u
 from backend.app.workflows.models import Workflow, WorkflowExecution, WorkflowVersion
 from backend.app.datasets.models import Dataset
 from backend.app.conversations.models import ChatMessage
+from backend.app.voice.models import CallTranscript
 
-TENANT_SCOPED_MODELS = (Workflow, WorkflowExecution, WorkflowVersion, Dataset, ChatMessage)
+TENANT_SCOPED_MODELS = (Workflow, WorkflowExecution, WorkflowVersion, Dataset, ChatMessage, CallTranscript)
 _NO_TENANT = -1  # matches no row: used when there is no tenant in context
 
 
