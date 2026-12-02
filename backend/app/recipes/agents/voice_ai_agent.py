@@ -32,6 +32,25 @@ from backend.app.recipes.agents.llm_client import (
 )
 
 
+def normalise_phone(raw: Any, default: str = "") -> str:
+    """A phone number in E.164 form (+ and 8-15 digits), or "" when it can't be one.
+    Accepts "+1(501)613-3988", "+1 501 613 3988", "0044 20 7946 0000", "15016133988", 15016133988.0."""
+    text = str(raw if raw is not None else "").strip()
+    if text in ("", "nan", "None"):
+        text = str(default or "").strip()
+    if text.lower().startswith("tel:"):
+        text = text[4:]
+    if text.endswith(".0") and text[:-2].replace("+", "").isdigit():
+        text = text[:-2]
+    plus = text.startswith("+")
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not plus and digits.startswith("00"):
+        digits, plus = digits[2:], True       # international prefix 00 = +
+    if not 8 <= len(digits) <= 15:
+        return ""
+    return f"+{digits}"
+
+
 class VoiceAiAgentRecipe(BaseRecipe):
     recipe_id = "voice_ai_agent"
     name = "Voice AI Agent (Vapi / Bland / Retell)"
@@ -82,7 +101,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "type": "string",
                     "title": "Lead Phone Column",
                     "default": "phone",
-                    "description": "Column containing lead phone numbers in E.164 format (e.g. +14155551234).",
+                    "description": "Column with the lead's phone number, country code included. Brackets, spaces and dashes are removed before dialling (+1(501)613-3988 becomes +15016133988).",
                     "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "default_phone": {
@@ -104,7 +123,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "title": "Voice Agent Prompt / Goal",
                     "input_type": "textarea",
                     "default": "You are a friendly sales qualification agent. Confirm budget, timeline, and offer to book a viewing.",
-                    "description": "Conversational instructions sent to the Voice AI call (overridden by Hub instruction if invoked in a cyclic workflow).",
+                    "description": "The voice agent's script: persona, company, goal, any notices (e.g. that the call is recorded). A hub's instruction in an agent loop, or the Call Script column, is added to it as the task for that call.",
                     "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "first_message": {
@@ -242,7 +261,8 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 )
                 if resp.status_code in (200, 201):
                     data = resp.json()
-                    return {"ok": True, "call_id": data.get("call_id", ""), "call_status": data.get("status", "queued"), "raw": data}
+                    # Bland answers {"status": "success"} meaning "request accepted", not a finished call.
+                    return {"ok": True, "call_id": data.get("call_id", ""), "call_status": "queued", "raw": data}
                 detail = resp.text[:180].strip() if resp.status_code == 400 else ""
                 err_msg = _classify_http_error(resp.status_code, resp.text)
                 return {"ok": False, "reason": f"Bland: {err_msg}" + (f" ({detail})" if detail else "")}
@@ -338,18 +358,21 @@ class VoiceAiAgentRecipe(BaseRecipe):
             tr_status.append(tstat)
 
         for idx, row in df.iterrows():
-            to_num = str(row.get(phone_col) or default_phone).strip() if phone_col in df.columns else default_phone
-            if to_num in ("nan", "None"):
-                to_num = default_phone
-            if to_num.endswith(".0") and to_num[:-2].isdigit():
-                to_num = to_num[:-2]
-            if to_num and not to_num.startswith("+") and to_num.isdigit() and len(to_num) >= 7:
-                to_num = f"+{to_num}"
+            raw_num = row.get(phone_col) if phone_col in df.columns else default_phone
+            to_num = normalise_phone(raw_num, default_phone)
             row_prompt = str(row.get(task_col) or "").strip() if (task_col and task_col in df.columns) else ""
-            active_prompt = hub_instr or row_prompt or base_prompt
+            # Your prompt stays the script (persona, company, notices); a hub's instruction or the
+            # row's own instruction is added as the task for this particular call.
+            task = hub_instr or row_prompt
+            active_prompt = f"{base_prompt}\n\nTask for this call: {task}" if task else base_prompt
 
             if not to_num:
-                _row("", "skipped_no_number", "No phone number in this row.", "SKIPPED", provider, "No phone number", "none")
+                raw_txt = str(raw_num if raw_num is not None else "").strip()
+                if raw_txt and raw_txt not in ("nan", "None"):
+                    _row("", "skipped_invalid_number", f"'{raw_txt}' is not a valid phone number.", "SKIPPED", provider,
+                         "Invalid phone number", "none")
+                else:
+                    _row("", "skipped_no_number", "No phone number in this row.", "SKIPPED", provider, "No phone number", "none")
                 continue
             if to_num in dialled:
                 _row("", "skipped_already_called", f"{to_num} was already called in this run.", "SKIPPED", provider,
