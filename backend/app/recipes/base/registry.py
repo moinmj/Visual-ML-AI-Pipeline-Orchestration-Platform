@@ -724,7 +724,8 @@ class RecipeRegistry:
     def _planned_with_status(self, meta: RecipeMetadata) -> RecipeMetadata:
         # copy: PLANNED_RECIPES entries are shared and must not be changed
         return meta.model_copy(update={"is_active": meta.recipe_id not in self._inactive,
-                                       "connector_id": self._connector_ids.get(meta.recipe_id)})
+                                       "connector_id": self._connector_ids.get(meta.recipe_id),
+                                       "parameters_schema": BaseRecipe.add_description_field(meta.parameters_schema)})
 
     def list_all(self, category: Optional[str] = None, enabled: Optional[bool] = None,
                  include_inactive: bool = False) -> List[RecipeMetadata]:
