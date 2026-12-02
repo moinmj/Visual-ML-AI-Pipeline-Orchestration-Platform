@@ -10,6 +10,11 @@ from backend.app.workflows.sub_workflows import (
     list_sub_workflow_versions,
     preload_sub_workflows,
     record_sub_workflow_version,
+    keep_updated_at,
+    run_definition_fields,
+    logic_fingerprint,
+    RAN_SAVED_KEY,
+    RUN_FINGERPRINT_KEY,
 )
 from backend.app.core.crypto import (
     encrypt_node_config_secrets,
@@ -1196,7 +1201,7 @@ async def save_workflow(
         if clean_node_configs is not None:
             wf.node_configs = clean_node_configs
         if resolved_last_exec is not None:
-            wf.last_execution = resolved_last_exec
+            wf.last_execution = _keep_run_fingerprint(resolved_last_exec, wf.last_execution)
         wf.is_active = True
         wf.deleted_at = None
         wf.updated_at = datetime.now(timezone.utc)
@@ -1551,6 +1556,9 @@ async def list_workflows(
         # Filtered and paged in SQL.
         conditions.append(Workflow.is_sub_workflow.is_(True))
         conditions.append(func.lower(last_status) == 'success')
+        # ...and that run used the steps as saved now (runs from before this flag existed count as saved)
+        ran_saved = Workflow.last_execution[RAN_SAVED_KEY].as_boolean()
+        conditions.append(or_(ran_saved.is_(None), ran_saved.is_(True)))
     else:
         status_raw = filters.value if isinstance(filters, WorkflowStatusFilter) else (filters or status or filter)
         if status_raw and str(status_raw).strip():
@@ -2187,7 +2195,7 @@ async def upsert_workflow(
         if clean_node_configs is not None:
             wf.node_configs = clean_node_configs
         if resolved_last_exec is not None:
-            wf.last_execution = resolved_last_exec
+            wf.last_execution = _keep_run_fingerprint(resolved_last_exec, wf.last_execution)
         wf.is_active = True
         wf.deleted_at = None
         wf.updated_at = datetime.now(timezone.utc)
@@ -2409,6 +2417,19 @@ async def restore_workflow(
 # -------------------------------------------------------------
 # DAG VALIDATION & EXECUTION ENDPOINTS
 # -------------------------------------------------------------
+
+def _keep_run_fingerprint(incoming: Any, current: Any) -> Any:
+    """
+    A save may send back the last execution without the fields only the server writes (what the
+    run used, see sub_workflows.run_definition_fields). Keeps them when it is the same run.
+    """
+    if not (isinstance(incoming, dict) and isinstance(current, dict)):
+        return incoming
+    if incoming.get("execution_id") != current.get("execution_id") or RUN_FINGERPRINT_KEY in incoming:
+        return incoming
+    kept = {k: current[k] for k in (RUN_FINGERPRINT_KEY, RAN_SAVED_KEY) if k in current}
+    return {**incoming, **kept} if kept else incoming
+
 
 async def _after_workflow_saved(db: AsyncSession, wf: Workflow) -> None:
     """
@@ -2741,15 +2762,22 @@ async def _autosave_workflow(
     return target_id
 
 
+def _run_fingerprint(workflow: WorkflowGraph) -> str:
+    """What a run uses (see sub_workflows.logic_fingerprint). Call it before the preload_* steps."""
+    return logic_fingerprint(*workflow_graph_to_db_payload(workflow))
+
+
 async def _persist_execution(
     db: AsyncSession,
     workflow: WorkflowGraph,
     result: Any,
     target_id: Optional[str],
+    run_fingerprint: Optional[str] = None,
 ) -> bool:
     """
     After a run of a saved workflow: stores it as the workflow's last execution and records
     an immutable history entry. Shared by /execute and /async-execute. Returns True if saved.
+    run_fingerprint: _run_fingerprint(workflow) taken before preloading.
     """
     if not target_id:
         return False
@@ -2782,7 +2810,9 @@ async def _persist_execution(
                 "snapshot_nodes": exec_nodes_payload,
                 "snapshot_edges": exec_edges_payload,
                 "snapshot_node_configs": exec_node_configs,
+                **run_definition_fields(run_fingerprint or _run_fingerprint(workflow), wf_rec),
             })
+            keep_updated_at(wf_rec)            # a run is not an edit
             await db.commit()
 
             # Record immutable history snapshot
@@ -2834,7 +2864,8 @@ def _cache_recent_execution_result(execution_id: str, result: Any) -> None:
         pass
 
 
-def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str) -> None:
+def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
+                           run_fingerprint: Optional[str] = None) -> None:
     """
     Runs on the server's event loop (inside the caller's tenant context): waits for the
     background job to finish, then saves it exactly like /execute does (last execution
@@ -2853,7 +2884,7 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str)
             if result is not None:
                 _cache_recent_execution_result(job_id, result)
                 async with AsyncSessionLocal() as session:
-                    saved = await _persist_execution(session, workflow, result, target_id)
+                    saved = await _persist_execution(session, workflow, result, target_id, run_fingerprint)
         except Exception as e:
             logger.warning(f"Could not save async run {job_id} of workflow {target_id}: {e}")
         finally:
@@ -2903,6 +2934,7 @@ async def execute_workflow(
     set_current_execution_id(str(execution_id))
     tid = get_current_tenant_id()
     restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
+    run_fp = _run_fingerprint(workflow)
     await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
     await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
@@ -2928,7 +2960,7 @@ async def execute_workflow(
     except Exception:
         pass
 
-    await _persist_execution(db, workflow, result, target_id)
+    await _persist_execution(db, workflow, result, target_id, run_fp)
     return result
 
 
@@ -2981,6 +3013,7 @@ async def execute_workflow_by_id(
             wf.deleted_at = None
             wf.updated_at = datetime.now(timezone.utc)
             await db.commit()
+            await _after_workflow_saved(db, wf)
         graph_to_execute = workflow
     else:
         graph_to_execute = db_workflow_to_graph(wf)
@@ -2988,6 +3021,7 @@ async def execute_workflow_by_id(
     _require_resumable(resume_from)
     execution_id = str(uuid.uuid4())
     tid = get_current_tenant_id()
+    run_fp = _run_fingerprint(graph_to_execute)
     await preload_workflow_datasets(workflow=graph_to_execute, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=graph_to_execute, db=db, tenant_id=tid)
     await preload_sub_workflows(graph_to_execute, db=db, tenant_id=tid, call_stack=[str(workflow_id)])
@@ -3030,7 +3064,9 @@ async def execute_workflow_by_id(
             "snapshot_nodes": exec_nodes_payload,
             "snapshot_edges": exec_edges_payload,
             "snapshot_node_configs": exec_node_configs,
+            **run_definition_fields(run_fp, wf),
         })
+        keep_updated_at(wf)                    # a run is not an edit
         await db.commit()
 
         # Record immutable history snapshot
@@ -3150,6 +3186,7 @@ async def submit_async_workflow(
 
         _require_resumable(resume_from)
         restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
+        run_fp = _run_fingerprint(workflow)
         await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_sub_workflows(
@@ -3173,7 +3210,7 @@ async def submit_async_workflow(
         raise
 
     if target_id:
-        _persist_when_finished(job_id, workflow, target_id)
+        _persist_when_finished(job_id, workflow, target_id, run_fp)
 
     if wait:
         # Wait for the worker thread without blocking the server's event loop

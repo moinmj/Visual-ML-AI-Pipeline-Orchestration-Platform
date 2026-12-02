@@ -355,6 +355,7 @@ async def persist_background_run(
     the canvas: as the workflow's last execution and as an entry in its execution history."""
     from backend.app.workflows.router import workflow_graph_to_db_payload, record_workflow_execution_history
     from backend.app.engine.execution.job_manager import job_manager
+    from backend.app.workflows.sub_workflows import keep_updated_at, logic_fingerprint, run_definition_fields
 
     result.workflow_id = workflow_id
     exec_nodes, exec_edges, exec_configs = workflow_graph_to_db_payload(graph)
@@ -375,8 +376,11 @@ async def persist_background_run(
         "execution_logs": result.logs,
         "step_snapshots": result.step_snapshots,
         "inference_schema": getattr(result, "inference_schema", None),
+        # runs the workflow as saved
+        **run_definition_fields(logic_fingerprint(wf.nodes, wf.edges, wf.node_configs), wf),
         **(last_execution_extra or {}),
     })
+    keep_updated_at(wf)                        # a run is not an edit
     await db.commit()
 
     # Record immutable history entry
