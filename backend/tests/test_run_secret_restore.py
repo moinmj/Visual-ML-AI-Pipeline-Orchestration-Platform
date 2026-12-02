@@ -162,11 +162,11 @@ def test_telegram_resends_as_plain_text_when_markdown_is_rejected():
             inputs={}, config={"bot_token": TOKEN, "chat_id": "1", "parse_mode": "Markdown",
                                "message": "Support ticket cust_1042 resolved"})
     assert out["metrics"]["delivery_status"] == "SENT"
-    assert "plain text" in out["output_summary"]["message"]
     assert sent[0]["parse_mode"] == "Markdown" and "parse_mode" not in sent[1]
+    assert sent[1]["text"] == "Support ticket cust_1042 resolved"
 
 
-def test_telegram_other_errors_are_reported_once():
+def test_telegram_other_errors_fail_the_step_without_retrying():
     calls = []
 
     def fake_urlopen(req, timeout=10):
@@ -175,8 +175,11 @@ def test_telegram_other_errors_are_reported_once():
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
 
     with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-        out = TelegramRecipe().execute(inputs={}, config={"bot_token": TOKEN, "chat_id": "1",
-                                                                  "message": "hi"})
-    assert out["metrics"]["delivery_status"] == "FAILED"
-    assert out["output_summary"]["message"] == "Telegram error (401): Unauthorized"
+        with pytest.raises(RuntimeError, match=r"Telegram error \(401\): Unauthorized"):
+            TelegramRecipe().execute(inputs={}, config={"bot_token": TOKEN, "chat_id": "1", "message": "hi"})
     assert len(calls) == 1
+
+
+def test_telegram_without_a_token_fails_instead_of_pretending_to_send():
+    with pytest.raises(ValueError, match="no bot token"):
+        TelegramRecipe().execute(inputs={}, config={"chat_id": "1", "message": "hi"})
