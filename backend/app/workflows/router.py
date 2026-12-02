@@ -2420,15 +2420,18 @@ async def restore_workflow(
 
 def _keep_run_fingerprint(incoming: Any, current: Any) -> Any:
     """
-    A save may send back the last execution without the fields only the server writes (what the
-    run used, see sub_workflows.run_definition_fields). Keeps them when it is the same run.
+    The last execution a save stores, with the fingerprint of what that run used (only the server
+    writes it, see sub_workflows.run_definition_fields): kept from the stored run when it is the same
+    run, else taken from the run kept in memory. Whether it matches the saved steps is set right after
+    the save (refresh_ran_saved_definition).
     """
-    if not (isinstance(incoming, dict) and isinstance(current, dict)):
+    if not isinstance(incoming, dict) or RUN_FINGERPRINT_KEY in incoming:
         return incoming
-    if incoming.get("execution_id") != current.get("execution_id") or RUN_FINGERPRINT_KEY in incoming:
-        return incoming
-    kept = {k: current[k] for k in (RUN_FINGERPRINT_KEY, RAN_SAVED_KEY) if k in current}
-    return {**incoming, **kept} if kept else incoming
+    if isinstance(current, dict) and incoming.get("execution_id") == current.get("execution_id"):
+        kept = {k: current[k] for k in (RUN_FINGERPRINT_KEY, RAN_SAVED_KEY) if k in current}
+        return {**incoming, **kept} if kept else incoming
+    fp = _RUN_FINGERPRINTS.get(str(incoming.get("execution_id") or ""))
+    return {**incoming, RUN_FINGERPRINT_KEY: fp} if fp else incoming
 
 
 async def _after_workflow_saved(db: AsyncSession, wf: Workflow) -> None:
@@ -2762,6 +2765,20 @@ async def _autosave_workflow(
     return target_id
 
 
+# execution_id -> fingerprint of what that run used, so a later Save can tell whether the run it
+# stores used the steps being saved (see _keep_run_fingerprint). Kept in memory like the run results.
+_RUN_FINGERPRINTS: Dict[str, str] = {}
+_MAX_RUN_FINGERPRINTS = 500
+
+
+def _remember_run(execution_id: Any, fingerprint: Optional[str]) -> None:
+    if not execution_id or not fingerprint:
+        return
+    _RUN_FINGERPRINTS[str(execution_id)] = fingerprint
+    while len(_RUN_FINGERPRINTS) > _MAX_RUN_FINGERPRINTS:
+        _RUN_FINGERPRINTS.pop(next(iter(_RUN_FINGERPRINTS)), None)
+
+
 def _run_fingerprint(workflow: WorkflowGraph) -> str:
     """What a run uses (see sub_workflows.logic_fingerprint). Call it before the preload_* steps."""
     return logic_fingerprint(*workflow_graph_to_db_payload(workflow))
@@ -2770,6 +2787,16 @@ def _run_fingerprint(workflow: WorkflowGraph) -> str:
 UNSAVED_RUN_NOTE = (
     "Not saved to the run history: the workflow has unsaved changes. Save it to keep its runs."
 )
+NOT_STORED_RUN_NOTE = "Not in the run history yet: save the workflow to keep this run."
+
+
+def _note_not_stored(result: Any) -> Any:
+    """The response with a note that the run isn't stored yet. A copy: the result kept in memory
+    (stored by the next save) must not carry the note."""
+    logs = getattr(result, "logs", None)
+    if not isinstance(logs, list) or NOT_STORED_RUN_NOTE in logs or not hasattr(result, "model_copy"):
+        return result
+    return result.model_copy(update={"logs": logs + [NOT_STORED_RUN_NOTE]})
 
 
 def _skip_unsaved_run(result: Any, fields: Dict[str, Any], workflow_id: Any) -> bool:
@@ -2982,7 +3009,13 @@ async def execute_workflow(
     except Exception:
         pass
 
-    await _persist_execution(db, workflow, result, target_id, run_fp)
+    _remember_run(result.execution_id, run_fp)
+    # A run is not a save: the result is kept in memory and stored when the workflow is saved
+    # (POST/PUT /workflows picks it up). auto_save=true saved the workflow first, so it is stored now.
+    if auto_save:
+        await _persist_execution(db, workflow, result, target_id, run_fp)
+    elif target_id:
+        result = _note_not_stored(result)
     return result
 
 
@@ -3062,7 +3095,11 @@ async def execute_workflow_by_id(
     except Exception:
         pass
 
-    # Store the run (history + wf.last_execution), unless it used unsaved changes
+    # A canvas sent without auto_save is a run, not a save: kept in memory and stored when the
+    # workflow is saved. No body (the saved workflow, e.g. from an API caller) or auto_save: stored now.
+    _remember_run(exec_result.execution_id, run_fp)
+    if workflow is not None and not auto_save:
+        return _note_not_stored(exec_result)
     run_fields = run_definition_fields(run_fp, wf)
     if _skip_unsaved_run(exec_result, run_fields, workflow_id):
         return exec_result
@@ -3148,7 +3185,8 @@ async def submit_async_workflow(
 
     wait=true (default): the call returns when the run is finished, with exactly the
     same response body as /execute (final_metrics, forecasting_summary, node_results,
-    step_snapshots, logs, ...). The run is saved to last execution / history like /execute.
+    step_snapshots, logs, ...). Like /execute, the run is only stored (last execution / history) when the
+    workflow is saved afterwards, or right away with auto_save=true.
 
     wait=false: starts the run in the background and returns immediately with a job_id.
     Takes the same options as /execute (auto_save, workflow_id, workflow_name, resume_from).
@@ -3156,7 +3194,7 @@ async def submit_async_workflow(
     Follow the job with GET /jobs/{job_id}/logs (polling) or /jobs/{job_id}/stream (SSE):
     live logs and node status while it runs; when "done" is true the same response also
     contains "result" (exactly what /execute returns) and, if it failed, "resume_info".
-    A run linked to a workflow is saved to its last execution and history like /execute.
+    A run is stored when the workflow is saved (or with auto_save=true); the job reports saved_to_history.
     """
     # target_id = (
     #     workflow_id
@@ -3234,8 +3272,11 @@ async def submit_async_workflow(
             job_manager.release_reservation(execution_id)
         raise
 
-    if target_id:
+    _remember_run(job_id, run_fp)
+    if target_id and auto_save:
         _persist_when_finished(job_id, workflow, target_id, run_fp)
+    elif target_id:
+        job_manager.mark_persisted(job_id, False)   # not stored until the workflow is saved
 
     if wait:
         # Wait for the worker thread without blocking the server's event loop
@@ -3255,6 +3296,8 @@ async def submit_async_workflow(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=job.get("error") or "Workflow execution failed before producing a result.",
             )
+        if target_id and not auto_save:
+            result = _note_not_stored(result)
         return result
 
     return {
