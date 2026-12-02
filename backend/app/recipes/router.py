@@ -17,7 +17,7 @@ router = APIRouter(prefix="/recipes", tags=["Recipes & Components"], dependencie
 CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 
 
-@router.get("/", response_model=List[RecipeMetadata])
+@router.get("/", response_model=List[RecipeMetadata], response_model_exclude={"__all__": {"parameters_schema"}})
 async def list_recipes(
     category: Optional[str] = Query(None, description="Filter by category"),
     enabled: Optional[bool] = Query(None, description="Only with include_coming_soon=true: true = only usable recipes, false = only upcoming ones"),
@@ -82,7 +82,7 @@ async def update_recipe_status(
     }
 
 
-@router.get("/{recipe_id}", response_model=RecipeMetadata)
+@router.get("/{recipe_id}", response_model=RecipeMetadata, response_model_exclude={"parameters_schema"})
 async def get_recipe(recipe_id: str):
     """
     Get recipe metadata by ID (works for enabled and planned recipes).

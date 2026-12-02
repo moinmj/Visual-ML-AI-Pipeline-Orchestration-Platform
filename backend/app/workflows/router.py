@@ -406,6 +406,103 @@ def mask_workflow_configs_for_frontend(
     return masked_nodes, masked_configs
 
 
+_LAYOUT_X0, _LAYOUT_Y0, _LAYOUT_DX, _LAYOUT_DY = 100, 150, 300, 160
+
+
+def _default_positions(node_ids: List[Any], edges: Optional[List[Any]]) -> Dict[Any, Dict[str, float]]:
+    """
+    Left-to-right layout for nodes saved without a position: each step one column right of the
+    steps feeding it, steps in the same column stacked. Loops (agent hubs) can't push a step
+    further right than the number of steps.
+    """
+    ids = [i for i in node_ids if i is not None]
+    known = set(ids)
+    parents: Dict[Any, List[Any]] = {i: [] for i in ids}
+    for e in edges or []:
+        src = e.get("source") if isinstance(e, dict) else getattr(e, "source", None)
+        tgt = e.get("target") if isinstance(e, dict) else getattr(e, "target", None)
+        if src in known and tgt in known and src != tgt:
+            parents[tgt].append(src)
+    depth = {i: 0 for i in ids}
+    for _ in range(len(ids)):                 # bounded relaxation: terminates even with cycles
+        changed = False
+        for i in ids:
+            d = max((depth[p] + 1 for p in parents[i]), default=0)
+            d = min(d, len(ids) - 1)
+            if d > depth[i]:
+                depth[i], changed = d, True
+        if not changed:
+            break
+    rows: Dict[int, int] = {}
+    out: Dict[Any, Dict[str, float]] = {}
+    for i in ids:
+        col = depth[i]
+        row = rows.get(col, 0)
+        rows[col] = row + 1
+        out[i] = {"x": _LAYOUT_X0 + col * _LAYOUT_DX, "y": _LAYOUT_Y0 + row * _LAYOUT_DY}
+    return out
+
+
+def _recipe_category(recipe_id: Optional[str]) -> Optional[str]:
+    if not recipe_id:
+        return None
+    try:
+        from backend.app.recipes.base.registry import recipe_registry
+        return recipe_registry.get_metadata(str(recipe_id)).category
+    except Exception:
+        return None
+
+
+def shape_nodes_for_frontend(
+    nodes: Optional[List[Dict[str, Any]]],
+    node_configs: Optional[Dict[str, Any]],
+    edges: Optional[List[Any]] = None,
+    saved_nodes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Nodes as the canvas expects them in GET /workflows/{id}:
+    - every node has 'category' and 'position' ({x, y}). Runs saved by the Telegram trigger or the
+      scheduler store neither: they come from the node itself, else the saved workflow's node with
+      the same id, else the recipe catalog (category) / a left-to-right layout (position);
+    - settings live only in node_configs: a node's own 'config' (and data.config) is moved there
+      (node_configs wins on a clash) and removed from the node.
+    Call after masking, so only masked settings are moved.
+    """
+    configs: Dict[str, Any] = dict(node_configs) if isinstance(node_configs, dict) else {}
+    saved_by_id = {n.get("id"): n for n in (saved_nodes or []) if isinstance(n, dict)}
+    node_list = [n for n in (nodes or []) if isinstance(n, dict)]
+    missing_pos = [n.get("id") for n in node_list
+                   if not isinstance(n.get("position"), dict)
+                   and not isinstance((saved_by_id.get(n.get("id")) or {}).get("position"), dict)]
+    layout = _default_positions(missing_pos, edges) if missing_pos else {}
+
+    shaped: List[Dict[str, Any]] = []
+    for n in node_list:
+        nid = n.get("id")
+        saved = saved_by_id.get(nid) or {}
+        out = dict(n)
+        own_cfg: Dict[str, Any] = {}
+        if isinstance(out.get("config"), dict):
+            own_cfg.update(out["config"])
+        out.pop("config", None)
+        if isinstance(out.get("data"), dict) and "config" in out["data"]:
+            data = dict(out["data"])
+            if isinstance(data.get("config"), dict):
+                own_cfg = {**data["config"], **own_cfg}
+            data.pop("config", None)
+            out["data"] = data
+        if nid is not None and (own_cfg or nid not in configs):
+            listed = configs.get(nid) if isinstance(configs.get(nid), dict) else {}
+            configs[nid] = {**own_cfg, **listed}
+
+        recipe_id = out.get("recipe_id") or saved.get("recipe_id")
+        out["category"] = out.get("category") or saved.get("category") or _recipe_category(recipe_id)
+        pos = out.get("position") if isinstance(out.get("position"), dict) else saved.get("position")
+        out["position"] = dict(pos) if isinstance(pos, dict) else layout.get(nid, {"x": _LAYOUT_X0, "y": _LAYOUT_Y0})
+        shaped.append(out)
+    return shaped, configs
+
+
 def sanitize_node_configs_credentials(obj: Any) -> Any:
     """
     Recursively redacts passwords, tokens, API keys and credentials in node configurations
@@ -1555,7 +1652,7 @@ async def list_workflows(
                 edges_count=len(wf.edges or []),
                 is_sub_workflow=bool(getattr(wf, "is_sub_workflow", None)),
                 latest_version=latest_versions.get(wf.id),
-                workflow_inputs=_input_names_of(wf),
+                workflow_inputs=_input_steps_of(wf),
             )
         )
 
@@ -1678,16 +1775,33 @@ async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depend
     }
 
 
-def _input_names_of(wf: Any) -> List[str]:
-    """Input Names of a sub-workflow's Workflow Inputs steps ([] for other workflows)."""
+def _input_steps_of(wf: Any) -> List[Dict[str, Any]]:
+    """
+    A sub-workflow's Workflow Inputs steps for the workflow list, in canvas order:
+    [{"id", "recipe_id", "label", "category"}] ([] for other workflows).
+    """
     if not getattr(wf, "is_sub_workflow", None):
         return []
-    from backend.app.workflows.sub_workflows import workflow_inputs
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
+    out: List[Dict[str, Any]] = []
     try:
-        return [i["name"] for i in workflow_inputs(db_workflow_to_graph(wf))]
+        for n in getattr(wf, "nodes", None) or []:
+            if not isinstance(n, dict):
+                continue
+            data = n.get("data") if isinstance(n.get("data"), dict) else {}
+            recipe_id = n.get("recipe_id") or data.get("recipe_id")
+            if str(recipe_id or "").strip().lower() not in START_ANCHOR_IDS:
+                continue
+            out.append({
+                "id": n.get("id"),
+                "recipe_id": recipe_id,
+                "label": n.get("label") or data.get("label") or n.get("content") or "Workflow Inputs",
+                "category": n.get("category") or data.get("category") or _recipe_category(recipe_id),
+            })
     except Exception as e:
         logger.debug(f"Could not read the inputs of workflow '{getattr(wf, 'id', '')}': {e}")
         return []
+    return out
 
 
 async def _sub_workflow_inputs_detail(db: AsyncSession, wf: Any, source: Any = None) -> List[Dict[str, Any]]:
@@ -1887,6 +2001,9 @@ async def get_workflow(
         safe_snapshot_nodes, safe_snapshot_configs = mask_workflow_configs_for_frontend(
             exec_rec.snapshot_nodes or [], exec_rec.snapshot_node_configs or {}
         )
+        safe_snapshot_nodes, safe_snapshot_configs = shape_nodes_for_frontend(
+            safe_snapshot_nodes, safe_snapshot_configs, exec_rec.snapshot_edges or [], wf.nodes or []
+        )
         return WorkflowResponse(
             id=wf.id,
             workflow_id=wf.id,
@@ -1919,6 +2036,7 @@ async def get_workflow(
     if wf in db:
         db.expunge(wf)   # detach so the masked values below can never be flushed back to the DB
     wf.nodes, wf.node_configs = mask_workflow_configs_for_frontend(wf.nodes, wf.node_configs)
+    wf.nodes, wf.node_configs = shape_nodes_for_frontend(wf.nodes, wf.node_configs, wf.edges or [])
     return wf
 
 
