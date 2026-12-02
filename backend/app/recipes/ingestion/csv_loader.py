@@ -8,7 +8,8 @@ class CSVLoaderRecipe(BaseRecipe):
     name = "Data Ingestion"
     version = "1.0.0"
     category = "ingestion"
-    description = "Loads a tabular dataset from storage into the pipeline as a DataFrame."
+    description = ("Loads data from storage into the pipeline. A table (CSV, Excel, JSON, Parquet) becomes a DataFrame; "
+                   "an audio, image or video file becomes a one-row file-reference table for the nodes that read media.")
     input_types = []
     output_types = ["dataframe"]
 
@@ -104,7 +105,12 @@ class CSVLoaderRecipe(BaseRecipe):
             try:
                 from backend.app.infrastructure.storage.storage_manager import storage_manager
                 read_tenant = tenant_id if tenant_id is not None else dataset_tenant_id
-                df = storage_manager.read_dataframe(storage_path, read_tenant)
+                from backend.app.recipes.ingestion.media_reference import is_media_path, load_media_reference
+                if is_media_path(storage_path):
+                    # unstructured file (audio / image / video): hand over a reference table instead of failing
+                    df = load_media_reference(storage_path, read_tenant)
+                else:
+                    df = storage_manager.read_dataframe(storage_path, read_tenant)
             except Exception as e:
                 raise RuntimeError(f"Could not load uploaded dataset '{dataset_id or storage_path}': {str(e)}")
         elif context and isinstance(context, dict) and "dataframe" in context and context["dataframe"] is not None:
