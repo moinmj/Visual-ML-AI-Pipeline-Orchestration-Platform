@@ -2,8 +2,15 @@
 Voice AI Agent (Vapi / Bland / Retell) Recipe.
 (Agents & LLM Orchestration -> Core Agents)
 
-Initiates live two-way conversational AI phone calls via Vapi, Bland AI, or Retell AI,
-with automatic offline simulation fallback and transparent execution diagnostics.
+Initiates live two-way conversational AI phone calls via Vapi, Bland AI, or Retell AI.
+
+- A call that can't be placed fails the node (and the run), unless Demo Mode is on or the
+  'simulation' provider is chosen; simulated calls are labelled as such and never "answered".
+- A placed call is "queued": whether it was answered is only known when it ends. Bland and Vapi
+  then post the transcript to /api/v1/voice/callback/{token} (backend/app/voice), where it is
+  stored in call_transcripts.
+- At most "Max Calls per Run" calls per run; a number is never dialled twice in one run, including
+  when the node runs again inside an agent loop.
 """
 
 import os
@@ -15,12 +22,33 @@ import httpx
 import pandas as pd
 
 from backend.app.recipes.base.recipe import BaseRecipe
+from backend.app.core.tenant_context import get_current_tenant_id
+from backend.app.voice.callbacks import callback_url, make_callback_token
 from backend.app.recipes.agents.llm_client import (
     _get_env_or_setting,
     _classify_http_error,
     _classify_exception,
     worker_description_prop,
 )
+
+
+def normalise_phone(raw: Any, default: str = "") -> str:
+    """A phone number in E.164 form (+ and 8-15 digits), or "" when it can't be one.
+    Accepts "+1(501)613-3988", "+1 501 613 3988", "0044 20 7946 0000", "15016133988", 15016133988.0."""
+    text = str(raw if raw is not None else "").strip()
+    if text in ("", "nan", "None"):
+        text = str(default or "").strip()
+    if text.lower().startswith("tel:"):
+        text = text[4:]
+    if text.endswith(".0") and text[:-2].replace("+", "").isdigit():
+        text = text[:-2]
+    plus = text.startswith("+")
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if not plus and digits.startswith("00"):
+        digits, plus = digits[2:], True       # international prefix 00 = +
+    if not 8 <= len(digits) <= 15:
+        return ""
+    return f"+{digits}"
 
 
 class VoiceAiAgentRecipe(BaseRecipe):
@@ -31,7 +59,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
     group = "Agents & LLM Orchestration"
     subgroup = "Core Agents"
     media_type = "agents"
-    description = "Places two-way conversational AI phone calls via Vapi, Bland AI, or Retell AI with call status and transcript output."
+    description = "Places two-way conversational AI phone calls via Vapi, Bland AI, or Retell AI; transcripts arrive when each call ends (Bland, Vapi)."
     input_types = ["dataframe"]
     output_types = ["dataframe"]
 
@@ -73,7 +101,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "type": "string",
                     "title": "Lead Phone Column",
                     "default": "phone",
-                    "description": "Column containing lead phone numbers in E.164 format (e.g. +14155551234).",
+                    "description": "Column with the lead's phone number, country code included. Brackets, spaces and dashes are removed before dialling (+1(501)613-3988 becomes +15016133988).",
                     "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "default_phone": {
@@ -95,7 +123,7 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "title": "Voice Agent Prompt / Goal",
                     "input_type": "textarea",
                     "default": "You are a friendly sales qualification agent. Confirm budget, timeline, and offer to book a viewing.",
-                    "description": "Conversational instructions sent to the Voice AI call (overridden by Hub instruction if invoked in a cyclic workflow).",
+                    "description": "The voice agent's script: persona, company, goal, any notices (e.g. that the call is recorded). A hub's instruction in an agent loop, or the Call Script column, is added to it as the task for that call.",
                     "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
                 "first_message": {
@@ -112,7 +140,33 @@ class VoiceAiAgentRecipe(BaseRecipe):
                     "description": "Spoken language code (e.g. en, ar, es).",
                     "visible_when": {"field": "provider", "not_equals": "simulation"},
                 },
-                **worker_description_prop("Calls leads via Voice AI (Vapi/Bland/Retell) to qualify them and return call outcome & transcript."),
+                "max_calls_per_run": {
+                    "type": "integer",
+                    "title": "Max Calls per Run",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Real, paid calls placed per run at most. Rows beyond it are skipped (call_status = skipped_limit).",
+                },
+                "save_transcripts": {
+                    "type": "boolean",
+                    "title": "Save Transcripts",
+                    "default": True,
+                    "description": "Bland and Vapi send the transcript, summary and duration to this server when each call ends; they are stored per tenant (GET /api/v1/voice/calls).",
+                },
+                "record_calls": {
+                    "type": "boolean",
+                    "title": "Record Calls (Bland)",
+                    "default": False,
+                    "description": "Ask Bland to record the call and include a recording link. Tell the person they are being recorded where the law requires it.",
+                },
+                "demo_mode": {
+                    "type": "boolean",
+                    "title": "Demo Mode (simulate failed calls)",
+                    "default": False,
+                    "description": "Off: a call that can't be placed (no key, no credit, blocked country) fails the node. On: it is replaced by a clearly labelled simulated call.",
+                },
+                **worker_description_prop("Calls leads via Voice AI (Vapi/Bland/Retell) to qualify them; the transcript is stored when each call ends."),
             },
             "required": ["provider"]
         }
@@ -144,6 +198,9 @@ class VoiceAiAgentRecipe(BaseRecipe):
         assistant_id: str,
         phone_number_id: str,
         language: str,
+        callback: Optional[str] = None,
+        record: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if provider == "simulation":
             return {"ok": False, "reason": "Offline simulation mode explicitly selected"}
@@ -159,12 +216,16 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 }
                 if phone_number_id:
                     payload["phoneNumberId"] = phone_number_id
+                server = {"server": {"url": callback}, "serverMessages": ["end-of-call-report"]} if callback else {}
                 if assistant_id:
                     payload["assistantId"] = assistant_id
+                    if server:
+                        payload["assistantOverrides"] = server
                 else:
                     payload["assistant"] = {
                         "firstMessage": first_message,
                         "model": {"provider": "openai", "model": "gpt-4o-mini", "messages": [{"role": "system", "content": prompt}]},
+                        **server,
                     }
                 resp = httpx.post(
                     "https://api.vapi.ai/call",
@@ -186,6 +247,12 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 }
                 if phone_number_id:
                     payload["from"] = phone_number_id
+                if callback:
+                    payload["webhook"] = callback
+                if metadata:
+                    payload["metadata"] = metadata
+                if record:
+                    payload["record"] = True
                 resp = httpx.post(
                     "https://api.bland.ai/v1/calls",
                     headers={"authorization": api_key, "Content-Type": "application/json"},
@@ -194,7 +261,8 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 )
                 if resp.status_code in (200, 201):
                     data = resp.json()
-                    return {"ok": True, "call_id": data.get("call_id", ""), "call_status": data.get("status", "queued"), "raw": data}
+                    # Bland answers {"status": "success"} meaning "request accepted", not a finished call.
+                    return {"ok": True, "call_id": data.get("call_id", ""), "call_status": "queued", "raw": data}
                 detail = resp.text[:180].strip() if resp.status_code == 400 else ""
                 err_msg = _classify_http_error(resp.status_code, resp.text)
                 return {"ok": False, "reason": f"Bland: {err_msg}" + (f" ({detail})" if detail else "")}
@@ -254,19 +322,66 @@ class VoiceAiAgentRecipe(BaseRecipe):
         language = str(config.get("language") or "en").strip()
         hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
 
-        call_ids, statuses, answered_flags, summaries = [], [], [], []
-        exec_modes, providers_used, fallback_reasons = [], [], []
+        demo_mode = bool(config.get("demo_mode", False)) or provider == "simulation"
+        try:
+            max_calls = max(1, min(500, int(config.get("max_calls_per_run", 5))))
+        except (TypeError, ValueError):
+            max_calls = 5
+        ctx = context if isinstance(context, dict) else {}
+        node_id = str(ctx.get("current_node_id") or "voice_ai_agent")
+        # Numbers this node already dialled in this run (kept in the run's shared context, so a hub
+        # routing back to this node in an agent loop doesn't call the same people again).
+        dialled: List[str] = ctx.setdefault("voice_dialled", {}).setdefault(node_id, []) if isinstance(context, dict) else []
+
+        callback = None
+        transcript_status = "not_requested"
+        if bool(config.get("save_transcripts", True)) and not demo_mode:
+            if provider in ("bland", "vapi"):
+                token = make_callback_token(get_current_tenant_id(), ctx.get("workflow_id"), ctx.get("execution_id"), node_id, provider)
+                callback = callback_url(token)
+                transcript_status = "pending" if callback else "no_public_https_url"
+            else:
+                transcript_status = "unsupported_provider"
+        record = bool(config.get("record_calls", False))
+
+        call_ids, statuses, summaries, modes, providers_used, reasons, tr_status = [], [], [], [], [], [], []
+        failures: List[str] = []
+        placed: List[str] = []
+
+        def _row(call_id, status, summary, mode, prov, reason, tstat):
+            call_ids.append(call_id)
+            statuses.append(status)
+            summaries.append(summary)
+            modes.append(mode)
+            providers_used.append(prov)
+            reasons.append(reason)
+            tr_status.append(tstat)
 
         for idx, row in df.iterrows():
-            to_num = str(row.get(phone_col) or default_phone).strip() if phone_col in df.columns else default_phone
-            if to_num in ("nan", "None"):
-                to_num = default_phone
-            if to_num.endswith(".0") and to_num[:-2].isdigit():
-                to_num = to_num[:-2]
-            if to_num and not to_num.startswith("+") and to_num.isdigit() and len(to_num) >= 7:
-                to_num = f"+{to_num}"
+            raw_num = row.get(phone_col) if phone_col in df.columns else default_phone
+            to_num = normalise_phone(raw_num, default_phone)
             row_prompt = str(row.get(task_col) or "").strip() if (task_col and task_col in df.columns) else ""
-            active_prompt = hub_instr or row_prompt or base_prompt
+            # Your prompt stays the script (persona, company, notices); a hub's instruction or the
+            # row's own instruction is added as the task for this particular call.
+            task = hub_instr or row_prompt
+            active_prompt = f"{base_prompt}\n\nTask for this call: {task}" if task else base_prompt
+
+            if not to_num:
+                raw_txt = str(raw_num if raw_num is not None else "").strip()
+                if raw_txt and raw_txt not in ("nan", "None"):
+                    _row("", "skipped_invalid_number", f"'{raw_txt}' is not a valid phone number.", "SKIPPED", provider,
+                         "Invalid phone number", "none")
+                else:
+                    _row("", "skipped_no_number", "No phone number in this row.", "SKIPPED", provider, "No phone number", "none")
+                continue
+            if to_num in dialled:
+                _row("", "skipped_already_called", f"{to_num} was already called in this run.", "SKIPPED", provider,
+                     "Already called in this run", "none")
+                continue
+            if len(placed) >= max_calls:
+                _row("", "skipped_limit", f"Max Calls per Run ({max_calls}) reached; {to_num} not called.", "SKIPPED",
+                     provider, f"Max Calls per Run = {max_calls}", "none")
+                continue
 
             res = self._dispatch_call(
                 provider=provider,
@@ -277,46 +392,58 @@ class VoiceAiAgentRecipe(BaseRecipe):
                 assistant_id=assistant_id,
                 phone_number_id=phone_number_id,
                 language=language,
+                callback=callback,
+                record=record,
+                metadata={"workflow_id": ctx.get("workflow_id"), "execution_id": ctx.get("execution_id"), "node_id": node_id},
             )
             if res.get("ok"):
-                call_ids.append(res["call_id"])
-                statuses.append(res["call_status"])
-                answered_flags.append(True)
-                summaries.append(f"Dispatched live {provider} call ({res['call_id']}) to {to_num}.")
-                exec_modes.append("ONLINE_LIVE")
-                providers_used.append(provider)
-                fallback_reasons.append("None (Live Voice AI)")
+                placed.append(res["call_id"])
+                dialled.append(to_num)
+                _row(res["call_id"], res.get("call_status") or "queued",
+                     f"Placed live {provider} call {res['call_id']} to {to_num}; outcome and transcript arrive when the call ends.",
+                     "ONLINE_LIVE", provider, "None (Live Voice AI)", transcript_status)
+            elif demo_mode:
+                _row(f"sim_{provider}_{idx + 1}", "simulated",
+                     f"[Simulated - no real call] {provider} call to {to_num}. Prompt: {active_prompt[:120]}",
+                     "OFFLINE_FALLBACK", "offline_simulation", res.get("reason", "Demo Mode"), "none")
             else:
-                sim_id = f"sim_{provider}_{idx+1}"
-                call_ids.append(sim_id)
-                statuses.append("simulated_completed")
-                answered_flags.append(idx % 2 == 0)
-                summaries.append(
-                    f"[Simulated {provider} call to {to_num}] Answered={idx % 2 == 0}. Prompt: {active_prompt[:120]}"
-                )
-                exec_modes.append("OFFLINE_FALLBACK")
-                providers_used.append("offline_simulation")
-                fallback_reasons.append(res.get("reason", "Voice AI fallback"))
+                failures.append(f"{to_num}: {res.get('reason', 'unknown error')}")
+                _row("", "failed", f"Call to {to_num} could not be placed: {res.get('reason')}", "FAILED", provider,
+                     res.get("reason", "unknown error"), "none")
+
+        if failures:
+            already = f" {len(placed)} call(s) WERE placed: {', '.join(placed)}." if placed else ""
+            raise RuntimeError(
+                f"Voice AI: {len(failures)} call(s) could not be placed. First: {failures[0]}.{already} "
+                "Fix the provider setup, or turn on Demo Mode to simulate."
+            )
 
         out_df = df.copy().reset_index(drop=True)
         out_df["call_id"] = call_ids
         out_df["call_status"] = statuses
-        out_df["call_answered"] = answered_flags
+        # Unknown until the call ends: the provider's end-of-call report says whether a person answered.
+        out_df["call_answered"] = [None] * len(out_df)
         out_df["call_summary"] = summaries
-        out_df["execution_mode"] = exec_modes
+        out_df["execution_mode"] = modes
         out_df["provider_used"] = providers_used
-        out_df["fallback_reason"] = fallback_reasons
+        out_df["fallback_reason"] = reasons
+        out_df["transcript_status"] = tr_status
 
         duration_ms = round((time.time() - start_time) * 1000, 2)
+        skipped = sum(1 for st in statuses if st.startswith("skipped"))
         return {
             "dataframe": out_df,
             "status": "success",
             "answer": summaries[0] if summaries else "",
             "summary": {
                 "total_calls": len(out_df),
-                "execution_mode": exec_modes[0] if exec_modes else "none",
+                "calls_placed": len(placed),
+                "calls_simulated": statuses.count("simulated"),
+                "calls_skipped": skipped,
+                "transcripts": transcript_status,
+                "execution_mode": modes[0] if modes else "none",
                 "provider_used": providers_used[0] if providers_used else "none",
-                "fallback_reason": fallback_reasons[0] if fallback_reasons else "none",
+                "fallback_reason": reasons[0] if reasons else "none",
                 "duration_ms": duration_ms,
             },
         }

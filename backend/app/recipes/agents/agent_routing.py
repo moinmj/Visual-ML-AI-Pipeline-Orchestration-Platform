@@ -87,11 +87,10 @@ def routing_instructions(context: Any) -> str:
     )
 
 
-def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
-    """(next_node_id, answer) from an LLM reply. Accepts bare JSON, ```json fences, or JSON
-    inside prose. Returns (None, None) when the reply carries no routing decision."""
+def parse_json_object(content: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The JSON object in an LLM reply: bare, inside ```json fences, or inside prose. None if absent."""
     if not content:
-        return None, None
+        return None
     text = str(content).strip()
     candidates = [text.strip("`").removeprefix("json").strip()]
     m = _JSON_OBJ.search(text)
@@ -102,10 +101,19 @@ def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
             parsed = json.loads(cand)
         except Exception:
             continue
-        if isinstance(parsed, dict) and "next_node_id" in parsed:
-            nxt = str(parsed.get("next_node_id") or "").strip() or "FINISH"
-            ans = parsed.get("answer")
-            return nxt, (str(ans) if ans is not None else None)
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """(next_node_id, answer) from an LLM reply. Accepts bare JSON, ```json fences, or JSON
+    inside prose. Returns (None, None) when the reply carries no routing decision."""
+    parsed = parse_json_object(content)
+    if isinstance(parsed, dict) and "next_node_id" in parsed:
+        nxt = str(parsed.get("next_node_id") or "").strip() or "FINISH"
+        ans = parsed.get("answer")
+        return nxt, (str(ans) if ans is not None else None)
     return None, None
 
 

@@ -29,6 +29,9 @@ CONTROLLERS = sorted(c for c in CYCLE_CONTROLLER_RECIPES if c in AGENT_RECIPES)
 HUBS = ["llm_agent", "multi_agent_orchestrator"]
 TASK = "Summarise Acme Corp's SLA terms"
 HUB_CFG = {"max_iterations": 5}
+# Recipes that need a setting to run at all. The Voice AI Agent fails without a provider key
+# (it no longer invents call results), so loop mechanics are tested with its simulation provider.
+WORKER_CFG = {"voice_ai_agent": {"provider": "simulation"}}
 
 
 @pytest.fixture(autouse=True)
@@ -94,7 +97,7 @@ def _ingest():
 
 def _spoke_graph(hub_id, worker_id):
     nodes = [_ingest(), WorkflowNode(id="hub", recipe_id=hub_id, config=dict(HUB_CFG)),
-             WorkflowNode(id="w", recipe_id=worker_id, config={}),
+             WorkflowNode(id="w", recipe_id=worker_id, config=dict(WORKER_CFG.get(worker_id, {}))),
              WorkflowNode(id="end", recipe_id="workflow_end", config={})]
     edges = [WorkflowEdge(source="ingest", target="hub"), WorkflowEdge(source="hub", target="w"),
              WorkflowEdge(source="w", target="hub"), WorkflowEdge(source="hub", target="end")]
