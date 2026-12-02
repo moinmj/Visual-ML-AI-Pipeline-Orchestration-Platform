@@ -1652,7 +1652,7 @@ async def list_workflows(
                 edges_count=len(wf.edges or []),
                 is_sub_workflow=bool(getattr(wf, "is_sub_workflow", None)),
                 latest_version=latest_versions.get(wf.id),
-                workflow_inputs=_input_names_of(wf),
+                workflow_inputs=_input_steps_of(wf),
             )
         )
 
@@ -1775,16 +1775,33 @@ async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depend
     }
 
 
-def _input_names_of(wf: Any) -> List[str]:
-    """Input Names of a sub-workflow's Workflow Inputs steps ([] for other workflows)."""
+def _input_steps_of(wf: Any) -> List[Dict[str, Any]]:
+    """
+    A sub-workflow's Workflow Inputs steps for the workflow list, in canvas order:
+    [{"id", "recipe_id", "label", "category"}] ([] for other workflows).
+    """
     if not getattr(wf, "is_sub_workflow", None):
         return []
-    from backend.app.workflows.sub_workflows import workflow_inputs
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
+    out: List[Dict[str, Any]] = []
     try:
-        return [i["name"] for i in workflow_inputs(db_workflow_to_graph(wf))]
+        for n in getattr(wf, "nodes", None) or []:
+            if not isinstance(n, dict):
+                continue
+            data = n.get("data") if isinstance(n.get("data"), dict) else {}
+            recipe_id = n.get("recipe_id") or data.get("recipe_id")
+            if str(recipe_id or "").strip().lower() not in START_ANCHOR_IDS:
+                continue
+            out.append({
+                "id": n.get("id"),
+                "recipe_id": recipe_id,
+                "label": n.get("label") or data.get("label") or n.get("content") or "Workflow Inputs",
+                "category": n.get("category") or data.get("category") or _recipe_category(recipe_id),
+            })
     except Exception as e:
         logger.debug(f"Could not read the inputs of workflow '{getattr(wf, 'id', '')}': {e}")
         return []
+    return out
 
 
 async def _sub_workflow_inputs_detail(db: AsyncSession, wf: Any, source: Any = None) -> List[Dict[str, Any]]:
