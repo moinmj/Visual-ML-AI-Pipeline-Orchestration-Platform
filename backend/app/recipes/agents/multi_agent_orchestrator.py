@@ -29,8 +29,9 @@ def _orchestrate_team(
     if not clean_goal:
         return "No goal provided.", {}, "Unable to orchestrate without a defined task goal."
 
-    # 1. Supervisor Plan Breakdown
-    plan_steps = [f"Step {idx+1}: {role} handles domain aspect of '{clean_goal[:45]}'" for idx, role in enumerate(worker_roles)]
+    # 1. Supervisor Plan Breakdown (template; used only when no LLM answers - see plan_source)
+    short_goal = clean_goal if len(clean_goal) <= 60 else clean_goal[:60].rsplit(" ", 1)[0] + "…"
+    plan_steps = [f"Step {idx+1}: {role} handles domain aspect of '{short_goal}'" for idx, role in enumerate(worker_roles)]
     plan_summary = " -> ".join(plan_steps)
 
     # 2. Worker Contributions
@@ -191,6 +192,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         llm_model = config.get("llm_model")
 
         plans: List[str] = []
+        plan_sources: List[str] = []
         contribs: List[str] = []
         syntheses: List[str] = []
         exec_modes: List[str] = []
@@ -215,15 +217,37 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             plan, worker_dict, fallback_out = _orchestrate_team(goal_str, worker_roles)
             obs_block = ar.format_observations(context)
             routing_instr = ar.routing_instructions(context) if can_route else ""
+            team_format = (
+                "\nReply strictly in JSON with these keys: "
+                '"plan": a list of steps, one per worker role, each "<role>: <what that role does for this goal>"; '
+                '"contributions": an object mapping each worker role to what that role actually found or produced; '
+                '"answer": the synthesized response.'
+                + (' Also include "next_node_id" as described above.' if routing_instr else "")
+            )
             llm_res = call_live_llm(
-                system_prompt=f"{custom_sys}{routing_instr}",
+                system_prompt=f"{custom_sys}{routing_instr}{team_format}",
                 user_prompt=f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\nProduce a concise, actionable synthesized response.",
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=1024,
             )
             final_out = llm_res["content"] if llm_res.get("content") else fallback_out
+            # Plan and contributions: from the LLM's JSON when it gave them, else the template,
+            # and plan_source says which (so template text is never mistaken for agent work).
+            team = ar.parse_json_object(llm_res.get("content")) if llm_res.get("content") else None
+            if team and (team.get("plan") or team.get("contributions")):
+                raw_plan = team.get("plan")
+                plan = " -> ".join(str(p) for p in raw_plan) if isinstance(raw_plan, list) else str(raw_plan or "")
+                worker_dict = {str(k): str(v) for k, v in (team.get("contributions") or {}).items()} \
+                    if isinstance(team.get("contributions"), dict) else {}
+                plan_source = "llm"
+            elif llm_res.get("content"):
+                plan, worker_dict, plan_source = "", {}, "llm_unstructured"
+            else:
+                plan_source = "template"
+            if team and team.get("answer") and not can_route:
+                final_out = str(team["answer"])
             if can_route and llm_res.get("content"):
                 nxt, parsed_ans = ar.parse_route(final_out)
                 if routed_next_node is None:
@@ -238,6 +262,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             if not first_worker_dict:
                 first_worker_dict = worker_dict
             plans.append(plan)
+            plan_sources.append(plan_source)
             contribs.append(json.dumps(worker_dict))
             syntheses.append(final_out)
             exec_modes.append(llm_res["execution_mode"])
@@ -249,6 +274,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         out_df["final_synthesis"] = syntheses
         out_df["supervisor_plan"] = plans
         out_df["worker_contributions"] = contribs
+        out_df["plan_source"] = plan_sources
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
