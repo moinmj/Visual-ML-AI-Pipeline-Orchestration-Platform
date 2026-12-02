@@ -108,3 +108,28 @@ async def test_get_workflow_and_run_snapshot_are_shaped(db):
     live = await get_workflow(wf_id, execution_id=None, version=None, request=None, db=db)
     _check_shape(live.nodes, live.node_configs)
     assert live.node_configs["processor_chatbot_endpoint_2"] == BOT_CFG
+
+
+# ── Workflow list: workflow_inputs as steps ───────────────────────────────
+
+def test_list_workflow_inputs_are_steps_with_id_recipe_label_category():
+    from types import SimpleNamespace
+    from backend.app.workflows.router import _input_steps_of
+    from backend.app.workflows.schemas import WorkflowListItemResponse as WorkflowListItem
+    wf = SimpleNamespace(is_sub_workflow=True, nodes=[
+        {"id": "start_anchor_1", "recipe_id": "workflow_start", "label": "Workflow Input 2 to sort",
+         "category": "flow_control", "position": {"x": 1, "y": 2}},
+        {"id": "start_anchor_2", "recipe_id": "workflow_start", "data": {"label": "From canvas"}},     # no category saved
+        {"id": "old", "recipe_id": "start_anchor"},                                                   # old id, no label
+        {"id": "sort_1", "recipe_id": "sort", "label": "Sort"},
+        {"id": "end", "recipe_id": "workflow_end", "label": "Workflow Output"},
+    ])
+    steps = _input_steps_of(wf)
+    assert steps[0] == {"id": "start_anchor_1", "recipe_id": "workflow_start",
+                        "label": "Workflow Input 2 to sort", "category": "flow_control"}
+    assert steps[1] == {"id": "start_anchor_2", "recipe_id": "workflow_start", "label": "From canvas",
+                        "category": "flow_control"}
+    assert steps[2]["id"] == "old" and steps[2]["label"] == "Workflow Inputs" and steps[2]["category"]
+    assert len(steps) == 3
+    assert _input_steps_of(SimpleNamespace(is_sub_workflow=False, nodes=wf.nodes)) == []
+    assert WorkflowListItem.model_fields["workflow_inputs"].annotation.__args__[0].__origin__ is dict

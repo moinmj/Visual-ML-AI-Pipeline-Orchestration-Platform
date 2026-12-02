@@ -158,7 +158,9 @@ class WorkflowListItemResponse(BaseModel):
     edges_count: int = Field(0, description="Total number of edge connections in this pipeline")
     is_sub_workflow: bool = Field(False, description="Has a Workflow Inputs and a Workflow Output step, so it can be used through 'Add Workflow'")
     latest_version: Optional[int] = Field(None, description="Latest saved sub-workflow version (sub-workflows only)")
-    workflow_inputs: List[str] = Field(default_factory=list, description="Input Names of its Workflow Inputs steps (sub-workflows only)")
+    workflow_inputs: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Its Workflow Inputs steps as {id, recipe_id, label, category} (sub-workflows only)")
 
     model_config = {"from_attributes": True}
 
