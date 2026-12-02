@@ -2767,6 +2767,25 @@ def _run_fingerprint(workflow: WorkflowGraph) -> str:
     return logic_fingerprint(*workflow_graph_to_db_payload(workflow))
 
 
+UNSAVED_RUN_NOTE = (
+    "Not saved to the run history: the workflow has unsaved changes. Save it to keep its runs."
+)
+
+
+def _skip_unsaved_run(result: Any, fields: Dict[str, Any], workflow_id: Any) -> bool:
+    """
+    A run of a canvas with unsaved changes is shown but not stored: no history entry, and the
+    workflow's last execution stays the last run of the saved workflow. Returns True to skip.
+    """
+    if fields.get(RAN_SAVED_KEY) is not False:
+        return False
+    logger.info(f"Run {getattr(result, 'execution_id', '?')} of workflow {workflow_id} not stored: unsaved changes")
+    logs = getattr(result, "logs", None)
+    if isinstance(logs, list) and UNSAVED_RUN_NOTE not in logs:
+        logs.append(UNSAVED_RUN_NOTE)
+    return True
+
+
 async def _persist_execution(
     db: AsyncSession,
     workflow: WorkflowGraph,
@@ -2785,6 +2804,9 @@ async def _persist_execution(
         res_wf = await db.execute(select(Workflow).where(Workflow.id == target_id))
         wf_rec = res_wf.scalar_one_or_none()
         if wf_rec:
+            run_fields = run_definition_fields(run_fingerprint or _run_fingerprint(workflow), wf_rec)
+            if _skip_unsaved_run(result, run_fields, target_id):
+                return False
             exec_nodes_payload, exec_edges_payload, exec_node_configs = (
                 workflow_graph_to_db_payload(workflow)
             )
@@ -2810,7 +2832,7 @@ async def _persist_execution(
                 "snapshot_nodes": exec_nodes_payload,
                 "snapshot_edges": exec_edges_payload,
                 "snapshot_node_configs": exec_node_configs,
-                **run_definition_fields(run_fingerprint or _run_fingerprint(workflow), wf_rec),
+                **run_fields,
             })
             keep_updated_at(wf_rec)            # a run is not an edit
             await db.commit()
@@ -3040,7 +3062,10 @@ async def execute_workflow_by_id(
     except Exception:
         pass
 
-    # Always persist execution run to history and update wf.last_execution
+    # Store the run (history + wf.last_execution), unless it used unsaved changes
+    run_fields = run_definition_fields(run_fp, wf)
+    if _skip_unsaved_run(exec_result, run_fields, workflow_id):
+        return exec_result
     try:
         exec_nodes_payload, exec_edges_payload, exec_node_configs = (
             workflow_graph_to_db_payload(graph_to_execute)
@@ -3064,7 +3089,7 @@ async def execute_workflow_by_id(
             "snapshot_nodes": exec_nodes_payload,
             "snapshot_edges": exec_edges_payload,
             "snapshot_node_configs": exec_node_configs,
-            **run_definition_fields(run_fp, wf),
+            **run_fields,
         })
         keep_updated_at(wf)                    # a run is not an edit
         await db.commit()

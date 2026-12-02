@@ -1,6 +1,7 @@
 """
 Running a workflow is not saving it:
   A. storing a run result does not change the workflow's updated_at;
+  B. a run of a canvas with unsaved changes is shown but not stored (no history, last execution kept);
   C. a sub-process is offered in Add Workflow only when its last successful run used the steps as saved.
 """
 import uuid
@@ -84,9 +85,15 @@ async def _eligible(db):
     return [w.id for w in page.data]
 
 
-async def _run(db, wf_id, graph):
+async def _run(db, wf_id, graph, stored=True):
     fp = wf_router._run_fingerprint(graph)          # taken before preloading, like the endpoints
-    assert await wf_router._persist_execution(db, graph, _result(), wf_id, fp)
+    result = _result()
+    assert await wf_router._persist_execution(db, graph, result, wf_id, fp) is stored
+    return result
+
+
+async def _history(db, wf_id):
+    return (await db.execute(select(WorkflowExecution).where(WorkflowExecution.workflow_id == wf_id))).scalars().all()
 
 
 def _same_time(a, b):
@@ -96,34 +103,28 @@ def _same_time(a, b):
 @pytest.mark.asyncio
 async def test_a_run_keeps_updated_at_and_is_still_recorded(db):
     wf_id = await _add(db)
-    await _run(db, wf_id, _canvas(sort_cfg={"columns": ["amount"], "ascending": False}))
+    await _run(db, wf_id, _canvas())
     wf = await _wf(db, wf_id)
     assert _same_time(wf.updated_at, OLD)                              # A: not shown as edited
-    assert wf.nodes == SAVED_NODES                                     # the saved steps are unchanged
-    assert wf.last_execution["status"] == "SUCCESS"                    # the run is still stored ...
-    runs = (await db.execute(select(WorkflowExecution).where(WorkflowExecution.workflow_id == wf_id))).scalars().all()
-    assert len(runs) == 1                                              # ... and in history
+    assert wf.last_execution["status"] == "SUCCESS" and wf.last_execution[RAN_SAVED_KEY] is True
+    assert len(await _history(db, wf_id)) == 1
 
 
 @pytest.mark.asyncio
-async def test_run_with_unsaved_changes_is_not_eligible_until_saved(db):
+async def test_run_with_unsaved_changes_is_shown_but_not_stored(db):
     wf_id = await _add(db)
-    changed = {"columns": ["amount"], "ascending": False}
-    await _run(db, wf_id, _canvas(sort_cfg=changed))
-    assert (await _wf(db, wf_id)).last_execution[RAN_SAVED_KEY] is False
-    assert wf_id not in await _eligible(db)
-
-    # saving exactly what ran makes it eligible, with no new run
+    saved_run = await _run(db, wf_id, _canvas())
+    unsaved = await _run(db, wf_id, _canvas(sort_cfg={"columns": ["amount"], "ascending": False}), stored=False)
+    assert wf_router.UNSAVED_RUN_NOTE in unsaved.logs                 # the canvas is told why
     wf = await _wf(db, wf_id)
-    wf.nodes = [dict(n, config=changed) if n["id"] == "sort" else n for n in SAVED_NODES]
-    await db.commit()
-    await wf_router._after_workflow_saved(db, wf)
-    assert (await _wf(db, wf_id)).last_execution[RAN_SAVED_KEY] is True
+    assert wf.nodes == SAVED_NODES and _same_time(wf.updated_at, OLD)
+    assert wf.last_execution["execution_id"] == saved_run.execution_id  # still the saved workflow's run
+    assert [r.id for r in await _history(db, wf_id)] == [saved_run.execution_id]
     assert wf_id in await _eligible(db)
 
 
 @pytest.mark.asyncio
-async def test_run_of_the_saved_steps_is_eligible_even_with_moved_nodes_and_other_notes(db):
+async def test_run_of_the_saved_steps_is_stored_even_with_moved_nodes_and_other_notes(db):
     wf_id = await _add(db)
     await _run(db, wf_id, _canvas(description="new note, not saved"))
     assert (await _wf(db, wf_id)).last_execution[RAN_SAVED_KEY] is True
@@ -150,7 +151,11 @@ async def test_runs_from_before_the_check_stay_eligible(db):
 @pytest.mark.asyncio
 async def test_a_save_that_sends_back_the_last_run_keeps_the_check(db):
     wf_id = await _add(db)
-    await _run(db, wf_id, _canvas(sort_cfg={"columns": ["id"]}))
+    await _run(db, wf_id, _canvas())
+    wf = await _wf(db, wf_id)
+    wf.edges = EDGES + [{"source": "in", "target": "out"}]           # changed and saved after the run
+    await db.commit()
+    await wf_router._after_workflow_saved(db, wf)
     current = (await _wf(db, wf_id)).last_execution
     sent_back = {k: v for k, v in current.items() if k not in ("definition_fingerprint", RAN_SAVED_KEY)}
     kept = wf_router._keep_run_fingerprint(sent_back, current)
