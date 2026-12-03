@@ -1872,6 +1872,22 @@ async def list_workflow_sub_inputs(
     }
 
 
+def _is_unrun_placeholder(execution_id: Any) -> bool:
+    """True for the placeholder run id of a workflow that has never run ("unrun", "unrun_<id>")."""
+    text = str(execution_id or "").strip()
+    return text == "unrun" or text.startswith("unrun_")
+
+
+def _unrun_topology(wf: Any) -> tuple:
+    """Nodes, edges and configs to show for a workflow that has never run: the saved workflow,
+    falling back to the last-run record only for parts the saved workflow does not have."""
+    last = wf.last_execution if isinstance(wf.last_execution, dict) else {}
+    nodes = wf.nodes or last.get("snapshot_nodes") or last.get("nodes") or []
+    edges = wf.edges or last.get("snapshot_edges") or last.get("edges") or []
+    configs = wf.node_configs or last.get("snapshot_node_configs") or last.get("node_configs") or {}
+    return nodes, edges, configs
+
+
 @router.get("/{workflow_id}", response_model=WorkflowResponse)
 async def get_workflow(
     workflow_id: str,
@@ -1930,6 +1946,12 @@ async def get_workflow(
                 or qp.get("v")
                 or qp.get("run")
             )
+
+    # "unrun" / "unrun_<id>" is the placeholder run id the history list gives a workflow that has
+    # never run. There is no run snapshot to load, so return the saved workflow itself instead of
+    # a 404 (which made the canvas open an empty pipeline).
+    if resolved_exec_id and _is_unrun_placeholder(resolved_exec_id):
+        resolved_exec_id = None
 
     parsed_version: Optional[int] = None
     if resolved_version is not None:
@@ -4817,25 +4839,13 @@ async def get_workflow_execution_detail(
     res = await db.execute(stmt)
     ex = res.scalar_one_or_none()
     if not ex:
-        if execution_id.startswith("unrun_") or execution_id == "unrun":
+        if _is_unrun_placeholder(execution_id):
             wf_res = await db.execute(select(Workflow).where(Workflow.id == workflow_id))
             wf = wf_res.scalar_one_or_none()
             if wf:
-                unrun_nodes = (
-                    (wf.last_execution.get("snapshot_nodes") or wf.last_execution.get("nodes"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.nodes
-                ) or []
-                unrun_edges = (
-                    (wf.last_execution.get("snapshot_edges") or wf.last_execution.get("edges"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.edges
-                ) or []
-                unrun_configs = (
-                    (wf.last_execution.get("snapshot_node_configs") or wf.last_execution.get("node_configs"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.node_configs
-                ) or {}
+                # The saved workflow is the truth for a workflow that never ran; an old last-run
+                # record (or one without a node list) must not hide or replace its nodes.
+                unrun_nodes, unrun_edges, unrun_configs = _unrun_topology(wf)
                 return WorkflowExecutionDetailResponse(
                     id=execution_id,
                     workflow_id=workflow_id,
