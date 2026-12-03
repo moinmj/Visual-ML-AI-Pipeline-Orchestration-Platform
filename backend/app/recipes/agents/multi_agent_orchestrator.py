@@ -114,6 +114,14 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     "default": [],
                     "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
                 },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 2048,
+                    "minimum": 256,
+                    "maximum": 8192,
+                    "description": "Longest reply the LLM may write. Reasoning models (e.g. gpt-oss) spend part of this on thinking. A reply that is still cut off is retried once with 'continue'; the truncated column says if it stayed incomplete.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Loop Iterations",
@@ -194,7 +202,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         if task_col not in df.columns:
             df[task_col] = ""
 
-        from backend.app.recipes.agents.llm_client import call_live_llm
+        from backend.app.recipes.agents.llm_client import call_llm_complete
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
         llm_model = config.get("llm_model")
 
@@ -218,6 +226,9 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         hub_instr = ar.hub_instruction(context)
         required_agents = config.get("required_agents") or []
         instructions: List[str] = []
+        truncated_flags: List[bool] = []
+        needs_final_turn = False
+        max_tokens = int(config.get("max_tokens") or 2048)
 
         direct_query = str(config.get("query") or "").strip()
         custom_sys = str(config.get("system_prompt") or f"You are a Multi-Agent Supervisor coordinating these worker roles: {', '.join(worker_roles)}. Synthesize a structured plan and final team answer.").strip()
@@ -235,14 +246,15 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                    'Also include "next_node_id" as described above.'
                    if routing_instr else '"answer": the synthesized response.')
             )
-            llm_res = call_live_llm(
-                system_prompt=f"{custom_sys}{routing_instr}{team_format}",
+            llm_res = call_llm_complete(
+                system_prompt=f"{custom_sys}{routing_instr}{team_format}{ar.final_turn_note(context)}",
                 user_prompt=f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\nProduce a concise, actionable synthesized response.",
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
-                max_tokens=1024,
+                max_tokens=max_tokens,
             )
+            truncated_flags.append(bool(llm_res.get("truncated")))
             final_out = llm_res["content"] if llm_res.get("content") else fallback_out
             # Plan and contributions: from the LLM's JSON when it gave them, else the template,
             # and plan_source says which (so template text is never mistaken for agent work).
@@ -272,11 +284,17 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             elif can_route and routed_next_node is None:
                 routed_next_node = ar.offline_next(context)
                 route_source = "offline_fallback"
+            if can_route and route_source == "llm" and not instructions \
+                    and ar.is_repeat_delegation(context, routed_next_node, instruction):
+                # Same instruction to the same agent again: it would return the same result.
+                # Refuse it; the engine gives this hub one final turn to answer instead.
+                routed_next_node, route_source, needs_final_turn = "FINISH", "repeat_guard", True
             if can_route and routed_next_node is not None:
                 routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
                 if forced:
                     route_source = "required_agent"
                     instruction = goal_str
+                    needs_final_turn = False
             instructions.append(instruction)
 
             if not first_worker_dict:
@@ -298,6 +316,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
+        out_df["truncated"] = truncated_flags
         if routed_next_node is not None:
             out_df["next_node_id"] = routed_next_node
 
@@ -329,4 +348,6 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
                 result_payload["hub_instruction"] = instructions[0] if instructions else first_syn
+            if needs_final_turn:
+                result_payload["needs_final_turn"] = True
         return result_payload

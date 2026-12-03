@@ -42,8 +42,41 @@ def can_route(context: Any) -> bool:
 
     One connected agent on the very first step is a plain pipeline edge, not a choice,
     so routing starts only once something has been observed."""
+    if is_final_turn(context):
+        return False
     agents = routable_agents(context)
     return len(agents) > 1 or (len(agents) == 1 and len(prior_observations(context)) > 0)
+
+
+def is_final_turn(context: Any) -> bool:
+    """The engine set this hub's last turn: answer now, no more delegation."""
+    return bool(_ctx(context).get("force_finish"))
+
+
+def final_turn_note(context: Any) -> str:
+    if not is_final_turn(context):
+        return ""
+    return ("\nFINAL TURN: the agent loop has ended. Do not delegate. Write the complete final answer "
+            "for the goal now, using only the agent observations above. Say plainly what is missing.")
+
+
+def _norm(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def delegations(context: Any, hub_id: Optional[str] = None) -> List[Dict[str, str]]:
+    hist = [d for d in (_ctx(context).get("delegation_history") or []) if isinstance(d, dict)]
+    return [d for d in hist if hub_id is None or d.get("hub") == hub_id]
+
+
+def is_repeat_delegation(context: Any, target: Optional[str], instruction: Any) -> bool:
+    """True when this hub already sent this exact instruction to this agent (and got its answer)."""
+    if not target or str(target).upper() in FINISH_WORDS:
+        return False
+    hub_id = _ctx(context).get("current_node_id")
+    want = _norm(instruction)
+    return any(d.get("target") == target and _norm(d.get("instruction")) == want
+               for d in delegations(context, hub_id))
 
 
 def visited_ids(context: Any) -> List[str]:
@@ -80,6 +113,11 @@ def routing_instructions(context: Any) -> str:
         f"\nAlready Visited Agents: [{', '.join(seen)}] - do not route to an agent again unless its result was missing or failed."
         if seen else ""
     )
+    sent = delegations(context, _ctx(context).get("current_node_id"))
+    if sent:
+        seen_line += "\nInstructions you already sent (sending one again is refused; ask for something new or FINISH):\n" + "\n".join(
+            f"- {d.get('target')}: {str(d.get('instruction'))[:160]}" for d in sent[-6:]
+        )
     return (
         f"\nConnected Downstream Agents: [{desc}]{seen_line}\n"
         'To delegate a sub-task reply strictly in JSON: {"next_node_id": "<node_id>", "answer": "<instruction for that agent>"}.\n'

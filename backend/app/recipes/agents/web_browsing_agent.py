@@ -128,6 +128,46 @@ def _research(query: str, url: Optional[str], api_key: str = "", max_results: in
             "content_source": "search", "fetch_status": "200_OK", "fetch_error": ""}
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+
+
+def urls_in_text(text: Any) -> List[str]:
+    """Links named in an instruction, in order, without duplicates or trailing punctuation."""
+    out: List[str] = []
+    for u in _URL_RE.findall(str(text or "")):
+        u = u.rstrip(".,;:!?`*")
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def _research_pages(query: str, urls: List[str]) -> Dict[str, Any]:
+    """Fetch several pages and combine them, sharing the PAGE_TEXT_LIMIT budget. A page that
+    fails is reported in fetch_error; the others are still used."""
+    if len(urls) == 1:
+        return _research(query, urls[0])
+    share = max(1500, PAGE_TEXT_LIMIT // len(urls))
+    parts, sources, errors, statuses, total = [], [], [], [], 0
+    for u in urls:
+        r = _research(query, u)
+        sources.extend(r["sources"])
+        statuses.append(r["fetch_status"])
+        if r["content"]:
+            parts.append(f"Source: {u}\n{r['content'][:share]}")
+            total += r["length"]
+        else:
+            errors.append(f"{u}: {r['fetch_error']}")
+    ok = len(parts)
+    return {
+        "content": "\n\n".join(parts),
+        "length": total,
+        "sources": sources,
+        "content_source": "pages" if ok else "none",
+        "fetch_status": "200_OK" if ok == len(urls) else ("partial" if ok else statuses[0]),
+        "fetch_error": "; ".join(errors),
+    }
+
+
 def _synthesize_web_research(query: str, url: Optional[str] = None) -> Tuple[str, List[Dict[str, str]], int]:
     """Backward-compatible wrapper: (content_or_reason, sources, length). Uses TAVILY_API_KEY."""
     from backend.app.recipes.agents.llm_client import _get_env_or_setting
@@ -181,6 +221,14 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                     "minimum": 1,
                     "maximum": 20,
                     "description": "How many search results to read per query (Tavily).",
+                },
+                "max_pages": {
+                    "type": "integer",
+                    "title": "Max Pages per Instruction",
+                    "default": 3,
+                    "minimum": 1,
+                    "maximum": 6,
+                    "description": "When a hub's instruction names links, fetch up to this many of them (instead of the row's URL column).",
                 },
                 "search_depth": {
                     "type": "string",
@@ -260,6 +308,7 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         search_key = key_cfg if key_cfg and not (set(key_cfg) <= {"•", "*"}) else _get_env_or_setting("TAVILY_API_KEY")
         max_results = int(config.get("max_results") or 5)
         search_depth = str(config.get("search_depth") or "basic")
+        max_pages = max(1, min(int(config.get("max_pages") or 3), 6))
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
         llm_model = config.get("llm_model")
 
@@ -282,8 +331,15 @@ class WebBrowsingAgentRecipe(BaseRecipe):
             u_val = str(row[u_src]).strip() if (u_src and pd.notna(row[u_src]) and str(row[u_src]).strip()) else None
             if not u_val and q_val.strip().startswith(("http://", "https://")):
                 u_val = q_val.strip()
+            # Links the hub asked for win over the row's URL column, so a hub that asks for
+            # other pages does not get the same page back every time.
+            asked = urls_in_text(hub_instr)[:max_pages] if hub_instr else []
 
-            got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth)
+            if asked:
+                u_val = ", ".join(asked)
+                got = _research_pages(q_val, asked)
+            else:
+                got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth)
             sources, length = got["sources"], got["length"]
             if got["content"]:
                 fb_summ = f"Web content for '{q_val}' ({got['content_source']}, {length} chars):\n\n{got['content'][:1500]}"

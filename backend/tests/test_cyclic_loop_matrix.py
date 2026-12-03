@@ -176,8 +176,10 @@ def test_loop_cap_still_runs_exit_steps_once():
     nodes, edges = _hub_graph("llm_agent")
     nodes[1] = WorkflowNode(id="hub", recipe_id="llm_agent", config={"max_iterations": 2})
     res, runs, _ = _run(nodes, edges, {"hub": ["spoke_a", "spoke_b", "spoke_a", "spoke_b"]})
-    assert runs["hub"] == 2 and runs["end"] == 1, dict(runs)
-    assert any("Loop cap reached" in l for l in res.logs)
+    # 2 capped turns + 1 final turn to write the answer, then the exit step once.
+    assert runs["hub"] == 3 and runs["end"] == 1, dict(runs)
+    assert any("Loop cap reached" in l and "final turn" in l for l in res.logs)
+    assert any(l.startswith("🧭 `hub`") and "forced_final" in l for l in res.logs), res.logs
 
 
 def test_route_json_inside_prose_is_understood():
