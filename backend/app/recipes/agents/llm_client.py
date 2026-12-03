@@ -296,7 +296,12 @@ def call_live_llm(
                 "execution_mode": "ONLINE_LIVE",
                 "provider_used": res["provider_used"],
                 "model_used": res["model_used"],
-                "fallback_reason": "None (Live Online LLM)",
+                # Say so when an earlier provider failed and this one stepped in (e.g. a Groq rate
+                # limit answered by Gemini); otherwise the switch is invisible in the data.
+                "fallback_reason": (
+                    "None (Live Online LLM)" if not errors
+                    else f"Used {res['provider_used']} after: {' | '.join(errors)}"[:500]
+                ),
                 "truncated": truncated,
             }
         errors.append(res.get("reason", f"{p} failed"))

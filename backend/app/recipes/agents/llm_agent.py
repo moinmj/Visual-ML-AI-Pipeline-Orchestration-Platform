@@ -95,7 +95,11 @@ def _simulate_react_cycle(
         return final_ans, "\n".join(history), tools_called, iterations
 
     # Check for context attribute lookup
-    lookup_match = re.search(r"(?:look up|find|get|check)\s+(?:the\s+)?([a-zA-Z_0-9]+)", clean_task, re.IGNORECASE)
+    # Whole words only ("target audience" is not "get audience"), and only for a field the row
+    # really has, so ordinary wording never triggers a pretend tool call.
+    lookup_match = re.search(r"\b(?:look up|find|get|check)\s+(?:the\s+)?([a-zA-Z_0-9]+)\b", clean_task, re.IGNORECASE)
+    if lookup_match and str(lookup_match.group(1)).lower() not in {str(k).lower() for k in (row_data or {})}:
+        lookup_match = None
     if "data_lookup" in tools and lookup_match:
         target_key = lookup_match.group(1)
         history.append(f"Action 1: data_lookup({target_key})")

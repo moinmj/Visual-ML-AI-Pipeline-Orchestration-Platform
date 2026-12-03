@@ -248,8 +248,11 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             routing_instr = ar.routing_instructions(context) if can_route else ""
             team_format = (
                 "\nReply strictly in JSON with these keys: "
-                '"plan": a list of steps, one per worker role, each "<role>: <what that role does for this goal>"; '
-                '"contributions": an object mapping each worker role to what that role actually found or produced; '
+                '"plan": a list of steps, one per worker role, each "<role>: <what that role does for this goal>", '
+                'written as tasks in the present tense ("Researcher: fetch the pricing page"), not as work already done; '
+                '"contributions": an object mapping a worker role to what the agent observations show it actually '
+                'found or produced; leave out roles with nothing yet and never credit a role with a finding the '
+                'observations do not contain; '
                 + ('"answer": if next_node_id is an agent, the specific instruction for that agent; '
                    'if next_node_id is FINISH, the final synthesized response for the user. '
                    'Also include "next_node_id" as described above.'
@@ -293,7 +296,9 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                 raw_plan = team.get("plan")
                 plan = " -> ".join(ar.plan_step_text(p) for p in raw_plan) if isinstance(raw_plan, list) \
                     else ar.answer_text(raw_plan)
-                worker_dict = {str(k): ar.answer_text(v) for k, v in (team.get("contributions") or {}).items()} \
+                # Roles with nothing yet ({}, "", null, "N/A") are left out rather than shown as "{}".
+                worker_dict = {str(k): ar.answer_text(v) for k, v in (team.get("contributions") or {}).items()
+                               if not ar.is_empty_value(v)} \
                     if isinstance(team.get("contributions"), dict) else {}
                 plan_source = "llm"
             elif llm_res.get("content"):
