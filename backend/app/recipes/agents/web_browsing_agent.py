@@ -50,7 +50,7 @@ def _fetch_page(url: str, timeout: float = 10.0) -> Dict[str, Any]:
 
 
 def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = "basic",
-                   timeout: float = 20.0) -> Dict[str, Any]:
+                   timeout: float = 20.0, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
     """Real web search through Tavily (free plan: 1,000 credits/month; basic search = 1 credit).
     Returns {"ok", "results": [{"url","title","content"}], "answer", "error"}."""
     try:
@@ -60,7 +60,8 @@ def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = 
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={"query": query, "max_results": max(1, min(int(max_results or 5), 20)),
                   "search_depth": depth if depth in ("basic", "advanced") else "basic",
-                  "include_answer": True},
+                  "include_answer": True,
+                  **({"include_domains": include_domains} if include_domains else {})},
             timeout=timeout,
         )
     except Exception as ex:
@@ -81,8 +82,19 @@ def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = 
     return {"ok": True, "results": results, "answer": str(data.get("answer") or ""), "error": ""}
 
 
+def parse_domains(value: Any) -> List[str]:
+    """'groq.com, https://console.groq.com/docs' -> ['groq.com', 'console.groq.com']"""
+    items = value if isinstance(value, list) else str(value or "").replace(";", ",").replace("\n", ",").split(",")
+    out: List[str] = []
+    for it in items:
+        d = re.sub(r"^https?://", "", str(it).strip().lower()).split("/")[0].strip()
+        if d and d not in out:
+            out.append(d)
+    return out
+
+
 def _research(query: str, url: Optional[str], api_key: str = "", max_results: int = 5,
-              depth: str = "basic") -> Dict[str, Any]:
+              depth: str = "basic", preferred_domains: Optional[List[str]] = None) -> Dict[str, Any]:
     """
     Gather real web content for one row. Returns
       content         text for the LLM (empty when nothing could be fetched)
@@ -110,7 +122,15 @@ def _research(query: str, url: Optional[str], api_key: str = "", max_results: in
         return {"content": "", "length": 0, "sources": [], "content_source": "none",
                 "fetch_status": "no_search_key",
                 "fetch_error": "No web search API key: set TAVILY_API_KEY in .env or 'Search API Key' on the node."}
-    found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth)
+    found = None
+    if preferred_domains:
+        # Official sources first; the open web only when they have nothing for this query.
+        found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth,
+                               include_domains=preferred_domains)
+        if found["ok"] and not found["results"]:
+            found = None
+    if found is None:
+        found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth)
     if not found["ok"]:
         return {"content": "", "length": 0, "sources": [], "content_source": "none",
                 "fetch_status": "search_failed", "fetch_error": found["error"]}
@@ -230,6 +250,20 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                     "maximum": 6,
                     "description": "When a hub's instruction names links, fetch up to this many of them (instead of the row's URL column).",
                 },
+                "preferred_domains": {
+                    "type": "string",
+                    "title": "Preferred Domains",
+                    "default": "",
+                    "description": "Comma-separated sites to search first, e.g. groq.com, console.groq.com. If they return nothing, the open web is searched. Empty: open web only.",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 2048,
+                    "minimum": 256,
+                    "maximum": 8192,
+                    "description": "Longest research summary the LLM may write. A summary that is cut off is continued once; the truncated column says if it stayed incomplete.",
+                },
                 "search_depth": {
                     "type": "string",
                     "title": "Search Depth",
@@ -303,12 +337,15 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         if query_col not in df.columns:
             df[query_col] = ""
 
-        from backend.app.recipes.agents.llm_client import call_live_llm, _get_env_or_setting
+        from backend.app.recipes.agents.llm_client import call_llm_complete, _get_env_or_setting
         key_cfg = str(config.get("search_api_key") or "").strip()
         search_key = key_cfg if key_cfg and not (set(key_cfg) <= {"•", "*"}) else _get_env_or_setting("TAVILY_API_KEY")
         max_results = int(config.get("max_results") or 5)
         search_depth = str(config.get("search_depth") or "basic")
         max_pages = max(1, min(int(config.get("max_pages") or 3), 6))
+        preferred = parse_domains(config.get("preferred_domains"))
+        max_tokens = int(config.get("max_tokens") or 2048)
+        truncated_flags: List[bool] = []
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
         llm_model = config.get("llm_model")
 
@@ -340,20 +377,22 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                 u_val = ", ".join(asked)
                 got = _research_pages(q_val, asked)
             else:
-                got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth)
+                got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth,
+                                preferred_domains=preferred)
             sources, length = got["sources"], got["length"]
             if got["content"]:
                 fb_summ = f"Web content for '{q_val}' ({got['content_source']}, {length} chars):\n\n{got['content'][:1500]}"
-                llm_res = call_live_llm(
+                llm_res = call_llm_complete(
                     system_prompt=(
                         "You are a Web Research Agent. Answer the query using ONLY the fetched web content below. "
-                        "Cite source URLs inline. If the content does not answer the query, say so plainly."
+                        "Cite source URLs inline. If the content does not answer the query, say so plainly. "
+                        "Prefer short bullet points over wide tables."
                     ),
                     user_prompt=f"Query: {q_val}\nURL: {u_val or 'None'}\nFetched web content:\n{got['content']}",
                     provider=llm_provider,
                     model=llm_model,
                     temperature=0.2,
-                    max_tokens=700,
+                    max_tokens=max_tokens,
                 )
             else:
                 # Nothing real was fetched: do not ask the LLM to "summarize" (it would invent
@@ -361,6 +400,7 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                 fb_summ = f"No web content retrieved for '{q_val}': {got['fetch_error']}"
                 llm_res = {"content": "", "execution_mode": "no_web_content", "provider_used": "none",
                            "fallback_reason": got["fetch_error"]}
+            truncated_flags.append(bool(llm_res.get("truncated")))
             summ = llm_res["content"] if llm_res.get("content") else fb_summ
             summaries.append(summ)
             sources_list.append(json.dumps(sources))
@@ -382,6 +422,7 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         out_df["content_source"] = content_sources
         out_df["fetch_status"] = fetch_statuses
         out_df["fetch_error"] = fetch_errors
+        out_df["truncated"] = truncated_flags
 
         duration_ms = round((time.time() - start_time) * 1000, 2)
         summary = {
