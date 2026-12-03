@@ -133,10 +133,13 @@ def test_cyclic_max_iterations_safety_cap_prevents_infinite_loop():
         ],
     )
 
+    rounds = iter(range(100))
+
     def always_loop_llm(system_prompt, user_prompt, **kwargs):
         if "Connected Downstream Agents:" in user_prompt:
+            # A new instruction each time, so the repeat guard does not end the loop first.
             return {
-                "content": json.dumps({"next_node_id": "agent_web", "answer": "Loop again"}),
+                "content": json.dumps({"next_node_id": "agent_web", "answer": f"Loop again ({next(rounds)})"}),
                 "execution_mode": "ONLINE_LIVE",
                 "provider_used": "groq",
                 "model_used": "test-model",
@@ -158,8 +161,10 @@ def test_cyclic_max_iterations_safety_cap_prevents_infinite_loop():
 
     assert res.status == "SUCCESS"
     hub_runs = [r for r in res.node_results if r.node_id == "hub"]
-    assert len(hub_runs) == 2
+    # 2 capped turns, then 1 final turn in which the hub must answer instead of delegating.
+    assert len(hub_runs) == 3
     assert any("Loop cap reached" in log for log in res.logs)
+    assert any("forced_final" in log for log in res.logs)
 
 
 def test_hub_receives_agent_description_and_worker_receives_hub_instruction():

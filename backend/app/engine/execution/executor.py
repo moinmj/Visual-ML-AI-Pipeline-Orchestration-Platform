@@ -590,11 +590,18 @@ class DAGExecutor:
             return src_c is not None and scc_of.get(edge.target) != src_c
 
         deferred_exits: List[str] = []          # exit targets waiting for the loop to settle
+        # Hubs (nodes that made a routing decision) get one final turn to write their answer when
+        # their loop ends without FINISH (cap reached, or a refused repeat delegation), so the
+        # steps after the loop never receive a "go fetch X" instruction as the result.
+        hub_nodes: set = set()
+        final_turn_done: set = set()
+        final_turn_queue: set = set()
         pending_instructions: Dict[str, str] = {}  # target node id -> instruction from the hub that routed to it
 
         if is_cyclic:
             logs.append("🔄 Cyclic agentic workflow detected: enabling bounded queue execution with max_iterations guard.")
             pipeline_context.setdefault("agent_observations", [])
+            pipeline_context.setdefault("delegation_history", [])
             exec_queue: deque = deque([n.id for n in workflow.get_entry_nodes()])
             visit_counts: Dict[str, int] = defaultdict(int)
             total_steps = 0
@@ -678,9 +685,19 @@ class DAGExecutor:
             if node is None:
                 continue
 
+            force_final = False
             if is_cyclic:
                 max_iter = min(25, max(1, int((node.config or {}).get("max_iterations", 5))))
-                if visit_counts[node.id] >= max_iter:
+                if node.id in final_turn_queue:
+                    final_turn_queue.discard(node.id)
+                    force_final = True
+                elif visit_counts[node.id] >= max_iter and node.id in hub_nodes and node.id not in final_turn_done:
+                    logs.append(
+                        f"⚠️ Loop cap reached ({visit_counts[node.id]}/{max_iter}) on node `{node.id}`; "
+                        "giving it one final turn to write its answer."
+                    )
+                    force_final = True
+                elif visit_counts[node.id] >= max_iter:
                     logs.append(f"⚠️ Loop cap reached ({visit_counts[node.id]}/{max_iter}) on node `{node.id}`; stopping branch.")
                     # Leave the loop gracefully: the steps after it still run once, on the latest results.
                     for e_out in out_edges_map.get(node.id, []):
@@ -947,7 +964,22 @@ class DAGExecutor:
                     else:
                         pipeline_context.pop("hub_instruction", None)
                 pipeline_context["iteration"] = visit_counts.get(node.id, 1)
-                outputs = recipe.execute(inputs=node_inputs, config=node_exec_cfg, context=pipeline_context)
+                if force_final:
+                    final_turn_done.add(node.id)
+                    pipeline_context["force_finish"] = True
+                try:
+                    outputs = recipe.execute(inputs=node_inputs, config=node_exec_cfg, context=pipeline_context)
+                finally:
+                    pipeline_context.pop("force_finish", None)
+                if force_final and isinstance(outputs, dict):
+                    # The final turn always ends the loop, whatever the recipe decided.
+                    outputs["next_node_id"] = "FINISH"
+                    outputs["route_source"] = "forced_final"
+                    outputs.pop("needs_final_turn", None)
+                    if isinstance(outputs.get("dataframe"), pd.DataFrame) and "next_node_id" in outputs["dataframe"].columns:
+                        outputs["dataframe"]["next_node_id"] = "FINISH"
+                if is_cyclic and isinstance(outputs, dict) and outputs.get("next_node_id"):
+                    hub_nodes.add(node.id)
                 node_outputs[node.id] = outputs
 
                 # A recipe can end with a warning instead of a result (Add Workflow whose sub-process
@@ -1080,6 +1112,14 @@ class DAGExecutor:
                 })
 
                 next_edges = _select_next_edges(node, outputs) if is_cyclic else out_edges_map.get(node.id, [])
+                wants_final_turn = (
+                    is_cyclic and isinstance(outputs, dict) and bool(outputs.get("needs_final_turn"))
+                    and node.id not in final_turn_done
+                )
+                if wants_final_turn:
+                    # The hub stopped delegating without an answer (e.g. a refused repeat): run it
+                    # once more, straight away, to write the final answer from what it has.
+                    next_edges = []
                 if is_cyclic and isinstance(outputs, dict) and outputs.get("next_node_id"):
                     # One line per routing decision, saying whether the LLM or the offline fallback chose it.
                     logs.append(
@@ -1106,6 +1146,10 @@ class DAGExecutor:
                             for ne in next_edges:
                                 if (ne.source, ne.target) not in back_edges:
                                     pending_instructions[ne.target] = str(outputs["hub_instruction"])
+                                    pipeline_context["delegation_history"].append({
+                                        "hub": node.id, "target": ne.target,
+                                        "instruction": str(outputs["hub_instruction"]),
+                                    })
                         obs_text = (
                             outputs.get("final_answer")
                             or outputs.get("final_synthesis")
@@ -1122,6 +1166,9 @@ class DAGExecutor:
                             "iteration": visit_counts.get(node.id, 1),
                             "observation": str(obs_text)[:600],
                         })
+                    if wants_final_turn:
+                        final_turn_queue.add(node.id)
+                        exec_queue.appendleft(node.id)
                     for ne in next_edges:
                         if _is_exit_edge(ne):
                             if ne.target not in deferred_exits and visit_counts.get(ne.target, 0) == 0:
