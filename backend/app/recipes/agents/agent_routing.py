@@ -181,6 +181,15 @@ def json_error(content: Optional[str]) -> Optional[str]:
     return "no JSON object found"
 
 
+def is_empty_value(value: Any) -> bool:
+    """None, "", {}, [], "{}", "[]", "N/A", "none", "pending" and the like: a placeholder, not content."""
+    if value is None:
+        return True
+    if isinstance(value, (dict, list)):
+        return len(value) == 0
+    return str(value).strip().lower() in ("", "{}", "[]", "n/a", "na", "none", "null", "-", "pending", "tbd")
+
+
 def answer_text(value: Any) -> str:
     """An LLM's "answer" as text. Objects and lists become JSON (double quotes), never Python's
     str() form, so downstream nodes (e.g. Structured Output Enforcer) can parse them."""
