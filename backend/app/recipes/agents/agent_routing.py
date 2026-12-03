@@ -106,6 +106,30 @@ def parse_json_object(content: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def answer_text(value: Any) -> str:
+    """An LLM's "answer" as text. Objects and lists become JSON (double quotes), never Python's
+    str() form, so downstream nodes (e.g. Structured Output Enforcer) can parse them."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def plan_step_text(step: Any) -> str:
+    """One plan step as "Role: what they do", whether the LLM wrote a string or an object."""
+    if isinstance(step, dict):
+        role = step.get("role") or step.get("agent") or step.get("worker")
+        task = step.get("task") or step.get("step") or step.get("action") or step.get("description")
+        if role and task:
+            return f"{role}: {task}"
+        if len(step) == 1:
+            (k, v), = step.items()
+            return f"{k}: {answer_text(v)}"
+        return "; ".join(f"{k}: {answer_text(v)}" for k, v in step.items())
+    return answer_text(step)
+
+
 def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     """(next_node_id, answer) from an LLM reply. Accepts bare JSON, ```json fences, or JSON
     inside prose. Returns (None, None) when the reply carries no routing decision."""
@@ -113,9 +137,8 @@ def parse_route(content: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     if isinstance(parsed, dict) and "next_node_id" in parsed:
         nxt = str(parsed.get("next_node_id") or "").strip() or "FINISH"
         ans = parsed.get("answer")
-        return nxt, (str(ans) if ans is not None else None)
+        return nxt, (answer_text(ans) if ans is not None else None)
     return None, None
-
 
 def worker_findings(context: Any) -> List[Dict[str, Any]]:
     """Latest observation from each agent this node can route to (its workers), oldest first.
@@ -130,6 +153,32 @@ def worker_findings(context: Any) -> List[Dict[str, Any]]:
             latest.pop(nid, None)
             latest[nid] = obs
     return list(latest.values())
+
+
+def required_agent_ids(context: Any, required: Any) -> List[str]:
+    """Connected agents named in a node's "Required Agents" setting, matched by node id, label or
+    recipe id (case-insensitive). Accepts a list or a comma-separated string."""
+    if not required:
+        return []
+    names = [str(r).strip().lower() for r in (required if isinstance(required, list) else str(required).split(",")) if str(r).strip()]
+    out: List[str] = []
+    for a in routable_agents(context):
+        keys = {str(a.get("node_id") or "").lower(), str(a.get("label") or "").lower(), str(a.get("recipe_id") or "").lower()}
+        if keys & set(names) and a["node_id"] not in out:
+            out.append(a["node_id"])
+    return out
+
+
+def enforce_required(context: Any, required: Any, next_node_id: Optional[str]) -> Tuple[Optional[str], bool]:
+    """If the hub wants to FINISH while a required agent has not run yet, send it there instead.
+    Returns (next_node_id, overridden)."""
+    if next_node_id is None or str(next_node_id).upper() not in FINISH_WORDS:
+        return next_node_id, False
+    seen = set(visited_ids(context))
+    for nid in required_agent_ids(context, required):
+        if nid not in seen:
+            return nid, True
+    return next_node_id, False
 
 
 def offline_next(context: Any) -> str:
