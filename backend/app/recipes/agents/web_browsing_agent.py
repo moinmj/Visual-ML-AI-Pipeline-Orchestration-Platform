@@ -27,43 +27,112 @@ def _strip_html_tags(html_text: str) -> str:
     return clean
 
 
-def _synthesize_web_research(query: str, url: Optional[str] = None) -> Tuple[str, List[Dict[str, str]], int]:
-    """
-    Synthesizes research summaries for web queries or targets a specific URL.
-    Returns (summary, sources_list, character_count).
-    """
-    clean_q = str(query).strip()
+# How much cleaned page / search text is handed to the LLM (was 500 characters).
+PAGE_TEXT_LIMIT = 6000
+TAVILY_URL = "https://api.tavily.com/search"
 
-    if url and str(url).startswith(("http://", "https://")):
-        target_url = str(url).strip()
+
+def _fetch_page(url: str, timeout: float = 10.0) -> Dict[str, Any]:
+    """GET one page. Returns {"ok", "text", "status", "error"}; never invents content."""
+    try:
+        import httpx
+        resp = httpx.get(url, timeout=timeout, follow_redirects=True,
+                         headers={"User-Agent": "Mozilla/5.0 (compatible; Enterprise-AI-Agent/1.0)"})
+    except Exception as ex:
+        return {"ok": False, "text": "", "status": "fetch_failed", "error": f"{type(ex).__name__}: {ex}"[:300]}
+    if resp.status_code != 200:
+        return {"ok": False, "text": "", "status": f"http_{resp.status_code}",
+                "error": f"HTTP {resp.status_code} from {url}"}
+    text = _strip_html_tags(resp.text)
+    if not text:
+        return {"ok": False, "text": "", "status": "empty_page", "error": f"No readable text at {url}"}
+    return {"ok": True, "text": text, "status": "200_OK", "error": ""}
+
+
+def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = "basic",
+                   timeout: float = 20.0) -> Dict[str, Any]:
+    """Real web search through Tavily (free plan: 1,000 credits/month; basic search = 1 credit).
+    Returns {"ok", "results": [{"url","title","content"}], "answer", "error"}."""
+    try:
+        import httpx
+        resp = httpx.post(
+            TAVILY_URL,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"query": query, "max_results": max(1, min(int(max_results or 5), 20)),
+                  "search_depth": depth if depth in ("basic", "advanced") else "basic",
+                  "include_answer": True},
+            timeout=timeout,
+        )
+    except Exception as ex:
+        return {"ok": False, "results": [], "answer": "", "error": f"{type(ex).__name__}: {ex}"[:300]}
+    if resp.status_code != 200:
+        detail = ""
         try:
-            import httpx
-            resp = httpx.get(target_url, timeout=5.0, follow_redirects=True, headers={"User-Agent": "Enterprise-AI-Agent/1.0"})
-            if resp.status_code == 200:
-                raw_text = _strip_html_tags(resp.text)
-                summary = f"Scraped and extracted {len(raw_text)} characters from {target_url}:\n\n{raw_text[:500]}..."
-                sources = [{"url": target_url, "title": "Direct Web Source", "status": "200_OK"}]
-                return summary, sources, len(raw_text)
+            detail = str(resp.json().get("detail") or "")[:200]
         except Exception:
             pass
-        # Fallback if network blocked or offline
-        summary = f"Synthesized research for target page {target_url}: High-priority domain information captured."
-        sources = [{"url": target_url, "title": "Target Web Page", "status": "simulated_cache"}]
-        return summary, sources, len(summary)
-
-    # Search inquiry mode
-    sources = [
-        {"url": f"https://en.wikipedia.org/wiki/{clean_q.replace(' ', '_')}", "title": f"Wikipedia Reference on {clean_q}", "relevance": "0.92"},
-        {"url": f"https://docs.enterprise.org/reference?q={clean_q.replace(' ', '+')}", "title": f"Technical Documentation for {clean_q}", "relevance": "0.88"}
+        return {"ok": False, "results": [], "answer": "",
+                "error": f"Tavily HTTP {resp.status_code}{': ' + detail if detail else ''}"}
+    data = resp.json() if resp.content else {}
+    results = [
+        {"url": str(r.get("url") or ""), "title": str(r.get("title") or ""), "content": str(r.get("content") or "")}
+        for r in (data.get("results") or []) if isinstance(r, dict) and r.get("url")
     ]
-    summary = (
-        f"Web Research Digest for '{clean_q}':\n\n"
-        f"1. Overview: Key foundational concepts and authoritative references identified across 2 primary domains.\n"
-        f"2. Current Industry Status: Standard enterprise best practices confirm verified reliability for {clean_q}.\n"
-        f"3. Sources consulted: Wikipedia Reference, Enterprise Technical Documentation."
-    )
+    return {"ok": True, "results": results, "answer": str(data.get("answer") or ""), "error": ""}
 
-    return summary, sources, len(summary)
+
+def _research(query: str, url: Optional[str], api_key: str = "", max_results: int = 5,
+              depth: str = "basic") -> Dict[str, Any]:
+    """
+    Gather real web content for one row. Returns
+      content         text for the LLM (empty when nothing could be fetched)
+      sources         list of {url, title, status} actually visited (never invented)
+      content_source  "page" | "search" | "none"
+      fetch_status    "200_OK" | "http_403" | "fetch_failed" | "no_search_key" | "search_failed" | ...
+      fetch_error     human-readable reason when nothing was fetched
+    """
+    clean_q = str(query or "").strip()
+    if url and str(url).startswith(("http://", "https://")):
+        target = str(url).strip()
+        page = _fetch_page(target)
+        if page["ok"]:
+            return {"content": page["text"][:PAGE_TEXT_LIMIT], "length": len(page["text"]),
+                    "sources": [{"url": target, "title": "Direct Web Source", "status": page["status"]}],
+                    "content_source": "page", "fetch_status": page["status"], "fetch_error": ""}
+        return {"content": "", "length": 0,
+                "sources": [{"url": target, "title": "Target Web Page", "status": page["status"]}],
+                "content_source": "none", "fetch_status": page["status"], "fetch_error": page["error"]}
+
+    if not clean_q:
+        return {"content": "", "length": 0, "sources": [], "content_source": "none",
+                "fetch_status": "no_query", "fetch_error": "No query or URL given."}
+    if not api_key:
+        return {"content": "", "length": 0, "sources": [], "content_source": "none",
+                "fetch_status": "no_search_key",
+                "fetch_error": "No web search API key: set TAVILY_API_KEY in .env or 'Search API Key' on the node."}
+    found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth)
+    if not found["ok"]:
+        return {"content": "", "length": 0, "sources": [], "content_source": "none",
+                "fetch_status": "search_failed", "fetch_error": found["error"]}
+    if not found["results"]:
+        return {"content": "", "length": 0, "sources": [], "content_source": "none",
+                "fetch_status": "no_results", "fetch_error": f"Search returned no results for '{clean_q}'."}
+    parts = []
+    if found["answer"]:
+        parts.append(f"Search answer: {found['answer']}")
+    for n, r in enumerate(found["results"], 1):
+        parts.append(f"[{n}] {r['title']} ({r['url']})\n{r['content']}")
+    text = "\n\n".join(parts)
+    return {"content": text[:PAGE_TEXT_LIMIT], "length": len(text),
+            "sources": [{"url": r["url"], "title": r["title"], "status": "search_result"} for r in found["results"]],
+            "content_source": "search", "fetch_status": "200_OK", "fetch_error": ""}
+
+
+def _synthesize_web_research(query: str, url: Optional[str] = None) -> Tuple[str, List[Dict[str, str]], int]:
+    """Backward-compatible wrapper: (content_or_reason, sources, length). Uses TAVILY_API_KEY."""
+    from backend.app.recipes.agents.llm_client import _get_env_or_setting
+    r = _research(query, url, api_key=_get_env_or_setting("TAVILY_API_KEY"))
+    return (r["content"] or r["fetch_error"]), r["sources"], r["length"]
 
 
 class WebBrowsingAgentRecipe(BaseRecipe):
@@ -97,6 +166,28 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                     "title": "Output Research Column",
                     "default": "research_summary",
                     "description": "Target column name storing the synthesized research summary."
+                },
+                "search_api_key": {
+                    "type": "string",
+                    "title": "Search API Key (Tavily, optional if set in .env)",
+                    "input_type": "password",
+                    "default": "",
+                    "description": "Tavily API key for real web search (free plan at app.tavily.com). Falls back to TAVILY_API_KEY in .env. Without a key only direct URLs are read.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "title": "Max Search Results",
+                    "default": 5,
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "How many search results to read per query (Tavily).",
+                },
+                "search_depth": {
+                    "type": "string",
+                    "title": "Search Depth",
+                    "enum": ["basic", "advanced"],
+                    "default": "basic",
+                    "description": "'basic' costs 1 Tavily credit per search, 'advanced' costs 2.",
                 },
                 **__import__("backend.app.recipes.agents.llm_client", fromlist=["worker_description_prop"]).worker_description_prop("Searches and summarizes web pages or research queries."),
                 **__import__("backend.app.recipes.agents.llm_client", fromlist=["llm_provider_schema_props"]).llm_provider_schema_props(),
@@ -164,7 +255,11 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         if query_col not in df.columns:
             df[query_col] = ""
 
-        from backend.app.recipes.agents.llm_client import call_live_llm
+        from backend.app.recipes.agents.llm_client import call_live_llm, _get_env_or_setting
+        key_cfg = str(config.get("search_api_key") or "").strip()
+        search_key = key_cfg if key_cfg and not (set(key_cfg) <= {"•", "*"}) else _get_env_or_setting("TAVILY_API_KEY")
+        max_results = int(config.get("max_results") or 5)
+        search_depth = str(config.get("search_depth") or "basic")
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
         llm_model = config.get("llm_model")
 
@@ -174,26 +269,48 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         exec_modes: List[str] = []
         providers_used: List[str] = []
         fallback_reasons: List[str] = []
+        content_sources: List[str] = []
+        fetch_statuses: List[str] = []
+        fetch_errors: List[str] = []
 
         hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
         for i in range(len(df)):
             row = df.iloc[i]
             q_val = hub_instr if hub_instr else (str(row[query_col]) if pd.notna(row[query_col]) else "")
-            u_val = str(row[url_col]) if (url_col and url_col in df.columns and pd.notna(row[url_col])) else None
+            # URL: the configured column, else a "url" column, else a query that is itself a link.
+            u_src = url_col if (url_col and url_col in df.columns) else ("url" if "url" in df.columns else None)
+            u_val = str(row[u_src]).strip() if (u_src and pd.notna(row[u_src]) and str(row[u_src]).strip()) else None
+            if not u_val and q_val.strip().startswith(("http://", "https://")):
+                u_val = q_val.strip()
 
-            fb_summ, sources, length = _synthesize_web_research(q_val, u_val)
-            llm_res = call_live_llm(
-                system_prompt="You are a Web Research Agent. Synthesize a concise, factual summary from the research query and fetched page content.",
-                user_prompt=f"Query: {q_val}\nURL: {u_val or 'None'}\nFetched Context:\n{fb_summ[:3500]}",
-                provider=llm_provider,
-                model=llm_model,
-                temperature=0.2,
-                max_tokens=400,
-            )
+            got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth)
+            sources, length = got["sources"], got["length"]
+            if got["content"]:
+                fb_summ = f"Web content for '{q_val}' ({got['content_source']}, {length} chars):\n\n{got['content'][:1500]}"
+                llm_res = call_live_llm(
+                    system_prompt=(
+                        "You are a Web Research Agent. Answer the query using ONLY the fetched web content below. "
+                        "Cite source URLs inline. If the content does not answer the query, say so plainly."
+                    ),
+                    user_prompt=f"Query: {q_val}\nURL: {u_val or 'None'}\nFetched web content:\n{got['content']}",
+                    provider=llm_provider,
+                    model=llm_model,
+                    temperature=0.2,
+                    max_tokens=700,
+                )
+            else:
+                # Nothing real was fetched: do not ask the LLM to "summarize" (it would invent
+                # findings). Report the failure so the hub / user can act on it.
+                fb_summ = f"No web content retrieved for '{q_val}': {got['fetch_error']}"
+                llm_res = {"content": "", "execution_mode": "no_web_content", "provider_used": "none",
+                           "fallback_reason": got["fetch_error"]}
             summ = llm_res["content"] if llm_res.get("content") else fb_summ
             summaries.append(summ)
             sources_list.append(json.dumps(sources))
             char_counts.append(length)
+            content_sources.append(got["content_source"])
+            fetch_statuses.append(got["fetch_status"])
+            fetch_errors.append(got["fetch_error"])
             exec_modes.append(llm_res["execution_mode"])
             providers_used.append(llm_res["provider_used"])
             fallback_reasons.append(llm_res["fallback_reason"])
@@ -205,6 +322,9 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
+        out_df["content_source"] = content_sources
+        out_df["fetch_status"] = fetch_statuses
+        out_df["fetch_error"] = fetch_errors
 
         duration_ms = round((time.time() - start_time) * 1000, 2)
         summary = {
@@ -213,6 +333,8 @@ class WebBrowsingAgentRecipe(BaseRecipe):
             "execution_mode": exec_modes[0] if exec_modes else "none",
             "provider_used": providers_used[0] if providers_used else "none",
             "fallback_reason": fallback_reasons[0] if fallback_reasons else "none",
+            "rows_with_web_content": sum(1 for c in content_sources if c != "none"),
+            "fetch_status": fetch_statuses[0] if fetch_statuses else "none",
             "duration_ms": duration_ms
         }
 
@@ -221,6 +343,8 @@ class WebBrowsingAgentRecipe(BaseRecipe):
             f"Parsed content from sources: {sources_list[0] if sources_list else '[]'}",
             f"Summary: {first_content[:100]}..."
         ]
+        if fetch_errors and fetch_errors[0]:
+            findings.append(f"Fetch problem: {fetch_errors[0]}")
 
         return {
             "dataframe": out_df,

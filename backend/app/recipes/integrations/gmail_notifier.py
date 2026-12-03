@@ -9,6 +9,29 @@ from typing import Dict, Any, List, Optional
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
 from backend.app.core.logging import logger
 
+# Bookkeeping columns written by agents and the engine. They mean nothing to an email reader,
+# so they are left out of the CSV attachment unless "Attach Columns" names them.
+INTERNAL_COLUMNS = {
+    "next_node_id", "route_source", "hub_instruction", "plan_source", "execution_mode",
+    "provider_used", "model_used", "fallback_reason", "fetch_status", "fetch_error",
+    "content_source", "is_valid_json", "schema_valid", "parsing_error", "clean_json",
+    "worker_contributions", "agent_trajectory",
+}
+
+
+def attachment_frame(df: pd.DataFrame, attach_columns: Any = None) -> pd.DataFrame:
+    """The rows to attach: the named columns (in that order) if given, else everything except
+    internal bookkeeping columns."""
+    if attach_columns:
+        cols = attach_columns if isinstance(attach_columns, list) else str(attach_columns).split(",")
+        wanted = [str(c).strip() for c in cols if str(c).strip()]
+        missing = [c for c in wanted if c not in df.columns]
+        if missing:
+            raise ValueError(f"Gmail: attach column(s) {missing} not in the incoming data (columns: {list(df.columns)}).")
+        return df[wanted]
+    keep = [c for c in df.columns if str(c) not in INTERNAL_COLUMNS]
+    return df[keep] if keep else df
+
 
 class GmailRecipe(BaseRecipe):
     recipe_id = "gmail"
@@ -66,6 +89,25 @@ class GmailRecipe(BaseRecipe):
                     "default": False,
                     "description": "If enabled, attaches incoming rows as a CSV file attachment."
                 },
+                "attach_columns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Attach Columns",
+                    "default": [],
+                    "description": "Columns to put in the CSV, in order. Empty: all columns except internal ones (next_node_id, execution_mode, provider_used, route_source, ...)."
+                },
+                "demo_mode": {
+                    "type": "boolean",
+                    "title": "Demo Mode (simulate when no SMTP login)",
+                    "default": False,
+                    "description": "On: without SMTP user / app password the node succeeds and reports SIMULATED. Off: the node fails, so a missing setup is never mistaken for a sent email."
+                },
+                "fail_on_error": {
+                    "type": "boolean",
+                    "title": "Fail Node on Send Error",
+                    "default": True,
+                    "description": "On: an SMTP error fails the node (and the run). Off: the node succeeds with delivery_status FAILED."
+                },
                 "smtp_host": {
                     "type": "string",
                     "title": "SMTP Host (Optional)",
@@ -107,8 +149,18 @@ class GmailRecipe(BaseRecipe):
         if df is None and context and isinstance(context, dict):
             df = context.get("dataframe")
 
+        demo_mode = bool(config.get("demo_mode", False))
+        fail_on_error = bool(config.get("fail_on_error", True))
+
         delivery_status = "SIMULATED"
         status_msg = f"Email simulated to {to_email} (No SMTP credentials configured)."
+        if not (smtp_user and smtp_pass and to_email) and not demo_mode:
+            missing = [n for n, v in (("recipient", to_email), ("sender email", smtp_user), ("app password", smtp_pass)) if not v]
+            raise ValueError(
+                f"Gmail: no {', '.join(missing)} set, so nothing was sent. Add them in the node settings "
+                "(or a saved credential), or turn on Demo Mode to simulate."
+            )
+        attach_df = attachment_frame(df, config.get("attach_columns")) if (attach_csv and df is not None) else None
 
         if smtp_user and smtp_pass and to_email:
             server = None
@@ -119,9 +171,9 @@ class GmailRecipe(BaseRecipe):
                 msg["Subject"] = subject
                 msg.attach(MIMEText(body, "html" if "<" in body and ">" in body else "plain"))
 
-                if attach_csv and df is not None:
+                if attach_df is not None:
                     csv_buffer = io.StringIO()
-                    df.to_csv(csv_buffer, index=False)
+                    attach_df.to_csv(csv_buffer, index=False)
                     part = MIMEBase("application", "octet-stream")
                     part.set_payload(csv_buffer.getvalue().encode("utf-8"))
                     encoders.encode_base64(part)
@@ -160,6 +212,9 @@ class GmailRecipe(BaseRecipe):
                             server.close()
                         except Exception:
                             pass
+
+        if delivery_status == "FAILED" and fail_on_error:
+            raise RuntimeError(f"Gmail: {status_msg}")
 
         result = {
             "output_summary": {

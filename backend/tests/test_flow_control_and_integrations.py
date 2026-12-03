@@ -155,7 +155,7 @@ def test_telegram_recipe_simulation():
 def test_gmail_recipe_simulation():
     recipe = GmailRecipe()
     df = pd.DataFrame({"col": [1, 2, 3]})
-    res = recipe.execute(inputs={"dataframe": df}, config={"to_email": "test@test.com", "subject": "Test", "body": "Body"})
+    res = recipe.execute(inputs={"dataframe": df}, config={"to_email": "test@test.com", "subject": "Test", "body": "Body", "demo_mode": True})
     assert res["metrics"]["delivery_status"] == "SIMULATED"
 
 

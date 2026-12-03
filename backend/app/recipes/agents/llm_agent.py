@@ -162,6 +162,13 @@ class LlmAgentRecipe(BaseRecipe):
                     "default": ["calculator", "python_eval", "data_lookup"],
                     "description": "Tools the agent is permitted to invoke."
                 },
+                "required_agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Required Agents",
+                    "default": [],
+                    "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Thought / Loop Iterations",
@@ -270,6 +277,8 @@ class LlmAgentRecipe(BaseRecipe):
         route_source: Optional[str] = None
         # Called by a hub: its instruction is this agent's task.
         hub_instr = ar.hub_instruction(context)
+        required_agents = config.get("required_agents") or []
+        forced_instruction: Optional[str] = None
 
         direct_query = str(config.get("query") or "").strip()
         for i in range(len(df)):
@@ -322,6 +331,11 @@ class LlmAgentRecipe(BaseRecipe):
                 if can_route and routed_next_node is None:
                     routed_next_node = ar.offline_next(context)
                     route_source = "offline_fallback"
+            if can_route and routed_next_node is not None and route_source != "required_agent":
+                routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
+                if forced:
+                    route_source = "required_agent"
+                    forced_instruction = task_val
 
             final_answers.append(ans)
             thoughts.append(trajectory)
@@ -371,5 +385,5 @@ class LlmAgentRecipe(BaseRecipe):
             result_payload["next_node_id"] = routed_next_node
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = first_ans
+                result_payload["hub_instruction"] = forced_instruction or first_ans
         return result_payload
