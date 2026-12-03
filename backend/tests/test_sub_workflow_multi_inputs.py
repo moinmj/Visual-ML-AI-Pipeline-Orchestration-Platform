@@ -212,6 +212,47 @@ def test_parent_run_through_the_engine():
     assert snap["row_count"] == 3 and "city" in snap["columns"]
 
 
+def test_steps_inside_the_sub_workflow_can_be_read_after_a_parent_run():
+    """The Add Workflow result names the sub-workflow's own run, so the frontend can open the
+    sub-workflow and read each of its steps with GET /workflows/{sub_execution_id}/nodes/{id}/data."""
+    from backend.app.core.tenant_context import set_current_tenant_id
+    from backend.app.workflows.router import _get_execution_node_dataframe
+
+    set_current_tenant_id(1)
+    try:
+        child_graph = AddWorkflowRecipe._graph_from_dict(_enrich_sales_child())
+        parent = WorkflowGraph(
+            nodes=[
+                WorkflowNode(id="ing_sales", recipe_id="test_table_source", config={"table": "sales"}),
+                WorkflowNode(id="ing_customers", recipe_id="test_table_source", config={"table": "customers"}),
+                WorkflowNode(id="aw", recipe_id="add_workflow", config={
+                    "workflow_id": "wf_enrich",
+                    "input_mapping": {"sales": "ing_sales", "customers": "ing_customers"},
+                    SUB_WORKFLOW_DEFINITION_KEY: child_graph,
+                }),
+            ],
+            edges=[WorkflowEdge(source="ing_sales", target="aw"), WorkflowEdge(source="ing_customers", target="aw")],
+        )
+        result = DAGExecutor.execute_workflow(execution_id="parent-read-child", workflow=parent, initial_df=None,
+                                              context={}, include_node_outputs=False)
+        assert result.status == "SUCCESS"
+        aw = next(r for r in result.node_results if r.node_id == "aw")
+        summary = aw.output_summary["output_summary"]
+        sub_id = summary["sub_execution_id"]
+        assert sub_id.startswith("parent-read-child_sub_")
+        assert summary["sub_steps"] and aw.output_summary["metrics"]["sub_execution_id"] == sub_id
+
+        def read(node_id):
+            return asyncio.run(_get_execution_node_dataframe(db=None, execution_id=sub_id, node_id=node_id))
+
+        # each Workflow Inputs step shows the parent's table it received, and later steps their results
+        pd.testing.assert_frame_equal(read("in_sales"), SALES)
+        pd.testing.assert_frame_equal(read("in_customers"), CUSTOMERS)
+        assert "city" in read("join").columns and len(read("join")) == 3
+    finally:
+        set_current_tenant_id(None)
+
+
 # ── Column lists while building (infer-schema) ─────────────────────────────
 
 def _infer(child, node_configs=None, db=None, workflow_dataset_id=None):
