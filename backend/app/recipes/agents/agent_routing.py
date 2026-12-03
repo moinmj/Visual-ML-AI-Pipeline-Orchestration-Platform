@@ -85,12 +85,31 @@ def visited_ids(context: Any) -> List[str]:
     return list(dict.fromkeys(str(o.get("node_id")) for o in prior_observations(context) if o.get("node_id")))
 
 
-def format_observations(context: Any, budget: int = 1500) -> str:
-    """The MOST RECENT observations that fit the budget, oldest of those first."""
+# What a hub (or a worker) sees of earlier agents' results. 600 / 1,500 characters used to cut
+# a web summary after its pricing table, so later agents never saw the features below it.
+OBS_ITEM_LIMIT = 3000      # characters of one agent's result
+OBS_BUDGET = 8000          # characters of all results together (newest kept first)
+
+
+def observation_budget(config: Any) -> int:
+    """The node's 'Observation Budget' setting, within sane bounds."""
+    try:
+        val = int((config or {}).get("observation_budget") or OBS_BUDGET)
+    except (TypeError, ValueError):
+        val = OBS_BUDGET
+    return max(1000, min(val, 30000))
+
+
+def format_observations(context: Any, budget: int = OBS_BUDGET, item_limit: int = OBS_ITEM_LIMIT) -> str:
+    """The MOST RECENT observations that fit the budget, oldest of those first. Each result is
+    cut to item_limit characters (marked "[cut]") so one long result cannot crowd out the rest."""
     picked: List[str] = []
     used = 0
     for obs in reversed(prior_observations(context)):
-        item = json.dumps(obs, default=str)
+        text = str(obs.get("observation") or "")
+        if len(text) > item_limit:
+            obs = {**obs, "observation": text[:item_limit] + " ...[cut]"}
+        item = json.dumps(obs, default=str, ensure_ascii=False)
         if used + len(item) + 2 > budget:
             break
         picked.append(item)
@@ -147,11 +166,16 @@ def parse_json_object(content: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 SOURCES_ONLY_RULE = (
-    "\nSOURCES ONLY: use only facts found in the agent observations, tool results, fetched web content "
-    "or the input row. Do not add facts, numbers, names or claims from your own memory. Where the "
-    "sources do not cover something, write \"not found in sources\" for it."
+    "\nSOURCES ONLY: every fact, number, price, name and claim must come from the agent observations, "
+    "tool results, fetched web content or the input row - never from your own memory. "
+    "Analysis is allowed and expected: you may compare, summarise, judge what the sourced facts mean, "
+    "and give recommendations, as long as they build only on those facts and are worded as "
+    "recommendations or conclusions, not as new facts. "
+    "Write \"not found in sources\" only for a fact the sources do not contain, not for analysis or advice."
 )
-SOURCES_TAG = "[Sources only: use only facts from fetched content or the data given; write \"not found in sources\" for anything missing. Do not use general knowledge.]"
+SOURCES_TAG = ("[Sources only: facts must come from fetched content or the data given, never from memory; "
+               "analysis and recommendations based on those facts are fine; write \"not found in sources\" "
+               "only for missing facts.]")
 
 
 def with_sources_rule(instruction: str, on: bool) -> str:

@@ -121,6 +121,14 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     "default": False,
                     "description": "On: facts must come from the agents' findings, tool results or the input row; anything not found is written as 'not found in sources', never filled in from the model's memory. The rule is also sent to every agent this hub delegates to.",
                 },
+                "observation_budget": {
+                    "type": "integer",
+                    "title": "Observation Budget (characters)",
+                    "default": 8000,
+                    "minimum": 1000,
+                    "maximum": 30000,
+                    "description": "How much of the connected agents' results this node reads (newest first; each result up to 3,000 characters). Raise it when long research summaries get cut.",
+                },
                 "max_tokens": {
                     "type": "integer",
                     "title": "Max Reply Tokens",
@@ -244,7 +252,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         for val in df[task_col]:
             goal_str = hub_instr or direct_query or str(val or "")
             plan, worker_dict, fallback_out = _orchestrate_team(goal_str, worker_roles)
-            obs_block = ar.format_observations(context)
+            obs_block = ar.format_observations(context, budget=ar.observation_budget(config))
             routing_instr = ar.routing_instructions(context) if can_route else ""
             team_format = (
                 "\nReply strictly in JSON with these keys: "

@@ -1176,7 +1176,9 @@ class DAGExecutor:
                             "node_id": node.id,
                             "recipe_id": node.recipe_id,
                             "iteration": visit_counts.get(node.id, 1),
-                            "observation": str(obs_text)[:600],
+                            # Kept long enough for the hub to see a whole research summary;
+                            # format_observations() decides how much goes into each prompt.
+                            "observation": str(obs_text)[:6000],
                         })
                     if wants_final_turn:
                         final_turn_queue.add(node.id)
