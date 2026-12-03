@@ -169,6 +169,14 @@ class LlmAgentRecipe(BaseRecipe):
                     "default": [],
                     "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
                 },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 2048,
+                    "minimum": 256,
+                    "maximum": 8192,
+                    "description": "Longest reply the LLM may write. Reasoning models (e.g. gpt-oss) spend part of this on thinking. A reply that is still cut off is retried once with 'continue'; the truncated column says if it stayed incomplete.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Thought / Loop Iterations",
@@ -227,7 +235,7 @@ class LlmAgentRecipe(BaseRecipe):
         else:
             df = pd.DataFrame([{"task": str(raw_input or "")}])
 
-        from backend.app.recipes.agents.llm_client import call_live_llm
+        from backend.app.recipes.agents.llm_client import call_llm_complete
 
         task_col = config.get("task_column")
         system_prompt = str(config.get("system_prompt") or "You are an autonomous ReAct AI agent. Think step by step, choose tools when needed, and produce a clear final answer.")
@@ -279,6 +287,9 @@ class LlmAgentRecipe(BaseRecipe):
         hub_instr = ar.hub_instruction(context)
         required_agents = config.get("required_agents") or []
         forced_instruction: Optional[str] = None
+        truncated_flags: List[bool] = []
+        needs_final_turn = False
+        max_tokens = int(config.get("max_tokens") or 2048)
 
         direct_query = str(config.get("query") or "").strip()
         for i in range(len(df)):
@@ -298,21 +309,27 @@ class LlmAgentRecipe(BaseRecipe):
             obs_block = ar.format_observations(context)
             routing_instr = ar.routing_instructions(context) if can_route else ""
 
+            # Only a local tool that really ran is shown as an observation; the canned
+            # "direct_reasoning" trace is not evidence and is not passed to the LLM.
+            tool_block = sim_trajectory if n_tools > 0 else "(no local tool was run)"
             user_prompt = (
                 f"Task: {task_val}\n"
                 f"Permitted Tools: {', '.join(tools)}\n"
                 f"Row Context: {json.dumps({k: str(v) for k, v in row_dict.items()}, default=str)[:1000]}\n"
-                f"Tool Observations:\n{sim_trajectory}{obs_block}{routing_instr}\n\n"
-                "Provide a concise Thought -> Final Answer response."
+                f"Tool Observations:\n{tool_block}{obs_block}{routing_instr}{ar.final_turn_note(context)}\n\n"
+                + ("Reply in the routing JSON described above."
+                   if routing_instr else
+                   "Reply with the final answer only. If the task asks for JSON, reply with only that JSON.")
             )
-            llm_res = call_live_llm(
+            llm_res = call_llm_complete(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=max_tokens,
             )
+            truncated_flags.append(bool(llm_res.get("truncated")))
 
             if llm_res.get("content"):
                 ans = llm_res["content"]
@@ -324,18 +341,28 @@ class LlmAgentRecipe(BaseRecipe):
                         route_source = "llm" if nxt else "llm_no_decision"
                     if parsed_ans:
                         ans = parsed_ans
-                trajectory = f"{sim_trajectory}\n[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
+                trajectory = (f"{sim_trajectory}\n" if n_tools > 0 else "") + \
+                    f"[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
+                if llm_res.get("continuations"):
+                    trajectory += f"\n[Reply was cut off at max tokens; continued {llm_res['continuations']}x" + \
+                        (", still incomplete]" if llm_res.get("truncated") else "]")
+                if n_tools == 0:
+                    iters = 1
             else:
                 ans = sim_ans
                 trajectory = sim_trajectory
                 if can_route and routed_next_node is None:
                     routed_next_node = ar.offline_next(context)
                     route_source = "offline_fallback"
+            if can_route and route_source == "llm" and i == 0 \
+                    and ar.is_repeat_delegation(context, routed_next_node, ans):
+                routed_next_node, route_source, needs_final_turn = "FINISH", "repeat_guard", True
             if can_route and routed_next_node is not None and route_source != "required_agent":
                 routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
                 if forced:
                     route_source = "required_agent"
                     forced_instruction = task_val
+                    needs_final_turn = False
 
             final_answers.append(ans)
             thoughts.append(trajectory)
@@ -356,6 +383,7 @@ class LlmAgentRecipe(BaseRecipe):
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
+        out_df["truncated"] = truncated_flags
         if routed_next_node is not None:
             out_df["next_node_id"] = routed_next_node
 
@@ -386,4 +414,6 @@ class LlmAgentRecipe(BaseRecipe):
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
                 result_payload["hub_instruction"] = forced_instruction or first_ans
+            if needs_final_turn:
+                result_payload["needs_final_turn"] = True
         return result_payload

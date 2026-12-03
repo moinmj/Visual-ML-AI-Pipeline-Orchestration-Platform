@@ -310,6 +310,33 @@ def call_live_llm(
     }
 
 
+def call_llm_complete(system_prompt: str, user_prompt: str, max_continues: int = 1, **kwargs: Any) -> Dict[str, Any]:
+    """call_live_llm, and when the reply was cut off at max_tokens, ask the same provider to
+    continue (up to max_continues times) and join the parts. "truncated" in the result is True
+    only if the reply is still incomplete after that."""
+    res = call_live_llm(system_prompt=system_prompt, user_prompt=user_prompt, **kwargs)
+    tries = 0
+    while res.get("content") and res.get("truncated") and tries < max_continues:
+        tries += 1
+        tail = str(res["content"])[-400:]
+        more_kwargs = dict(kwargs)
+        if res.get("provider_used") in ("groq", "gemini", "openai"):
+            more_kwargs["provider"] = res["provider_used"]
+        more = call_live_llm(
+            system_prompt=system_prompt,
+            user_prompt=(
+                f"{user_prompt}\n\nYour previous reply was cut off. It ended with:\n{tail}\n\n"
+                "Continue exactly where it stopped. Do not repeat anything and add no preamble."
+            ),
+            **more_kwargs,
+        )
+        if not more.get("content"):
+            break
+        res = {**res, "content": str(res["content"]) + str(more["content"]), "truncated": bool(more.get("truncated"))}
+    res["continuations"] = tries
+    return res
+
+
 def llm_provider_schema_props() -> Dict[str, Any]:
     """Shared schema properties for selecting live LLM provider and model."""
     return {

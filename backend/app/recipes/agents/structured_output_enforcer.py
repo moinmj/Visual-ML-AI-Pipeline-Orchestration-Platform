@@ -108,6 +108,13 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
                     "default": "regex_extraction",
                     "description": "How to handle non-JSON or corrupted responses: 'fallback_defaults' fills schema defaults; 'regex_extraction' attempts key-value regex recovery before fallback; 'raise_error' halts execution."
                 },
+                "fail_on_schema_invalid": {
+                    "type": "boolean",
+                    "title": "Fail When Schema Not Met",
+                    "input_type": "checkbox",
+                    "default": False,
+                    "description": "Fail the node (and stop the steps after it, e.g. an email) when any row is not valid JSON matching the schema. Use with Malformed Response Policy = 'raise_error' to also stop on text that is not JSON at all."
+                },
                 "audit_columns": {
                     "type": "boolean",
                     "title": "Include Audit & Diagnostics Columns",
@@ -243,8 +250,11 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
             # Not set on the node: take the answer column of a known upstream agent (never an
             # arbitrary text column such as the goal).
             known = [c for c in KNOWN_LLM_OUTPUT_COLUMNS if c in df.columns]
-            if known:
-                source_col = known[0]
+            # Prefer a column that actually holds JSON: a hub's synthesized_response can be a
+            # routing instruction ("Please fetch ...") while agent_answer holds the JSON.
+            with_json = [c for c in known if df[c].astype(str).str.contains(r"[\{\[]", regex=True).any()]
+            if with_json or known:
+                source_col = (with_json or known)[0]
                 logger.info(f"Source column not set. Using upstream agent output column '{source_col}'.")
         if source_col not in df.columns:
             raise ValidationException(
@@ -359,6 +369,16 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
 
         valid_count = sum(is_valid_list)
         schema_valid_count = sum(1 for v in schema_valid_list if v is True)
+
+        if config.get("fail_on_schema_invalid") and len(df) > 0:
+            bad = [i for i, (ok, sv) in enumerate(zip(is_valid_list, schema_valid_list))
+                   if not ok or sv is False]
+            if bad:
+                first = bad[0]
+                raise ValidationException(
+                    f"Structured Output Enforcer: {len(bad)} of {len(df)} row(s) from '{source_col}' are not valid JSON "
+                    f"matching the schema (first: row {first + 1}: {error_list[first] or 'schema not met'})."
+                )
 
         return {
             "dataframe": result_df,
