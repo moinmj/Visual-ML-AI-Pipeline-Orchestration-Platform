@@ -133,3 +133,12 @@ def test_list_workflow_inputs_are_steps_with_id_recipe_label_category():
     assert len(steps) == 3
     assert _input_steps_of(SimpleNamespace(is_sub_workflow=False, nodes=wf.nodes)) == []
     assert WorkflowListItem.model_fields["workflow_inputs"].annotation.__args__[0].__origin__ is dict
+
+    named_wf = SimpleNamespace(
+        is_sub_workflow=True,
+        nodes=[{"id": "s1", "recipe_id": "workflow_start", "label": "Workflow Inputs"}],
+        node_configs={"s1": {"input_name": "sales"}},
+    )
+    named_steps = _input_steps_of(named_wf)
+    assert named_steps == [{"id": "s1", "recipe_id": "workflow_start",
+                            "label": "sales", "category": "flow_control", "name": "sales"}]

@@ -13,7 +13,6 @@ of its connected tables goes into which input ('Input Mapping').
 
 from typing import Dict, Any, Optional
 import pandas as pd
-from datetime import datetime, timezone
 
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
 from backend.app.workflows.sub_workflows import SUB_WORKFLOW_INPUTS_CONTEXT_KEY, input_name_of
@@ -81,21 +80,10 @@ class WorkflowStartRecipe(BaseRecipe):
                     "description": "Notes for people using this sub-process: what data it expects.",
                     "input_type": "text"
                 },
-                "mock_record_count": {
-                    "type": "integer",
-                    "title": "Sample Rows (no dataset chosen)",
-                    "default": 5,
-                    "minimum": 1,
-                    "maximum": 500,
-                    "description": "Rows of demo data used only when the sub-process runs on its own without a chosen dataset.",
-                    "input_type": "number"
-                },
             }
         }
 
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
-        mock_count = int(config.get("mock_record_count", 5))
-
         input_name = input_name_of(config)
 
         # Called by a parent through Add Workflow: always use the parent's table as-is, even with
@@ -142,22 +130,12 @@ class WorkflowStartRecipe(BaseRecipe):
                 "Called from a parent workflow, the parent's table is used instead."
             )
         else:
-            # Run on its own with no dataset chosen: small demo table so the run still works
-            mode = "SAMPLE_DATA"
-            out_df = pd.DataFrame([
-                {
-                    "id": i,
-                    "customer_id": f"CUST-00{100 + i}",
-                    "name": ["Alpha Corp", "Beta Solutions", "Gamma Global", "Delta Systems", "Epsilon Tech"][i % 5],
-                    "status": "Active" if i % 2 == 0 else "Pending",
-                    "amount": 1250.0 + (i * 350.0),
-                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
-                }
-                for i in range(1, mock_count + 1)
-            ])
+            # Run on its own with no dataset chosen: return an empty table instead of synthetic demo rows
+            mode = "NO_DATASET"
+            out_df = pd.DataFrame()
             status_msg = (
-                f"Input '{input_name}': no test dataset chosen, so {len(out_df)} rows of demo data were used. "
-                "Choose a Test Dataset to test the sub-process with real data."
+                f"Input '{input_name}': no test dataset chosen. "
+                "Choose a Test Dataset to run this sub-process on its own with data."
             )
 
         return {
