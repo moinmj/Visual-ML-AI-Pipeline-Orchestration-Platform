@@ -106,7 +106,7 @@ async def test_run_stores_nothing_and_save_stores_the_run(env):
 
 
 @pytest.mark.asyncio
-async def test_run_then_change_then_save_is_stored_but_not_offered_as_sub_workflow(env):
+async def test_run_then_change_then_save_is_stored_and_still_offered_as_sub_workflow(env):
     client, Session, wf_id = env
     await client.post(f"/api/v1/workflows/execute?workflow_id={wf_id}", json=_graph())
     changed = {"in": {"input_name": "customers", "mock_record_count": 3}, "out": {}}
@@ -114,7 +114,7 @@ async def test_run_then_change_then_save_is_stored_but_not_offered_as_sub_workfl
     wf, runs = await _state(Session, wf_id)
     assert len(runs) == 1 and wf.last_execution[RAN_SAVED_KEY] is False
     listed = await client.get("/api/v1/workflows/", params={"sub_workflow_eligible": "true"})
-    assert wf_id not in [w["id"] for w in listed.json()["data"]]
+    assert wf_id in [w["id"] for w in listed.json()["data"]]
 
 
 @pytest.mark.asyncio

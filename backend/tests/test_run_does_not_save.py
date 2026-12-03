@@ -2,7 +2,7 @@
 Running a workflow is not saving it:
   A. storing a run result does not change the workflow's updated_at;
   B. a run of a canvas with unsaved changes is shown but not stored (no history, last execution kept);
-  C. a sub-process is offered in Add Workflow only when its last successful run used the steps as saved.
+  C. every sub-process is offered in Add Workflow, also one changed and saved after its last run.
 """
 import uuid
 from datetime import datetime, timezone
@@ -132,14 +132,15 @@ async def test_run_of_the_saved_steps_is_stored_even_with_moved_nodes_and_other_
 
 
 @pytest.mark.asyncio
-async def test_saving_a_change_after_the_run_removes_it_until_it_runs_again(db):
+async def test_saving_a_change_after_the_run_keeps_it_offered(db):
     wf_id = await _add(db)
     await _run(db, wf_id, _canvas())
     wf = await _wf(db, wf_id)
     wf.edges = EDGES + [{"source": "in", "target": "out"}]
     await db.commit()
     await wf_router._after_workflow_saved(db, wf)
-    assert wf_id not in await _eligible(db)
+    assert (await _wf(db, wf_id)).last_execution[RAN_SAVED_KEY] is False
+    assert wf_id in await _eligible(db)
 
 
 @pytest.mark.asyncio

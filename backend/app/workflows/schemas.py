@@ -267,6 +267,27 @@ class WorkflowInferSchemaResponse(BaseModel):
     errors: List[str] = Field(default_factory=list)
 
 
+class SubWorkflowSchemaRequest(WorkflowInferSchemaRequest):
+    """The parent canvas (as sent to /infer-schema) and the Add Workflow step whose sub-workflow is opened."""
+    add_workflow_node_id: str = Field(..., description="Id of the Add Workflow step on the parent canvas")
+    sub_workflow_id: Optional[str] = Field(None, description="Sub-workflow to use; default: the step's workflow_id")
+    version: Optional[Any] = Field(None, description="'latest' or a version number; default: the step's workflow_version")
+
+
+class SubWorkflowInputColumns(BaseModel):
+    node_id: str = Field(..., description="The Workflow Inputs step inside the sub-workflow")
+    name: str = Field(..., description="Its Input Name")
+    from_step: Optional[str] = Field(None, description="The parent step connected to it (None: nothing connected yet)")
+    columns: List[NodeColumnInfo] = Field(default_factory=list, description="Columns that reach it from the parent")
+
+
+class SubWorkflowSchemaResponse(WorkflowInferSchemaResponse):
+    """node_schemas: every step inside the sub-workflow, with the parent's columns in its Workflow Inputs."""
+    sub_workflow_id: str
+    version: Any = "latest"
+    inputs: List[SubWorkflowInputColumns] = Field(default_factory=list)
+
+
 class NodeTestStepRequest(BaseModel):
     nodes: List[Dict[str, Any]] = Field(default_factory=list, description="Visual canvas nodes")
     edges: List[Dict[str, Any]] = Field(default_factory=list, description="DAG edges connecting nodes")

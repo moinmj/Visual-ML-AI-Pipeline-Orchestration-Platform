@@ -56,6 +56,10 @@ from backend.app.workflows.schemas import (
     AssociatedDatasetItem,
     WorkflowInferSchemaRequest,
     WorkflowInferSchemaResponse,
+    SubWorkflowSchemaRequest,
+    SubWorkflowSchemaResponse,
+    SubWorkflowInputColumns,
+    NodeColumnInfo,
     NodeTestStepRequest,
     NodeTestStepResponse,
     SessionClearResponse,
@@ -1512,7 +1516,7 @@ async def list_workflows(
     include_deleted: bool = False,
     sub_workflow_eligible: bool = Query(
         False,
-        description="If True, only returns workflows containing both a Workflow Inputs and a Workflow Output step and a SUCCESS execution status"
+        description="If True, only returns workflows that can be used through Add Workflow: they have both a Workflow Inputs and a Workflow Output step"
     ),
     limit: int = Query(10, ge=1, le=200, description="Max workbooks to retrieve per page"),
     skip: int = Query(0, ge=0, description="Number of records to skip (offset)"),
@@ -1552,13 +1556,10 @@ async def list_workflows(
     # last_execution->>'status' on PostgreSQL, JSON_EXTRACT(...) on SQLite (json_extract() alone is SQLite-only)
     last_status = Workflow.last_execution["status"].as_string()
     if sub_workflow_eligible:
-        # Eligible sub-workflows: Workflow Inputs + Workflow Output steps (flag set on save) and a successful last run.
-        # Filtered and paged in SQL.
+        # Every workflow with Workflow Inputs + Workflow Output steps (flag set on save) can be used through
+        # Add Workflow, in any number of parents, whatever its last run ('last_execution_status' in each item lets the picker show
+        # one whose last run failed or that never ran).
         conditions.append(Workflow.is_sub_workflow.is_(True))
-        conditions.append(func.lower(last_status) == 'success')
-        # ...and that run used the steps as saved now (runs from before this flag existed count as saved)
-        ran_saved = Workflow.last_execution[RAN_SAVED_KEY].as_boolean()
-        conditions.append(or_(ran_saved.is_(None), ran_saved.is_(True)))
     else:
         status_raw = filters.value if isinstance(filters, WorkflowStatusFilter) else (filters or status or filter)
         if status_raw and str(status_raw).strip():
@@ -3841,6 +3842,102 @@ async def infer_workflow_schema(
         db=db,
         workflow_dataset_id=workflow_dataset_id,
     )
+
+
+def _columns_of(schema: Any, port: Optional[str]) -> List[NodeColumnInfo]:
+    """Columns leaving a step (from its output port 'port' when it has one with that name)."""
+    if schema is None:
+        return []
+    src = (schema.ports or {}).get(str(port)) if port else None
+    src = src or schema
+    return list(src.column_details) or [NodeColumnInfo(name=c) for c in src.columns]
+
+
+@router.post(
+    "/sub-workflow-schema",
+    response_model=SubWorkflowSchemaResponse,
+    dependencies=[Depends(require_role("Tenant Admin", "Data Scientist", "ML Engineer", "Business User"))]
+)
+async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: AsyncSession = Depends(get_db)):
+    """
+    Columns of every step inside a sub-workflow opened from a parent's Add Workflow step, before anything
+    runs: each Workflow Inputs step gets the columns of the parent step wired to it (by the wire's
+    target_handle, else 'input_mapping'), and the steps after it are worked out from those.
+    Send the parent canvas as for /infer-schema plus add_workflow_node_id. Nothing is saved: the
+    sub-workflow keeps its own settings, so it can be used in any other parent.
+    """
+    from backend.app.workflows.schema_inference import WorkflowSchemaInferencer
+    from backend.app.workflows.sub_workflows import (
+        START_ANCHOR_IDS, _config_of, _effective_config, _recipe_of, input_specs, mapping_from_wires, parse_version,
+    )
+
+    nodes = payload.nodes or []
+    edges = payload.edges or []
+    node_configs = payload.node_configs or {}
+    add_id = str(payload.add_workflow_node_id)
+    add_node = next((n for n in nodes if str(n.get("id")) == add_id), None)
+    if add_node is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Step '{add_id}' is not on the canvas that was sent.")
+    saved_cfg = node_configs.get(add_id) if isinstance(node_configs.get(add_id), dict) else {}
+    add_cfg = {**_config_of(add_node), **(saved_cfg.get("config") if isinstance(saved_cfg.get("config"), dict)
+                                          else saved_cfg)}
+    sub_id = str(payload.sub_workflow_id or add_cfg.get("workflow_id") or "").strip()
+    if not sub_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="No sub-workflow is selected in this Add Workflow step.")
+    try:
+        pinned = parse_version(payload.version if payload.version is not None else add_cfg.get("workflow_version"))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    sub = (await db.execute(select(Workflow).where(
+        Workflow.id == sub_id, Workflow.is_active.is_(True)))).scalar_one_or_none()
+    if sub is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sub-workflow '{sub_id}' not found.")
+    source: Any = sub
+    if pinned is not None:
+        source = (await db.execute(select(WorkflowVersion).where(
+            WorkflowVersion.workflow_id == sub_id, WorkflowVersion.version_number == pinned))).scalar_one_or_none()
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Version {pinned} of sub-workflow '{sub_id}' not found.")
+
+    # 1. Columns of the parent's steps
+    parent = await WorkflowSchemaInferencer.infer_schema(
+        nodes=nodes, edges=edges, node_configs=node_configs, session_id=payload.session_id, db=db,
+        workflow_dataset_id=payload.dataset_id)
+
+    # 2. Which parent step feeds which Workflow Inputs
+    child_nodes = [n for n in (source.nodes or []) if isinstance(n, dict)]
+    child_saved = source.node_configs or {}
+    child_cfgs = {str(n.get("id")): _effective_config(n, child_saved.get(str(n.get("id")))) for n in child_nodes}
+    starts = [n for n in child_nodes if _recipe_of(n) in START_ANCHOR_IDS]
+    specs = input_specs([{**n, "config": child_cfgs[str(n.get("id"))]} for n in starts])
+    wires = [e for e in edges if str(e.get("target")) == add_id]
+    mapping, problems = mapping_from_wires(specs, wires, add_cfg.get("input_mapping"))
+    if len(specs) == 1 and not mapping and len({str(w.get("source")) for w in wires}) == 1:
+        mapping[specs[0]["name"]] = str(wires[0].get("source"))
+
+    # 3. The sub-workflow's steps, with those columns in its Workflow Inputs (only for this answer)
+    inputs: List[SubWorkflowInputColumns] = []
+    for s in specs:
+        src = mapping.get(s["name"])
+        wire = next((w for w in wires if str(w.get("source")) == src), {}) if src else {}
+        cols = _columns_of(parent.node_schemas.get(src), wire.get("source_handle") or wire.get("sourceHandle")) \
+            if src else []
+        inputs.append(SubWorkflowInputColumns(node_id=s["node_id"], name=s["name"], from_step=src, columns=cols))
+        if cols:
+            child_cfgs[s["node_id"]] = {**child_cfgs[s["node_id"]],
+                                        "parent_columns": [c.model_dump() for c in cols]}
+    child = await WorkflowSchemaInferencer.infer_schema(
+        nodes=child_nodes, edges=list(source.edges or []), node_configs=child_cfgs,
+        session_id=payload.session_id, db=db, workflow_dataset_id=sub.dataset_id)
+
+    return SubWorkflowSchemaResponse(
+        success=not (problems or child.errors), node_schemas=child.node_schemas,
+        errors=problems + list(child.errors), sub_workflow_id=sub_id,
+        version=pinned if pinned is not None else "latest", inputs=inputs)
 
 
 @router.post(
