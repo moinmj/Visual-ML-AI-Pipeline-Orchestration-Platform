@@ -114,6 +114,13 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     "default": [],
                     "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
                 },
+                "sources_only": {
+                    "type": "boolean",
+                    "title": "Facts From Sources Only",
+                    "input_type": "checkbox",
+                    "default": False,
+                    "description": "On: facts must come from the agents' findings, tool results or the input row; anything not found is written as 'not found in sources', never filled in from the model's memory. The rule is also sent to every agent this hub delegates to.",
+                },
                 "max_tokens": {
                     "type": "integer",
                     "title": "Max Reply Tokens",
@@ -229,6 +236,8 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         truncated_flags: List[bool] = []
         needs_final_turn = False
         max_tokens = int(config.get("max_tokens") or 2048)
+        sources_only = bool(config.get("sources_only", False))
+        grounding = ar.SOURCES_ONLY_RULE if (sources_only or ar.sources_only_requested(context)) else ""
 
         direct_query = str(config.get("query") or "").strip()
         custom_sys = str(config.get("system_prompt") or f"You are a Multi-Agent Supervisor coordinating these worker roles: {', '.join(worker_roles)}. Synthesize a structured plan and final team answer.").strip()
@@ -245,15 +254,36 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                    'if next_node_id is FINISH, the final synthesized response for the user. '
                    'Also include "next_node_id" as described above.'
                    if routing_instr else '"answer": the synthesized response.')
+                + ' If the goal asks for JSON, make "answer" that JSON object itself, not a string '
+                  'containing JSON. Reply with one valid JSON object and nothing else.'
             )
             llm_res = call_llm_complete(
-                system_prompt=f"{custom_sys}{routing_instr}{team_format}{ar.final_turn_note(context)}",
+                system_prompt=f"{custom_sys}{grounding}{routing_instr}{team_format}{ar.final_turn_note(context)}",
                 user_prompt=f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\nProduce a concise, actionable synthesized response.",
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
+            bad_json = ar.json_error(llm_res.get("content"))
+            if bad_json:
+                # The reply tried to be JSON but is broken (e.g. a missing "}"): ask once more,
+                # quoting the parser error, instead of passing broken text on.
+                retry = call_llm_complete(
+                    system_prompt=f"{custom_sys}{grounding}{routing_instr}{team_format}{ar.final_turn_note(context)}",
+                    user_prompt=(
+                        f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\n"
+                        f"Your previous reply was not valid JSON ({bad_json}). "
+                        "Reply again with one complete, valid JSON object only."
+                    ),
+                    provider=llm_provider,
+                    model=llm_model,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                )
+                if retry.get("content"):
+                    llm_res = retry
+                    bad_json = ar.json_error(retry["content"])
             truncated_flags.append(bool(llm_res.get("truncated")))
             final_out = llm_res["content"] if llm_res.get("content") else fallback_out
             # Plan and contributions: from the LLM's JSON when it gave them, else the template,
@@ -267,7 +297,8 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     if isinstance(team.get("contributions"), dict) else {}
                 plan_source = "llm"
             elif llm_res.get("content"):
-                plan, worker_dict, plan_source = "", {}, "llm_unstructured"
+                plan, worker_dict = "", {}
+                plan_source = "llm_invalid_json" if bad_json else "llm_unstructured"
             else:
                 plan_source = "template"
             team_answer = ar.answer_text(team.get("answer")).strip() if team else ""
@@ -280,7 +311,7 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                 nxt, _ = ar.parse_route(llm_res["content"])
                 if routed_next_node is None:
                     routed_next_node = nxt or "FINISH"
-                    route_source = "llm" if nxt else "llm_no_decision"
+                    route_source = "llm" if nxt else ("invalid_json" if bad_json else "llm_no_decision")
             elif can_route and routed_next_node is None:
                 routed_next_node = ar.offline_next(context)
                 route_source = "offline_fallback"
@@ -347,7 +378,8 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             result_payload["next_node_id"] = routed_next_node
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = instructions[0] if instructions else first_syn
+                result_payload["hub_instruction"] = ar.with_sources_rule(
+                    instructions[0] if instructions else first_syn, bool(grounding))
             if needs_final_turn:
                 result_payload["needs_final_turn"] = True
         return result_payload

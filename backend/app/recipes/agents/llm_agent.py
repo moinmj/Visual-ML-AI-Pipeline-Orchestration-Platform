@@ -169,6 +169,13 @@ class LlmAgentRecipe(BaseRecipe):
                     "default": [],
                     "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
                 },
+                "sources_only": {
+                    "type": "boolean",
+                    "title": "Facts From Sources Only",
+                    "input_type": "checkbox",
+                    "default": False,
+                    "description": "On: facts must come from the agents' findings, tool results or the input row; anything not found is written as 'not found in sources', never filled in from the model's memory.",
+                },
                 "max_tokens": {
                     "type": "integer",
                     "title": "Max Reply Tokens",
@@ -290,6 +297,8 @@ class LlmAgentRecipe(BaseRecipe):
         truncated_flags: List[bool] = []
         needs_final_turn = False
         max_tokens = int(config.get("max_tokens") or 2048)
+        if config.get("sources_only", False) or ar.sources_only_requested(context):
+            system_prompt = f"{system_prompt}{ar.SOURCES_ONLY_RULE}"
 
         direct_query = str(config.get("query") or "").strip()
         for i in range(len(df)):
@@ -413,7 +422,9 @@ class LlmAgentRecipe(BaseRecipe):
             result_payload["next_node_id"] = routed_next_node
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = forced_instruction or first_ans
+                result_payload["hub_instruction"] = ar.with_sources_rule(
+                    forced_instruction or first_ans,
+                    bool(config.get("sources_only", False) or ar.sources_only_requested(context)))
             if needs_final_turn:
                 result_payload["needs_final_turn"] = True
         return result_payload

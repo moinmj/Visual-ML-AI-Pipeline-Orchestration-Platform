@@ -208,7 +208,8 @@ class DocumentQaAgentRecipe(BaseRecipe):
         providers_used: List[str] = []
         fallback_reasons: List[str] = []
 
-        hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
+        from backend.app.recipes.agents import agent_routing as _ar
+        hub_instr = _ar.hub_instruction(context) if isinstance(context, dict) else ""  # without the sources-only tag
         for i in range(len(df)):
             row = df.iloc[i]
             d_val = str(row[doc_col]) if pd.notna(row[doc_col]) else ""

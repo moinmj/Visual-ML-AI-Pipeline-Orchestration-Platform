@@ -322,7 +322,8 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         fetch_statuses: List[str] = []
         fetch_errors: List[str] = []
 
-        hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
+        from backend.app.recipes.agents import agent_routing as ar
+        hub_instr = ar.hub_instruction(context) if isinstance(context, dict) else ""
         for i in range(len(df)):
             row = df.iloc[i]
             q_val = hub_instr if hub_instr else (str(row[query_col]) if pd.notna(row[query_col]) else "")

@@ -320,7 +320,8 @@ class VoiceAiAgentRecipe(BaseRecipe):
         base_prompt = str(config.get("system_prompt") or "Qualify lead budget and timeline.").strip()
         first_message = str(config.get("first_message") or "Hi! Calling to follow up on your inquiry.").strip()
         language = str(config.get("language") or "en").strip()
-        hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
+        from backend.app.recipes.agents import agent_routing as _ar
+        hub_instr = _ar.hub_instruction(context) if isinstance(context, dict) else ""  # without the sources-only tag
 
         demo_mode = bool(config.get("demo_mode", False)) or provider == "simulation"
         try:
