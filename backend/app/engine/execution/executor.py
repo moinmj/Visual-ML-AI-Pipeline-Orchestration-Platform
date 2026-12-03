@@ -836,6 +836,18 @@ class DAGExecutor:
                 # Store multi-parent collections for multi-input nodes (e.g. joins, unions, ensembles)
                 node_inputs["parent_outputs"] = parent_outputs_map
                 node_inputs["parent_dataframes"] = parent_dfs
+                # Every incoming wire with its ports (Add Workflow reads target_handle: which Workflow Inputs it feeds)
+                node_inputs["parent_edges"] = [
+                    {"source": str(e.source),
+                     "source_handle": getattr(e, "source_handle", None) or getattr(e, "sourceHandle", None),
+                     "target_handle": getattr(e, "target_handle", None) or getattr(e, "targetHandle", None)}
+                    for e in incoming_edges if not isinstance(e, dict)
+                ] + [
+                    {"source": str(e.get("source")),
+                     "source_handle": e.get("source_handle") or e.get("sourceHandle"),
+                     "target_handle": e.get("target_handle") or e.get("targetHandle")}
+                    for e in incoming_edges if isinstance(e, dict)
+                ]
 
                 # Handle handle-aware assignment (e.g. source_handle and target_handle)
                 for edge in incoming_edges:

@@ -72,8 +72,9 @@ def has_both_anchors(nodes: Any) -> bool:
 
 # ── Several Workflow Inputs ────────────────────────────────────────────────
 # A sub-process can have several Workflow Inputs steps, each with its own 'Input Name' (for example
-# 'sales' and 'customers'). The name is only a label. The parent's Add Workflow step decides which
-# connected table goes into which input with its 'input_mapping' setting: {input name: parent step id}.
+# 'sales' and 'customers'). The name is only a label. Each wire into the parent's Add Workflow step names
+# the Workflow Inputs step it feeds in its target_handle (see mapping_from_wires); the older
+# 'input_mapping' setting {input name: parent step id} still works for inputs no wire names.
 # A step with no Input Name is called 'input', so sub-processes with one input work as before.
 
 DEFAULT_INPUT_NAME = "input"
@@ -163,6 +164,73 @@ def match_inputs(
         else:
             problems.append(f"input '{name}' has no table; choose one in 'Input Mapping'")
     return tables, used, problems
+
+
+LEGACY_INPUT_HANDLES = {"", "input", "in", "dataframe", "target", "default"}
+
+
+def _y_of(node: Any) -> float:
+    pos = node.get("position") if isinstance(node, dict) else getattr(node, "position", None)
+    y = pos.get("y") if isinstance(pos, dict) else getattr(pos, "y", None)
+    try:
+        return float(y)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def input_specs(start_nodes: Sequence[Any]) -> List[Dict[str, Any]]:
+    """The Workflow Inputs steps of a sub-process: [{node_id, name, y}] in the order given."""
+    return [{"node_id": str((n.get("id") if isinstance(n, dict) else getattr(n, "id", "")) or ""),
+             "name": input_name_of(_config_of(n)), "y": _y_of(n)} for n in start_nodes]
+
+
+def mapping_from_wires(
+    specs: Sequence[Dict[str, Any]],
+    wires: Any,
+    input_mapping: Any = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    """
+    Which parent step feeds each Workflow Inputs, from the wires into Add Workflow:
+      1. a wire whose target_handle is a Workflow Inputs step id (or its Input Name) feeds that input;
+      2. 'input_mapping' {input name: parent step id} fills the inputs no wire names;
+      3. a wire with the old single handle ('input') feeds the top-most input still empty.
+    Returns ({input name: parent step id}, problems). Two wires into one input is a problem.
+    """
+    by_id = {s["node_id"]: s["name"] for s in specs}
+    by_name = {s["name"].lower(): s["name"] for s in specs}
+    mapping: Dict[str, str] = {}
+    problems: List[str] = []
+    legacy: List[str] = []
+    for w in wires or []:
+        src = str((w.get("source") if isinstance(w, dict) else getattr(w, "source", "")) or "").strip()
+        th = (w.get("target_handle") or w.get("targetHandle")) if isinstance(w, dict) else \
+            (getattr(w, "target_handle", None) or getattr(w, "targetHandle", None))
+        th = str(th or "").strip()
+        if not src:
+            continue
+        name = by_id.get(th) or by_name.get(th.lower())
+        if name is None:
+            legacy.append(src)
+        elif name in mapping and mapping[name] != src:
+            problems.append(f"input '{name}' has two steps connected to it ('{mapping[name]}' and '{src}'); "
+                            "connect only one")
+        else:
+            mapping[name] = src
+    if isinstance(input_mapping, dict):
+        for k, v in input_mapping.items():
+            name = by_name.get(str(k).strip().lower())
+            if name and name not in mapping and v is not None and str(v).strip():
+                mapping[name] = str(v).strip()
+    if len(specs) > 1:
+        taken = set(mapping.values())
+        for src in legacy:
+            if src in taken:
+                continue
+            free = sorted((s for s in specs if s["name"] not in mapping), key=lambda s: s["y"])
+            if free:
+                mapping[free[0]["name"]] = src
+                taken.add(src)
+    return mapping, problems
 
 
 def missing_columns(expected: Any, table: Any) -> List[str]:
