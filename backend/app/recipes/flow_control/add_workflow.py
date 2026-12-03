@@ -578,7 +578,7 @@ class AddWorkflowRecipe(BaseRecipe):
                          "duration_ms": child_result.total_duration_ms},
                 summary={"failed_step": failed_node_id, "failed_recipe": failed_recipe,
                          "error_message": failed_reason, "warning": structured_warning,
-                         "sub_steps": sub_steps, **version_info},
+                         "sub_execution_id": sub_exec_id, "sub_steps": sub_steps, **version_info},
             )
 
         # 8. Final table, handed over by this run's Workflow Output (same DataFrame, dtypes intact)
@@ -594,7 +594,7 @@ class AddWorkflowRecipe(BaseRecipe):
             return self._soft_failure(
                 "NO_OUTPUT", err_msg, f"Sub-Workflow: {actual_name}", in_df,
                 metrics={"sub_workflow_id": workflow_id, "duration_ms": round((time.time() - t0) * 1000, 2)},
-                summary={"sub_steps": sub_steps, **version_info},
+                summary={"sub_execution_id": sub_exec_id, "sub_steps": sub_steps, **version_info},
             )
 
         elapsed_ms = round((time.time() - t0) * 1000, 2)
@@ -606,6 +606,9 @@ class AddWorkflowRecipe(BaseRecipe):
             "sub_workflow_id": workflow_id,
             "sub_workflow_name": actual_name,
             "sub_workflow_version": version_info.get("version", "latest"),
+            # Run id of the sub-workflow's own run: each of its steps' tables can be read with
+            # GET /workflows/{sub_execution_id}/nodes/{step id inside the sub-workflow}/data
+            "sub_execution_id": sub_exec_id,
             "latest_version": version_info.get("latest_version"),
             "update_available": bool(version_info.get("update_available")),
             "parameters_used": sorted(params),          # names only: values may be sensitive
@@ -623,6 +626,7 @@ class AddWorkflowRecipe(BaseRecipe):
             "status": "SUCCESS",
             "sub_workflow_id": workflow_id,
             "sub_workflow_name": actual_name,
+            "sub_execution_id": sub_exec_id,
             "duration_ms": elapsed_ms,
             "steps_count": total_sub_nodes,
             "input_rows": total_in_rows,
