@@ -155,7 +155,8 @@ class TwilioConnectorRecipe(BaseRecipe):
             df = context.get("dataframe")
 
         # Prioritize hub_instruction when invoked by a Central LLM Hub
-        hub_instr = str(context.get("hub_instruction") or "").strip() if isinstance(context, dict) else ""
+        from backend.app.recipes.agents import agent_routing as _ar
+        hub_instr = _ar.hub_instruction(context) if isinstance(context, dict) else ""  # without the sources-only tag
         if hub_instr:
             message = hub_instr
 

@@ -21,6 +21,64 @@ from backend.app.core.exceptions import ValidationException
 logger = logging.getLogger(__name__)
 
 
+JSON_TYPES = ("string", "number", "integer", "boolean", "array", "object")
+
+
+def normalize_schema(raw: Any) -> Dict[str, Any]:
+    """The Target JSON Schema in the form execute() uses: {"properties": {...}, "required": [...]}.
+
+    Accepts, besides a full schema:
+      * JSON text of a schema (some editors save the field as a string);
+      * a flat key list from a key/value editor, e.g. {"competitor": "string", "score": "number"}
+        or {"competitor": ""}: every key becomes a required property (type "string" unless the
+        value names a JSON type).
+    A value saved as "[object Object]" (a UI that stringified a nested object) is reported
+    instead of being silently treated as "no schema".
+    """
+    if raw is None or raw == "" or raw == {}:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raise ValidationException(
+                "Target JSON Schema is not valid JSON. Enter a schema like "
+                '{"properties": {"competitor": {"type": "string"}}, "required": ["competitor"]} '
+                "or a key list (competitor = string)."
+            )
+    if not isinstance(raw, dict):
+        raise ValidationException("Target JSON Schema must be an object (a schema or a key list).")
+    if "properties" in raw or "required" in raw:
+        props, req = raw.get("properties") or {}, raw.get("required") or []
+        if isinstance(props, str):
+            try:
+                props = json.loads(props)
+            except Exception:
+                raise ValidationException(
+                    f"Target JSON Schema 'properties' was saved as text ({props[:40]!r}), not an object. "
+                    "Re-enter the keys, e.g. as a key list: competitor = string."
+                )
+        if isinstance(req, str):
+            req = [r.strip() for r in req.split(",") if r.strip()]
+        return {"properties": props if isinstance(props, dict) else {}, "required": list(req)}
+    props: Dict[str, Any] = {}
+    for key, val in raw.items():
+        name = str(key).strip()
+        if not name:
+            continue
+        if isinstance(val, dict):
+            props[name] = val
+            continue
+        text = str(val or "").strip()
+        if text == "[object Object]":
+            raise ValidationException(
+                f"Target JSON Schema key '{name}' was saved as '[object Object]' by the editor. "
+                f"Re-enter it as a key list: {name} = string."
+            )
+        props[name] = {"type": text.lower() if text.lower() in JSON_TYPES else "string"}
+    return {"properties": props, "required": list(props)}
+
+
 # Answer columns written by the agent recipes, most specific first. Used only when the node's
 # source column is left empty; a configured column that is missing is always an error.
 KNOWN_LLM_OUTPUT_COLUMNS = (
@@ -75,15 +133,8 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
                     "type": "object",
                     "title": "Target JSON Schema / Keys",
                     "input_type": "json_editor",
-                    "default": {
-                        "properties": {
-                            "intent": {"type": "string", "default": "general_inquiry"},
-                            "confidence": {"type": "number", "default": 0.0},
-                            "sentiment": {"type": "string", "default": "neutral"}
-                        },
-                        "required": ["intent"]
-                    },
-                    "description": "Target JSON Schema specifying properties, default values, and required fields to extract and validate."
+                    "default": {},
+                    "description": "Target JSON Schema specifying properties, default values, and required fields to extract and validate. Either a full schema {\"properties\": {...}, \"required\": [...]} or a simple key list such as competitor = string (every key listed is required). Empty: no key check, only JSON validity."
                 },
                 "extraction_mode": {
                     "type": "string",
@@ -150,6 +201,27 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
             if end_idx != -1 and end_idx >= start_idx:
                 return t[start_idx : end_idx + 1].strip()
         return t
+
+    def _column_parses(self, series: "pd.Series", auto_repair: bool) -> bool:
+        """True when the column's first non-empty value parses into a JSON object."""
+        vals = [str(v) for v in series.tolist() if v is not None and str(v).strip() and str(v) != "nan"]
+        if not vals:
+            return False
+        text = self._strip_markdown_blocks(vals[0])
+        attempts = [text]
+        if auto_repair:
+            try:
+                attempts.append(self._repair_json_string(text))
+            except Exception:
+                pass
+        for cand in attempts:
+            for loader in (json.loads, ast.literal_eval):
+                try:
+                    if isinstance(loader(cand), dict):
+                        return True
+                except Exception:
+                    continue
+        return False
 
     def _repair_json_string(self, text: str) -> str:
         """Applies heuristic repairs for common LLM JSON syntax errors."""
@@ -234,7 +306,7 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
 
         configured_col = str(config.get("source_column") or "").strip()
         source_col = configured_col or "llm_output"
-        expected_schema = config.get("expected_schema") or {}
+        expected_schema = normalize_schema(config.get("expected_schema"))
         extraction_mode = config.get("extraction_mode", "keep_both")
         auto_repair = config.get("auto_repair", True)
         handle_malformed = config.get("handle_malformed", "regex_extraction")
@@ -250,11 +322,14 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
             # Not set on the node: take the answer column of a known upstream agent (never an
             # arbitrary text column such as the goal).
             known = [c for c in KNOWN_LLM_OUTPUT_COLUMNS if c in df.columns]
-            # Prefer a column that actually holds JSON: a hub's synthesized_response can be a
-            # routing instruction ("Please fetch ...") while agent_answer holds the JSON.
+            # Prefer a column whose text really parses as a JSON object: a hub's
+            # synthesized_response can be a routing instruction ("Please fetch ...") or broken
+            # JSON while agent_answer holds a valid briefing. Then any column with a "{",
+            # then the first known column (which will report the parse error).
+            parses = [c for c in known if self._column_parses(df[c], auto_repair)]
             with_json = [c for c in known if df[c].astype(str).str.contains(r"[\{\[]", regex=True).any()]
-            if with_json or known:
-                source_col = (with_json or known)[0]
+            if parses or with_json or known:
+                source_col = (parses or with_json or known)[0]
                 logger.info(f"Source column not set. Using upstream agent output column '{source_col}'.")
         if source_col not in df.columns:
             raise ValidationException(
@@ -395,7 +470,10 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
 
     def infer_output_schema(self, input_schemas: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
         schema = dict(input_schemas.get("input", {}))
-        expected_schema = config.get("expected_schema") or {}
+        try:
+            expected_schema = normalize_schema(config.get("expected_schema"))
+        except ValidationException:
+            expected_schema = {}
         properties = expected_schema.get("properties", {})
         extraction_mode = config.get("extraction_mode", "keep_both")
         audit_cols = config.get("audit_columns", True)

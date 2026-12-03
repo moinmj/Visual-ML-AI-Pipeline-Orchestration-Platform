@@ -34,7 +34,9 @@ def prior_observations(context: Any) -> List[Dict[str, Any]]:
 
 
 def hub_instruction(context: Any) -> str:
-    return str(_ctx(context).get("hub_instruction") or "").strip()
+    """The hub's instruction for this node, without the sources-only tag (which is a rule for
+    the LLM, not part of the task or of a search query)."""
+    return str(_ctx(context).get("hub_instruction") or "").replace(SOURCES_TAG, "").strip()
 
 
 def can_route(context: Any) -> bool:
@@ -61,7 +63,7 @@ def final_turn_note(context: Any) -> str:
 
 
 def _norm(text: Any) -> str:
-    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    return re.sub(r"\s+", " ", str(text or "").replace(SOURCES_TAG, "")).strip().lower()
 
 
 def delegations(context: Any, hub_id: Optional[str] = None) -> List[Dict[str, str]]:
@@ -142,6 +144,41 @@ def parse_json_object(content: Optional[str]) -> Optional[Dict[str, Any]]:
         if isinstance(parsed, dict):
             return parsed
     return None
+
+
+SOURCES_ONLY_RULE = (
+    "\nSOURCES ONLY: use only facts found in the agent observations, tool results, fetched web content "
+    "or the input row. Do not add facts, numbers, names or claims from your own memory. Where the "
+    "sources do not cover something, write \"not found in sources\" for it."
+)
+SOURCES_TAG = "[Sources only: use only facts from fetched content or the data given; write \"not found in sources\" for anything missing. Do not use general knowledge.]"
+
+
+def with_sources_rule(instruction: str, on: bool) -> str:
+    """The hub's instruction, carrying the sources-only rule to the worker when it is on."""
+    if not on or not instruction or SOURCES_TAG in instruction:
+        return instruction
+    return f"{instruction}\n{SOURCES_TAG}"
+
+
+def sources_only_requested(context: Any) -> bool:
+    """True when the hub that called this node asked for sources-only answers."""
+    return SOURCES_TAG in str(_ctx(context).get("hub_instruction") or "")
+
+
+def json_error(content: Optional[str]) -> Optional[str]:
+    """Why a reply that tries to be a JSON object does not parse, or None (it parses, or it is
+    plain prose with no "{" at all)."""
+    if not content or "{" not in str(content) or parse_json_object(content) is not None:
+        return None
+    text = str(content)
+    start, end = text.find("{"), text.rfind("}")
+    cand = text[start:end + 1] if end > start else text[start:]
+    try:
+        json.loads(cand)
+    except Exception as ex:
+        return f"{type(ex).__name__}: {ex}"
+    return "no JSON object found"
 
 
 def answer_text(value: Any) -> str:
