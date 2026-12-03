@@ -107,6 +107,13 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     "default": "You are a Multi-Agent Supervisor coordinating specialized agents to solve the user's goal.",
                     "description": "Behavioral and routing instructions for the supervisor LLM."
                 },
+                "required_agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Required Agents",
+                    "default": [],
+                    "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Loop Iterations",
@@ -209,6 +216,8 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         route_source: Optional[str] = None
         # Called by a hub: its instruction is this team's goal.
         hub_instr = ar.hub_instruction(context)
+        required_agents = config.get("required_agents") or []
+        instructions: List[str] = []
 
         direct_query = str(config.get("query") or "").strip()
         custom_sys = str(config.get("system_prompt") or f"You are a Multi-Agent Supervisor coordinating these worker roles: {', '.join(worker_roles)}. Synthesize a structured plan and final team answer.").strip()
@@ -221,8 +230,10 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                 "\nReply strictly in JSON with these keys: "
                 '"plan": a list of steps, one per worker role, each "<role>: <what that role does for this goal>"; '
                 '"contributions": an object mapping each worker role to what that role actually found or produced; '
-                '"answer": the synthesized response.'
-                + (' Also include "next_node_id" as described above.' if routing_instr else "")
+                + ('"answer": if next_node_id is an agent, the specific instruction for that agent; '
+                   'if next_node_id is FINISH, the final synthesized response for the user. '
+                   'Also include "next_node_id" as described above.'
+                   if routing_instr else '"answer": the synthesized response.')
             )
             llm_res = call_live_llm(
                 system_prompt=f"{custom_sys}{routing_instr}{team_format}",
@@ -238,26 +249,35 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             team = ar.parse_json_object(llm_res.get("content")) if llm_res.get("content") else None
             if team and (team.get("plan") or team.get("contributions")):
                 raw_plan = team.get("plan")
-                plan = " -> ".join(str(p) for p in raw_plan) if isinstance(raw_plan, list) else str(raw_plan or "")
-                worker_dict = {str(k): str(v) for k, v in (team.get("contributions") or {}).items()} \
+                plan = " -> ".join(ar.plan_step_text(p) for p in raw_plan) if isinstance(raw_plan, list) \
+                    else ar.answer_text(raw_plan)
+                worker_dict = {str(k): ar.answer_text(v) for k, v in (team.get("contributions") or {}).items()} \
                     if isinstance(team.get("contributions"), dict) else {}
                 plan_source = "llm"
             elif llm_res.get("content"):
                 plan, worker_dict, plan_source = "", {}, "llm_unstructured"
             else:
                 plan_source = "template"
-            if team and team.get("answer") and not can_route:
-                final_out = str(team["answer"])
+            team_answer = ar.answer_text(team.get("answer")).strip() if team else ""
+            if team is not None:
+                # Structured reply: never let the raw JSON become the output. An empty "answer"
+                # falls back to the plan / contributions, and finally the goal itself.
+                final_out = team_answer or plan or "; ".join(f"{k}: {v}" for k, v in worker_dict.items()) or goal_str
+            instruction = team_answer or goal_str
             if can_route and llm_res.get("content"):
-                nxt, parsed_ans = ar.parse_route(final_out)
+                nxt, _ = ar.parse_route(llm_res["content"])
                 if routed_next_node is None:
                     routed_next_node = nxt or "FINISH"
                     route_source = "llm" if nxt else "llm_no_decision"
-                if parsed_ans:
-                    final_out = parsed_ans
             elif can_route and routed_next_node is None:
                 routed_next_node = ar.offline_next(context)
                 route_source = "offline_fallback"
+            if can_route and routed_next_node is not None:
+                routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
+                if forced:
+                    route_source = "required_agent"
+                    instruction = goal_str
+            instructions.append(instruction)
 
             if not first_worker_dict:
                 first_worker_dict = worker_dict
@@ -308,5 +328,5 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             result_payload["next_node_id"] = routed_next_node
             result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = first_syn
+                result_payload["hub_instruction"] = instructions[0] if instructions else first_syn
         return result_payload
