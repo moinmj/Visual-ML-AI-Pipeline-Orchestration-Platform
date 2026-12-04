@@ -90,11 +90,15 @@ class WorkflowStartRecipe(BaseRecipe):
         # 0 rows (an empty result upstream must stay empty, never become other data).
         # Several inputs: the parent's tables arrive by Input Name. One input: the single table.
         tables_by_name = context.get(SUB_WORKFLOW_INPUTS_CONTEXT_KEY) if isinstance(context, dict) else None
-        called_by_parent = isinstance(context, dict) and (
-            isinstance(tables_by_name, dict) or "sub_workflow_input" in context)
+        hydrated_from_parent = bool(config.get("__hydrated_from_parent")) and isinstance(config.get("dataframe"), pd.DataFrame)
+        called_by_parent = hydrated_from_parent or (
+            isinstance(context, dict) and (isinstance(tables_by_name, dict) or "sub_workflow_input" in context)
+        )
         in_df = None
         dataset_df = None
-        if called_by_parent:
+        if hydrated_from_parent:
+            in_df = config["dataframe"]
+        elif called_by_parent:
             val = tables_by_name.get(input_name) if isinstance(tables_by_name, dict) else context.get("sub_workflow_input")
             in_df = val if isinstance(val, pd.DataFrame) else pd.DataFrame()
         else:
