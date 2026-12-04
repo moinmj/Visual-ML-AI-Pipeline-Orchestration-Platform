@@ -50,7 +50,8 @@ def _fetch_page(url: str, timeout: float = 10.0) -> Dict[str, Any]:
 
 
 def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = "basic",
-                   timeout: float = 20.0, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
+                   timeout: float = 20.0, include_domains: Optional[List[str]] = None,
+                   exclude_domains: Optional[List[str]] = None) -> Dict[str, Any]:
     """Real web search through Tavily (free plan: 1,000 credits/month; basic search = 1 credit).
     Returns {"ok", "results": [{"url","title","content"}], "answer", "error"}."""
     try:
@@ -61,7 +62,8 @@ def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = 
             json={"query": query, "max_results": max(1, min(int(max_results or 5), 20)),
                   "search_depth": depth if depth in ("basic", "advanced") else "basic",
                   "include_answer": True,
-                  **({"include_domains": include_domains} if include_domains else {})},
+                  **({"include_domains": include_domains} if include_domains else {}),
+                  **({"exclude_domains": exclude_domains} if exclude_domains else {})},
             timeout=timeout,
         )
     except Exception as ex:
@@ -94,7 +96,8 @@ def parse_domains(value: Any) -> List[str]:
 
 
 def _research(query: str, url: Optional[str], api_key: str = "", max_results: int = 5,
-              depth: str = "basic", preferred_domains: Optional[List[str]] = None) -> Dict[str, Any]:
+              depth: str = "basic", preferred_domains: Optional[List[str]] = None,
+              excluded_domains: Optional[List[str]] = None) -> Dict[str, Any]:
     """
     Gather real web content for one row. Returns
       content         text for the LLM (empty when nothing could be fetched)
@@ -126,11 +129,12 @@ def _research(query: str, url: Optional[str], api_key: str = "", max_results: in
     if preferred_domains:
         # Official sources first; the open web only when they have nothing for this query.
         found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth,
-                               include_domains=preferred_domains)
+                               include_domains=preferred_domains, exclude_domains=excluded_domains)
         if found["ok"] and not found["results"]:
             found = None
     if found is None:
-        found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth)
+        found = _tavily_search(clean_q, api_key, max_results=max_results, depth=depth,
+                               exclude_domains=excluded_domains)
     if not found["ok"]:
         return {"content": "", "length": 0, "sources": [], "content_source": "none",
                 "fetch_status": "search_failed", "fetch_error": found["error"]}
@@ -256,6 +260,12 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                     "default": "",
                     "description": "Comma-separated sites to search first, e.g. groq.com, console.groq.com. If they return nothing, the open web is searched. Empty: open web only.",
                 },
+                "excluded_domains": {
+                    "type": "string",
+                    "title": "Excluded Domains",
+                    "default": "",
+                    "description": "Comma-separated sites never to use, e.g. community.groq.com (forum threads). Applies to every search, including the open-web fallback.",
+                },
                 "max_tokens": {
                     "type": "integer",
                     "title": "Max Reply Tokens",
@@ -344,6 +354,7 @@ class WebBrowsingAgentRecipe(BaseRecipe):
         search_depth = str(config.get("search_depth") or "basic")
         max_pages = max(1, min(int(config.get("max_pages") or 3), 6))
         preferred = parse_domains(config.get("preferred_domains"))
+        excluded = parse_domains(config.get("excluded_domains"))
         max_tokens = int(config.get("max_tokens") or 2048)
         truncated_flags: List[bool] = []
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
@@ -378,7 +389,7 @@ class WebBrowsingAgentRecipe(BaseRecipe):
                 got = _research_pages(q_val, asked)
             else:
                 got = _research(q_val, u_val, api_key=search_key, max_results=max_results, depth=search_depth,
-                                preferred_domains=preferred)
+                                preferred_domains=preferred, excluded_domains=excluded)
             sources, length = got["sources"], got["length"]
             if got["content"]:
                 fb_summ = f"Web content for '{q_val}' ({got['content_source']}, {length} chars):\n\n{got['content'][:1500]}"

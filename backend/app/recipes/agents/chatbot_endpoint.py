@@ -273,7 +273,11 @@ class ChatbotEndpointRecipe(BaseRecipe):
                 ]
             }
 
+            # Keep the incoming row's other columns (e.g. a trigger's "document" policy text), so
+            # agents later in the loop such as Document Q&A can still read them.
+            carried = raw_input.iloc[0].to_dict() if isinstance(raw_input, pd.DataFrame) and len(raw_input) else {}
             df_out = pd.DataFrame([{
+                **carried,
                 "session_id": session_id,
                 "user_message": str(msg_direct),
                 "assistant_reply": reply_text,

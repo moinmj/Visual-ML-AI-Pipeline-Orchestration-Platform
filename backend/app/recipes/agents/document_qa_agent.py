@@ -105,10 +105,17 @@ class DocumentQaAgentRecipe(BaseRecipe):
         return {
             "type": "object",
             "properties": {
+                "document_text": {
+                    "type": "string",
+                    "title": "Document Text (paste SOP / FAQ / runbook)",
+                    "input_type": "textarea",
+                    "default": "",
+                    "description": "Paste the document here to use it for every row (e.g. your support SOP). If a Document Text Column is also set, both are used."
+                },
                 "document_column": {
                     "type": "string",
                     "title": "Document Text Column",
-                    "description": "Column holding document body text or manual contents. Auto-detected if empty."
+                    "description": "Column holding document body text or manual contents. Empty: document / document_text / context / text / body / content / manual / doc / sop / policy / runbook / faq. Never an ID or name column."
                 },
                 "query_column": {
                     "type": "string",
@@ -175,25 +182,30 @@ class DocumentQaAgentRecipe(BaseRecipe):
                 "summary": {"total_qa_pairs": 0, "status": "empty"}
             }
 
-        # Resolve document column
-        if not doc_col or str(doc_col).strip() in ["", "-- Select Column --", "(None)"]:
-            candidates = ["document", "context", "text", "body", "content", "manual", "doc"]
+        inline_doc = str(config.get("document_text") or "").strip()
+        unset = ("", "-- Select Column --", "(None)")
+
+        # Resolve document column. No silent fallback to the first column: reading a ticket id
+        # or a customer name as "the document" gives confident, wrong answers.
+        if not doc_col or str(doc_col).strip() in unset:
+            candidates = ["document", "document_text", "context", "text", "body", "content", "manual", "doc",
+                          "sop", "policy", "runbook", "faq", "knowledge", "kb"]
             found = [c for c in candidates if c in df.columns]
-            doc_col = found[0] if found else df.columns[0]
+            doc_col = found[0] if found else None
         else:
             doc_col = str(doc_col).strip()
 
-        # Resolve query column
-        if not query_col or str(query_col).strip() in ["", "-- Select Column --", "(None)"]:
-            candidates = ["query", "question", "prompt", "inquiry", "q"]
+        # Resolve query column (a hub's instruction, when present, replaces it per row below).
+        if not query_col or str(query_col).strip() in unset:
+            candidates = ["query", "question", "prompt", "inquiry", "q", "goal", "task", "message"]
             found = [c for c in candidates if c in df.columns and c != doc_col]
-            query_col = found[0] if found else (df.columns[1] if len(df.columns) > 1 else doc_col)
+            query_col = found[0] if found else None
         else:
             query_col = str(query_col).strip()
 
-        if doc_col not in df.columns:
+        if doc_col and doc_col not in df.columns:
             df[doc_col] = ""
-        if query_col not in df.columns:
+        if query_col and query_col not in df.columns:
             df[query_col] = "Summarize document"
 
         from backend.app.recipes.agents.llm_client import call_live_llm
@@ -212,8 +224,23 @@ class DocumentQaAgentRecipe(BaseRecipe):
         hub_instr = _ar.hub_instruction(context) if isinstance(context, dict) else ""  # without the sources-only tag
         for i in range(len(df)):
             row = df.iloc[i]
-            d_val = str(row[doc_col]) if pd.notna(row[doc_col]) else ""
-            q_val = hub_instr if hub_instr else (str(row[query_col]) if pd.notna(row[query_col]) else "")
+            col_doc = str(row[doc_col]) if (doc_col and pd.notna(row[doc_col])) else ""
+            d_val = "\n\n".join(p for p in (inline_doc, col_doc.strip()) if p)
+            q_val = hub_instr if hub_instr else (
+                str(row[query_col]) if (query_col and pd.notna(row[query_col])) else "Summarize the document")
+
+            if not d_val:
+                # Nothing to read: say so instead of asking the LLM about an empty document.
+                no_doc = ("No document to answer from: paste it in 'Document Text' or set 'Document Text Column' "
+                          f"(available columns: {', '.join(str(c) for c in df.columns)}).")
+                answers.append(no_doc)
+                references_list.append("[]")
+                confidences.append(0.0)
+                total_chunks_list.append(0)
+                exec_modes.append("no_document")
+                providers_used.append("none")
+                fallback_reasons.append("no document text")
+                continue
 
             fb_ans, refs, conf, n_chunks = _answer_over_document(d_val, q_val, top_k=2)
             llm_res = call_live_llm(
