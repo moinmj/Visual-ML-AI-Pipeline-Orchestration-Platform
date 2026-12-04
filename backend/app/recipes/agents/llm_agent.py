@@ -333,14 +333,17 @@ class LlmAgentRecipe(BaseRecipe):
             # Only a local tool that really ran is shown as an observation; the canned
             # "direct_reasoning" trace is not evidence and is not passed to the LLM.
             tool_block = sim_trajectory if n_tools > 0 else "(no local tool was run)"
+            json_requested = ("json" in task_val.lower()) or ("json" in system_prompt.lower())
             user_prompt = (
                 f"Task: {task_val}\n"
                 f"Permitted Tools: {', '.join(tools)}\n"
-                f"Row Context: {json.dumps({k: str(v) for k, v in row_dict.items()}, default=str)[:1000]}\n"
+                f"Row Context: {json.dumps({k: str(v) for k, v in row_dict.items()}, default=str)[:3000]}\n"
                 f"Tool Observations:\n{tool_block}{obs_block}{routing_instr}{ar.final_turn_note(context)}\n\n"
                 + ("Reply in the routing JSON described above."
                    if routing_instr else
-                   "Reply with the final answer only. If the task asks for JSON, reply with only that JSON.")
+                   ("Reply with ONLY a valid JSON object matching the requested keys (no markdown or prose)."
+                    if json_requested else
+                    "Reply with the final answer only. If the task asks for JSON, reply with only that JSON."))
             )
             llm_res = call_llm_complete(
                 system_prompt=system_prompt,
