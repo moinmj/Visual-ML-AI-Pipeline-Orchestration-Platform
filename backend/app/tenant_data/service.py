@@ -324,6 +324,98 @@ def _build_model_dict(model: ModelV3) -> Dict[str, Any]:
     }
 
 
+_tenant_sync_engine_cache: Dict[str, Any] = {}
+
+
+def _get_tenant_sync_engine():
+    """A plain (sync) engine on the tenant metadata DB, so a workflow step running in a worker
+    thread can read Environment/Model rows without an event loop."""
+    url = _to_sync_url(settings.P_DATABASE_URL or settings.DATABASE_URL)
+    if url not in _tenant_sync_engine_cache:
+        if "sqlite" in url:
+            _tenant_sync_engine_cache[url] = create_engine(url, connect_args={"check_same_thread": False})
+        else:
+            from sqlalchemy.pool import NullPool
+            _tenant_sync_engine_cache[url] = create_engine(url, poolclass=NullPool, pool_pre_ping=True)
+    return _tenant_sync_engine_cache[url]
+
+
+def _model_columns(model_dict: Dict[str, Any], dimensions: Optional[List[str]] = None,
+                   measures: Optional[List[str]] = None) -> List[str]:
+    """Columns to pull for a model: measures' source columns first, then dimension columns.
+    With a selection, only the chosen dimensions (by name) and measures (by name or display
+    name); an unknown name is an error that lists the valid ones. No selection = everything."""
+    dim_sel = [str(d).strip() for d in (dimensions or []) if str(d).strip()]
+    mea_sel = [str(m).strip() for m in (measures or []) if str(m).strip()]
+    all_measures = model_dict.get("measures") or []
+    all_dims = model_dict.get("dimensions") or []
+    if mea_sel:
+        known = {}
+        for m in all_measures:
+            for key in (m.get("name"), m.get("display_name")):
+                if key:
+                    known[str(key).lower()] = m
+        missing = [m for m in mea_sel if m.lower() not in known]
+        if missing:
+            raise ValidationException(
+                f"Unknown measure(s) {missing} for model '{model_dict.get('name')}'. "
+                f"Available: {[m.get('name') for m in all_measures]}"
+            )
+        picked_measures = [known[m.lower()] for m in mea_sel]
+    else:
+        picked_measures = all_measures
+    if dim_sel:
+        known_d = {str(d.get("dimension_name")).lower(): d for d in all_dims if d.get("dimension_name")}
+        missing = [d for d in dim_sel if d.lower() not in known_d]
+        if missing:
+            raise ValidationException(
+                f"Unknown dimension(s) {missing} for model '{model_dict.get('name')}'. "
+                f"Available: {[d.get('dimension_name') for d in all_dims]}"
+            )
+        picked_dims = [known_d[d.lower()] for d in dim_sel]
+    else:
+        picked_dims = all_dims
+    columns: List[str] = []
+    for measure in picked_measures:
+        if measure.get("source_column") and measure["source_column"] not in columns:
+            columns.append(measure["source_column"])
+    for dim in picked_dims:
+        for col in dim.get("columns") or []:
+            if col and col not in columns:
+                columns.append(col)
+    return columns
+
+
+def _model_candidate_tables(model: Any, tenant_id: int, environment_id: int,
+                            datasource_name: Optional[str] = None) -> List[str]:
+    """Physical tables that may back a model, most specific first."""
+    candidate_names: List[str] = []
+    if datasource_name:
+        candidate_names.append(datasource_name)
+    try:
+        discovered = _get_druid_datasources_for_model(
+            tenant_id=tenant_id,
+            environment_id=environment_id,
+            model_name=model.name,
+            druid_datasource_name=model.druid_datasource_name,
+        )
+        for d in discovered:
+            ds = d["datasource_name"]
+            if ds not in candidate_names:
+                candidate_names.append(ds)
+    except Exception as e:
+        logger.warning(f"Could not discover Druid datasources: {e}")
+    for cand in [
+        model.druid_datasource_name,
+        getattr(model, "fact_table_name", None),
+        getattr(model, "fact_table_path", None),
+        model.name,
+    ]:
+        if cand and cand not in candidate_names:
+            candidate_names.append(cand)
+    return candidate_names
+
+
 class TenantDataService:
     @staticmethod
     async def list_environments(
@@ -471,6 +563,69 @@ class TenantDataService:
             return pd.read_sql(text(query), con=conn), resolved_table
 
     @staticmethod
+    def _keep_selected(df: pd.DataFrame, columns: List[str], has_selection: bool) -> pd.DataFrame:
+        """When dimensions/measures were chosen, drop any other column a SELECT * brought back."""
+        if not has_selection or not columns:
+            return df
+        keep = [c for c in columns if c in df.columns]
+        return df[keep] if keep else df
+
+    @staticmethod
+    def fetch_model_dataframe(
+        tenant_id: int,
+        environment_id: int,
+        model_id: int,
+        dimensions: Optional[List[str]] = None,
+        measures: Optional[List[str]] = None,
+        datasource_name: Optional[str] = None,
+        row_limit: Optional[int] = None,
+    ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+        """
+        Pull a model's current rows (no Dataset is saved). Sync, for workflow steps that run in
+        worker threads. Same tenant scoping as the API: the environment must belong to
+        tenant_id and the model to that environment, otherwise NotFoundException.
+        """
+        from sqlalchemy.orm import Session
+
+        with Session(_get_tenant_sync_engine()) as session:
+            env = session.execute(
+                select(EnvironmentV3).where(
+                    EnvironmentV3.id == environment_id,
+                    EnvironmentV3.tenant_id == tenant_id,
+                    EnvironmentV3.is_active == True,  # noqa: E712
+                )
+            ).scalar_one_or_none()
+            if not env:
+                raise NotFoundException("Environment", environment_id)
+            model = session.execute(
+                select(ModelV3)
+                .options(
+                    selectinload(ModelV3.measures),
+                    selectinload(ModelV3.model_dimensions)
+                    .selectinload(ModelDimensionV3.dimension)
+                    .selectinload(DimensionV3.attributes),
+                )
+                .where(
+                    ModelV3.id == model_id,
+                    ModelV3.environment_id == environment_id,
+                    ModelV3.is_active == True,  # noqa: E712
+                )
+            ).scalar_one_or_none()
+            if not model:
+                raise NotFoundException("Model", model_id)
+            model_dict = _build_model_dict(model)
+            columns = _model_columns(model_dict, dimensions, measures)
+            candidates = _model_candidate_tables(model, tenant_id, environment_id, datasource_name)
+            model_name = model.name
+
+        df, resolved_table = TenantDataService._extract_table_sync(candidates, columns, row_limit)
+        df = TenantDataService._keep_selected(df, columns, bool(dimensions or measures))
+        if df.empty and len(df.columns) == 0:
+            raise ValidationException(f"Source table '{resolved_table}' for model '{model_name}' returned no columns.")
+        return df, {"model_name": model_name, "table": resolved_table, "row_count": int(len(df)),
+                    "columns": list(df.columns)}
+
+    @staticmethod
     async def extract_model_table(
         app_db: AsyncSession,
         tenant_db: AsyncSession,
@@ -481,6 +636,8 @@ class TenantDataService:
         name: Optional[str] = None,
         description: Optional[str] = None,
         row_limit: Optional[int] = None,
+        dimensions: Optional[List[str]] = None,
+        measures: Optional[List[str]] = None,
     ) -> Dataset:
         """
         app_db: session on the platform's own DB (DATABASE_URL) - where the
@@ -493,48 +650,15 @@ class TenantDataService:
         model = await TenantDataService._get_model_scoped(tenant_db, tenant_id, environment_id, model_id)
         model_dict = _build_model_dict(model)
 
-        # Whitelist of columns actually declared on this model
-        columns: List[str] = []
-        for measure in model_dict["measures"]:
-            if measure["source_column"] and measure["source_column"] not in columns:
-                columns.append(measure["source_column"])
-        for dim in model_dict["dimensions"]:
-            for col in dim["columns"]:
-                if col and col not in columns:
-                    columns.append(col)
-
-        candidate_names: List[str] = []
-        if datasource_name:
-            candidate_names.append(datasource_name)
-
-        # Discover matching Druid datasources for this model
-        try:
-            discovered = _get_druid_datasources_for_model(
-                tenant_id=tenant_id,
-                environment_id=environment_id,
-                model_name=model.name,
-                druid_datasource_name=model.druid_datasource_name,
-            )
-            for d in discovered:
-                ds = d["datasource_name"]
-                if ds not in candidate_names:
-                    candidate_names.append(ds)
-        except Exception as e:
-            logger.warning(f"Could not discover Druid datasources: {e}")
-
-        for cand in [
-            model.druid_datasource_name,
-            getattr(model, "fact_table_name", None),
-            getattr(model, "fact_table_path", None),
-            model.name,
-        ]:
-            if cand and cand not in candidate_names:
-                candidate_names.append(cand)
+        # Whitelist of columns actually declared on this model (or the chosen dimensions/measures)
+        columns = _model_columns(model_dict, dimensions, measures)
+        candidate_names = _model_candidate_tables(model, tenant_id, environment_id, datasource_name)
 
         try:
             df, resolved_table = await asyncio.to_thread(
                 TenantDataService._extract_table_sync, candidate_names, columns, row_limit
             )
+            df = TenantDataService._keep_selected(df, columns, bool(dimensions or measures))
         except Exception as e:
             logger.error(f"Failed to extract table for model {model_id}: {e}")
             raise ValidationException(
@@ -566,6 +690,16 @@ class TenantDataService:
             "model_name": model.name,
             "table": resolved_table,
             "datasource_name": resolved_table,
+            # Everything needed to pull this model's data again: Data Ingestion re-fetches
+            # from it on every run, so a rerun next week sees next week's rows.
+            "model_source": {
+                "environment_id": environment_id,
+                "model_id": model_id,
+                "dimensions": list(dimensions or []),
+                "measures": list(measures or []),
+                "datasource_name": datasource_name,
+                "row_limit": row_limit,
+            },
         }
 
         dataset = Dataset(

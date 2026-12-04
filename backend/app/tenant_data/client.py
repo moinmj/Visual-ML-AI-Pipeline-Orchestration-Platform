@@ -91,3 +91,23 @@ def ingest_tenant_model(
         raise RuntimeError("Failed to establish database sessions")
 
     return asyncio.run(_ingest())
+
+def fetch_model_data(
+    tenant_id: int,
+    environment_id: int,
+    model_id: int,
+    dimensions: Optional[List[str]] = None,
+    measures: Optional[List[str]] = None,
+    datasource_name: Optional[str] = None,
+    row_limit: Optional[int] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Pulls a model's current rows without saving a Dataset (used by Data Ingestion on each run)."""
+    return tenant_data_service.fetch_model_dataframe(
+        tenant_id=tenant_id,
+        environment_id=environment_id,
+        model_id=model_id,
+        dimensions=dimensions,
+        measures=measures,
+        datasource_name=datasource_name,
+        row_limit=row_limit,
+    )
