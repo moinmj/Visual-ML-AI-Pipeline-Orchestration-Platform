@@ -1787,12 +1787,15 @@ async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depend
 def _input_steps_of(wf: Any) -> List[Dict[str, Any]]:
     """
     A sub-workflow's Workflow Inputs steps for the workflow list, in canvas order:
-    [{"id", "recipe_id", "label", "category"}] ([] for other workflows).
+    [{"id", "recipe_id", "label", "category"}] (plus "name" when input_name is configured; [] for others).
     """
     if not getattr(wf, "is_sub_workflow", None):
         return []
-    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS, _effective_config
     out: List[Dict[str, Any]] = []
+    saved_configs = getattr(wf, "node_configs", None)
+    saved_configs = saved_configs if isinstance(saved_configs, dict) else {}
+    generic_labels = {"", "workflow inputs", "workflow input", "start anchor"}
     try:
         for n in getattr(wf, "nodes", None) or []:
             if not isinstance(n, dict):
@@ -1801,12 +1804,23 @@ def _input_steps_of(wf: Any) -> List[Dict[str, Any]]:
             recipe_id = n.get("recipe_id") or data.get("recipe_id")
             if str(recipe_id or "").strip().lower() not in START_ANCHOR_IDS:
                 continue
-            out.append({
-                "id": n.get("id"),
+            nid = n.get("id")
+            cfg = _effective_config(n, saved_configs.get(str(nid or "")))
+            input_name = str(cfg.get("input_name") or "").strip()
+            raw_label = n.get("label") or data.get("label") or n.get("content")
+            if input_name and str(raw_label or "").strip().lower() in generic_labels:
+                label = input_name
+            else:
+                label = raw_label or "Workflow Inputs"
+            entry: Dict[str, Any] = {
+                "id": nid,
                 "recipe_id": recipe_id,
-                "label": n.get("label") or data.get("label") or n.get("content") or "Workflow Inputs",
+                "label": label,
                 "category": n.get("category") or data.get("category") or _recipe_category(recipe_id),
-            })
+            }
+            if input_name:
+                entry["name"] = input_name
+            out.append(entry)
     except Exception as e:
         logger.debug(f"Could not read the inputs of workflow '{getattr(wf, 'id', '')}': {e}")
         return []
@@ -3517,17 +3531,21 @@ async def _get_execution_node_dataframe(
         if not isinstance(snapshots, dict) or node_id not in snapshots:
             return None
         snap = snapshots[node_id]
-        if isinstance(snap, dict) and snap.get("preview_rows"):
-            rows = snap["preview_rows"]
-            if isinstance(rows, list) and len(rows) > 0:
-                try:
-                    df = pd.DataFrame(rows)
-                    cols = snap.get("columns")
-                    if cols and isinstance(cols, list) and all(c in df.columns for c in cols):
-                        df = df[cols]
-                    return df
-                except Exception:
-                    pass
+        if not isinstance(snap, dict):
+            return None
+        rows = snap.get("preview_rows")
+        if isinstance(rows, list) and len(rows) > 0:
+            try:
+                df = pd.DataFrame(rows)
+                cols = snap.get("columns")
+                if cols and isinstance(cols, list) and all(c in df.columns for c in cols):
+                    df = df[cols]
+                return df
+            except Exception:
+                pass
+        cols = snap.get("columns")
+        if rows == [] and snap.get("row_count") == 0 and isinstance(cols, list) and len(cols) > 0:
+            return pd.DataFrame(columns=cols)
         return None
 
     # Snapshots only hold a short preview (a few rows). They are kept as a last resort and
@@ -3914,7 +3932,7 @@ async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: Async
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
     sub = (await db.execute(select(Workflow).where(
-        Workflow.id == sub_id, Workflow.is_active.is_(True)))).scalar_one_or_none()
+        Workflow.id == sub_id, Workflow.is_active.is_(True), Workflow.deleted_at.is_(None)))).scalar_one_or_none()
     if sub is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sub-workflow '{sub_id}' not found.")
     source: Any = sub
@@ -3942,10 +3960,21 @@ async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: Async
         mapping[specs[0]["name"]] = str(wires[0].get("source"))
 
     # 3. The sub-workflow's steps, with those columns in its Workflow Inputs (only for this answer)
+    def _wire_for_input(spec: Dict[str, Any], src_id: str) -> Dict[str, Any]:
+        target_id = str(spec["node_id"])
+        target_name = str(spec["name"]).lower()
+        for w in wires:
+            if str(w.get("source")) != src_id:
+                continue
+            th = str(w.get("target_handle") or w.get("targetHandle") or "").strip()
+            if th == target_id or th.lower() == target_name:
+                return w
+        return next((w for w in wires if str(w.get("source")) == src_id), {})
+
     inputs: List[SubWorkflowInputColumns] = []
     for s in specs:
         src = mapping.get(s["name"])
-        wire = next((w for w in wires if str(w.get("source")) == src), {}) if src else {}
+        wire = _wire_for_input(s, src) if src else {}
         cols = _columns_of(parent.node_schemas.get(src), wire.get("source_handle") or wire.get("sourceHandle")) \
             if src else []
         inputs.append(SubWorkflowInputColumns(node_id=s["node_id"], name=s["name"], from_step=src, columns=cols))

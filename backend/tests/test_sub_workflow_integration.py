@@ -48,17 +48,15 @@ def test_sub_workflow_recipes_registered():
     assert recipe_registry.get("sub_workflow") is not None
 
 
-def test_workflow_start_standalone_mock():
-    """Run on its own with no dataset chosen, Workflow Inputs produces demo rows."""
+def test_workflow_start_standalone_without_dataset():
+    """Run on its own with no dataset chosen, Workflow Inputs returns an empty table (no fallback demo rows)."""
     recipe = WorkflowStartRecipe()
     res = recipe.execute(inputs={}, config={"mock_record_count": 7})
 
     df = res["dataframe"]
     assert isinstance(df, pd.DataFrame)
-    assert len(df) == 7
-    assert "customer_id" in df.columns
-    assert "amount" in df.columns
-    assert res["metrics"]["mode"] == "SAMPLE_DATA"
+    assert df.empty
+    assert res["metrics"]["mode"] == "NO_DATASET"
     assert res["metrics"]["anchor_type"] == "start"
 
 
