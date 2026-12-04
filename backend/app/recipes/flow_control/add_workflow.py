@@ -90,7 +90,7 @@ class AddWorkflowRecipe(BaseRecipe):
                     "title": "Select Sub-Workflow",
                     "input_type": "select",
                     "endpoint": "/api/v1/workflows?sub_workflow_eligible=true",
-                    "description": "A workflow appears here once it has a Workflow Inputs and a Workflow Output step and has run successfully at least once.",
+                    "description": "Select any workflow that has a Workflow Inputs and a Workflow Output step.",
                 },
                 "workflow_version": {
                     "type": "string",
@@ -112,9 +112,8 @@ class AddWorkflowRecipe(BaseRecipe):
                     "endpoint": "/api/v1/workflows/{workflow_id}/sub-workflow-inputs",
                     "depends_on": "workflow_id",
                     "description": (
-                        "Which connected step feeds each Workflow Inputs of the sub-process: "
-                        "{input name: id of a step connected to this node}. Not needed when the "
-                        "sub-process has one input and one table is connected."
+                        "Optional fallback mapping when wires do not specify a Workflow Inputs handle: "
+                        "{input name: id of a step connected to this node}. Not needed when wiring directly to input ports."
                     ),
                 },
                 "workflow_name": {
@@ -530,6 +529,12 @@ class AddWorkflowRecipe(BaseRecipe):
                 )
         finally:
             pool.shutdown(wait=False)
+
+        try:
+            from backend.app.workflows.router import _cache_recent_execution_result
+            _cache_recent_execution_result(sub_exec_id, child_result)
+        except Exception:
+            pass
 
         sub_steps = self._sub_steps(child_graph, child_result)
 

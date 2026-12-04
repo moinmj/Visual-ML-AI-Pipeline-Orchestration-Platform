@@ -173,3 +173,80 @@ async def test_any_sub_workflow_can_be_picked_even_if_never_run(api):
     item = next(w for w in listed if w["id"] == child_id)        # never ran, still offered
     assert item["last_execution_status"] is None
     assert {i["id"] for i in item["workflow_inputs"]} == {"in_sales", "in_customers"}
+    by_id = {i["id"]: i for i in item["workflow_inputs"]}
+    assert by_id["in_sales"]["name"] == "sales"
+    assert by_id["in_customers"]["label"] == "customers"
+
+
+@pytest.mark.asyncio
+async def test_one_parent_step_with_two_ports_matches_each_target_handle(api, monkeypatch):
+    client, child_id = api
+
+    async def multi_port_infer(cls, nodes, edges, node_configs=None, session_id=None, db=None, workflow_dataset_id=None):
+        if any(n.get("id") == "split" for n in nodes):
+            p_left = NodePortSchema(port_id="left", columns=["a_col"], column_details=[NodeColumnInfo(name="a_col")])
+            p_right = NodePortSchema(port_id="right", columns=["b_col"], column_details=[NodeColumnInfo(name="b_col")])
+            return wf_router.WorkflowInferSchemaResponse(
+                success=True,
+                node_schemas={"split": NodeInferredSchema(
+                    node_id="split", recipe_id="dataset_split",
+                    columns=["a_col"], column_details=[NodeColumnInfo(name="a_col")],
+                    ports={"left": p_left, "right": p_right},
+                )},
+                errors=[],
+            )
+        return await orig_infer(nodes=nodes, edges=edges, node_configs=node_configs,
+                                session_id=session_id, db=db, workflow_dataset_id=workflow_dataset_id)
+
+    orig_infer = WorkflowSchemaInferencer.infer_schema
+    monkeypatch.setattr(WorkflowSchemaInferencer, "infer_schema", classmethod(multi_port_infer))
+
+    payload = {
+        "nodes": [
+            {"id": "split", "recipe_id": "dataset_split", "config": {}},
+            {"id": "aw", "recipe_id": "add_workflow", "config": {"workflow_id": child_id}},
+        ],
+        "edges": [
+            {"source": "split", "source_handle": "left", "target": "aw", "target_handle": "in_sales"},
+            {"source": "split", "source_handle": "right", "target": "aw", "target_handle": "in_customers"},
+        ],
+        "node_configs": {},
+        "add_workflow_node_id": "aw",
+    }
+    resp = await client.post("/api/v1/workflows/sub-workflow-schema", json=payload)
+    assert resp.status_code == 200, resp.text
+    by_input = {i["name"]: i for i in resp.json()["inputs"]}
+    assert [c["name"] for c in by_input["sales"]["columns"]] == ["a_col"]
+    assert [c["name"] for c in by_input["customers"]["columns"]] == ["b_col"]
+
+
+@pytest.mark.asyncio
+async def test_soft_deleted_sub_workflow_returns_404_in_schema(api):
+    client, child_id = api
+    del_resp = await client.delete(f"/api/v1/workflows/{child_id}")
+    assert del_resp.status_code in (200, 204), del_resp.text
+    resp = await client.post("/api/v1/workflows/sub-workflow-schema", json=_parent(child_id, []))
+    assert resp.status_code == 404
+
+
+def test_sub_execution_preview_uses_recent_cache_and_handles_empty_table(monkeypatch):
+    import asyncio
+    import pandas as pd
+    from types import SimpleNamespace
+
+    # Ensure no disk parquet lookup is needed when _RECENT_EXECUTION_RESULTS caches sub_exec_id
+    child_res = SimpleNamespace(
+        node_results=[SimpleNamespace(node_id="s1", status="SUCCESS"),
+                      SimpleNamespace(node_id="f_empty", status="SUCCESS")],
+        node_outputs={},
+        step_snapshots={
+            "s1": {"columns": ["id", "val"], "row_count": 1, "preview_rows": [{"id": 1, "val": "ok"}]},
+            "f_empty": {"columns": ["id", "val"], "row_count": 0, "preview_rows": []},
+        },
+    )
+    wf_router._cache_recent_execution_result("p1_sub_abc123def456", child_res)
+    df1 = asyncio.run(wf_router._get_execution_node_dataframe(db=None, execution_id="p1_sub_abc123def456", node_id="s1"))
+    assert df1 is not None and list(df1.columns) == ["id", "val"] and len(df1) == 1
+
+    df_empty = asyncio.run(wf_router._get_execution_node_dataframe(db=None, execution_id="p1_sub_abc123def456", node_id="f_empty"))
+    assert df_empty is not None and list(df_empty.columns) == ["id", "val"] and len(df_empty) == 0
