@@ -82,4 +82,6 @@ async def ingest_model_table(
         name=payload.name,
         description=payload.description,
         row_limit=payload.row_limit,
+        dimensions=payload.dimensions,
+        measures=payload.measures,
     )

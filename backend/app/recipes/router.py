@@ -23,6 +23,7 @@ async def list_recipes(
     enabled: Optional[bool] = Query(None, description="Only with include_coming_soon=true: true = only usable recipes, false = only upcoming ones"),
     include_coming_soon: bool = Query(False, description="true = also list recipes not implemented yet (enabled: false)"),
     include_inactive: bool = Query(False, description="true = also list recipes hidden in the workflow_recipes table (for admins)"),
+    role: Optional[str] = Query(None, description="Only recipes with this pipeline role: source, step, destination or canvas (e.g. role=source for a source picker)"),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -34,7 +35,10 @@ async def list_recipes(
     await refresh_inactive(db)   # a change made directly in the table shows on the next request
     if not include_coming_soon:
         enabled = True
-    return recipe_registry.list_all(category=category, enabled=enabled, include_inactive=include_inactive)
+    metas = recipe_registry.list_all(category=category, enabled=enabled, include_inactive=include_inactive)
+    if role:
+        metas = [m for m in metas if role.strip().lower() in m.roles]
+    return metas
 
 
 @router.get("/categories", response_model=List[str])

@@ -39,6 +39,11 @@ class RecipeMetadata(BaseModel):
     # Official recipe icon slug and static asset URL
     icon: Optional[str] = None
     icon_url: Optional[str] = None
+    # Where the recipe can sit in a pipeline: "source" (brings data in), "step" (works on data
+    # that flows in), "destination" (sends or writes data out), "canvas" (notes / layout only).
+    # Some have two, e.g. Google Sheets reads and writes: ["source", "destination"].
+    # Set by the registry (recipes/base/roles.py); the AI builder's source picker filters on it.
+    roles: List[str] = []
 
 class BaseRecipe(ABC):
     """

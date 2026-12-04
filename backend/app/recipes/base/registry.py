@@ -664,6 +664,8 @@ class RecipeRegistry:
         meta.subgroup = subgroup
         meta.is_active = recipe.recipe_id not in self._inactive
         meta.connector_id = self._connector_ids.get(recipe.recipe_id)
+        from backend.app.recipes.base.roles import recipe_roles
+        meta.roles = recipe_roles(meta)
         if not meta.icon:
             from backend.app.recipes.base.icons import resolve_recipe_icon
             meta.icon, meta.icon_url = resolve_recipe_icon(
@@ -723,7 +725,9 @@ class RecipeRegistry:
 
     def _planned_with_status(self, meta: RecipeMetadata) -> RecipeMetadata:
         # copy: PLANNED_RECIPES entries are shared and must not be changed
+        from backend.app.recipes.base.roles import recipe_roles
         return meta.model_copy(update={"is_active": meta.recipe_id not in self._inactive,
+                                       "roles": recipe_roles(meta),
                                        "connector_id": self._connector_ids.get(meta.recipe_id),
                                        "parameters_schema": BaseRecipe.add_description_field(meta.parameters_schema)})
 

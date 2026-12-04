@@ -41,6 +41,12 @@ class IngestModelTableRequest(BaseModel):
     row_limit: Optional[int] = Field(
         None, ge=1, le=1_000_000, description="Optional cap on rows pulled from the source table"
     )
+    dimensions: Optional[List[str]] = Field(
+        None, description="Dimension names to include. Empty: all of the model's dimensions."
+    )
+    measures: Optional[List[str]] = Field(
+        None, description="Measure names (or display names) to include. Empty: all of the model's measures."
+    )
 
 
 class IngestModelTableResponse(BaseModel):
