@@ -20,7 +20,20 @@ from backend.app.workflows.router import extract_workflow_id_from_context
 router = APIRouter(prefix="/recommend", tags=["AI Recommendation & Auto-Architect"], dependencies=[Depends(get_current_user)])
 
 
+class SourceSpec(BaseModel):
+    """One configured source node: anything with the 'source' role (Data Ingestion, a connector, a trigger)."""
+    node_id: Optional[str] = Field(None, description="The source node's id on the canvas (kept in the result)")
+    recipe_id: str = Field(..., description="e.g. csv_loader, postgresql_connector, telegram_trigger")
+    label: Optional[str] = Field(None, description="Display name")
+    config: Dict[str, Any] = Field(default_factory=dict, description="The node's settings as configured. "
+                                   "For a model: {'model_source': {'environment_id', 'model_id', 'dimensions', 'measures'}} "
+                                   "or the dataset_id the Models tab created.")
+    position: Optional[Dict[str, Any]] = Field(None, description="Canvas position to keep")
+
+
 class RecommendationRequest(BaseModel):
+    mode: Optional[str] = Field(None, description="'build' (default). 'configure_node' and 'extend_from_node' are planned (phase 2).")
+    sources: Optional[List[SourceSpec]] = Field(None, description="One or more configured sources. The pipeline is built onto them.")
     dataset_id: Optional[str] = Field(None, description="Optional ID of an uploaded dataset")
     workflow_id: Optional[str] = Field(None, description="Optional ID of active workbook to preserve")
     workflow_name: Optional[str] = Field(None, description="Optional name of active workbook to preserve")
@@ -48,6 +61,26 @@ async def recommend_pipeline(
     determines optimal task type, ranks ML models, and returns a ready-to-render
     visual DAG (nodes, edges, layout, parameters) with architectural explanation.
     """
+    # Recommend AI v2: build onto the user's sources. Old requests (dataset_id / dataframe_records
+    # + query) are mapped to one source and use the same builder.
+    sources = [s.model_dump() for s in (payload.sources or [])]
+    if not sources and payload.dataset_id:
+        sources = [{"node_id": "node_csv", "recipe_id": "csv_loader", "config": {"dataset_id": payload.dataset_id}}]
+    elif not sources and payload.dataframe_records:
+        sources = [{"node_id": "node_data", "recipe_id": "manual_data_entry", "config": {"data": payload.dataframe_records}}]
+    legacy_request = not payload.sources and not payload.mode
+    if payload.sources or payload.mode or (sources and payload.query):
+        import asyncio
+        from backend.app.recommendation.workflow_builder import build_pipeline
+        hints = {"target_column": payload.target_column, "time_column": payload.time_column, "task_type": payload.task_type}
+        built = await asyncio.to_thread(build_pipeline, payload.query or "", sources, payload.mode or "build", hints)
+        if not (legacy_request and built.get("status") == "llm_unavailable"):
+            return await _with_workbook_identity(built, payload, request, db)
+        # No AI provider answered: an old-style request still gets the previous recommendation.
+    elif payload.query and not sources:
+        return {"status": "needs_source", "recommendation_source": "workflow_builder",
+                "message": "Pick at least one source (Data Ingestion, a connector or a trigger)."}
+
     df = None
     dataset_name = "Sample Dataset"
 
@@ -106,6 +139,11 @@ async def recommend_pipeline(
                     dag["node_configs"][n["id"]]["config"]["dataset_id"] = payload.dataset_id
                     dag["node_configs"][n["id"]]["label"] = f"📄 {dataset_name[:18]}"
 
+    return await _with_workbook_identity(recommendation, payload, request, db)
+
+
+async def _with_workbook_identity(recommendation: Dict[str, Any], payload: "RecommendationRequest",
+                                  request: Request, db: AsyncSession) -> Dict[str, Any]:
     # Preserve active workbook identity so canvas/frontend does not rename or create a separate workbook
     active_wf_id = extract_workflow_id_from_context(request, payload.workflow_id)
     active_wf_name = payload.workflow_name
