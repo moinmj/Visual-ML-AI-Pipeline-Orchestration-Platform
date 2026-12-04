@@ -146,3 +146,34 @@ def test_no_preferred_domains_is_one_open_search(monkeypatch):
     with patch("httpx.post", return_value=_resp(blog)) as post, patch(LLM, return_value=_llm("s")):
         web.WebBrowsingAgentRecipe().execute({"query": "Groq pricing"}, {})
     assert post.call_count == 1 and "include_domains" not in post.call_args.kwargs["json"]
+
+
+def test_excluded_domains_post_filtered(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "k")
+    mixed = {"results": [
+        {"url": "https://www.youtube.com/watch?v=123", "title": "YT", "content": "video"},
+        {"url": "https://www.reddit.com/r/mfg/1", "title": "Reddit", "content": "thread"},
+        {"url": "https://blog.example/listicle", "title": "Top 10", "content": "listicle"},
+    ]}
+    with patch("httpx.post", return_value=_resp(mixed)), patch(LLM, return_value=_llm("s")):
+        res = web.WebBrowsingAgentRecipe().execute({"query": "best tools"}, {"excluded_domains": "youtube.com, reddit.com"})
+    visited = [s["url"] for s in json.loads(res["dataframe"]["sources_visited"].iloc[0])]
+    assert visited == ["https://blog.example/listicle"]
+
+
+def test_llm_agent_retries_non_json_when_json_requested():
+    import pandas as pd
+    from backend.app.recipes.agents.llm_agent import LlmAgentRecipe
+    prose = _llm("**Top Platforms**\n- Tool A\n- Tool B")
+    valid = _llm('{"angle": "top tools", "listicle_count": "2"}')
+    with patch("backend.app.recipes.agents.llm_client.call_llm_complete", side_effect=[prose, valid]) as m:
+        res = LlmAgentRecipe().execute(
+            {"dataframe": pd.DataFrame([{"research_summary": "## Summary\nTool A and Tool B"}])},
+            {
+                "task_column": "research_summary",
+                "system_prompt": "Return ONLY a valid JSON object with keys angle and listicle_count.",
+            },
+            {},
+        )
+    assert m.call_count == 2
+    assert json.loads(res["dataframe"]["agent_final_answer"].iloc[0])["listicle_count"] == "2"

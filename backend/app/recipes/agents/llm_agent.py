@@ -353,6 +353,29 @@ class LlmAgentRecipe(BaseRecipe):
                 temperature=0.2,
                 max_tokens=max_tokens,
             )
+            if (
+                json_requested
+                and not routing_instr
+                and not llm_res.get("truncated")
+                and llm_res.get("content")
+                and ar.parse_json_object(llm_res.get("content")) is None
+            ):
+                bad_json = ar.json_error(llm_res.get("content")) or "reply was not a JSON object"
+                retry = call_llm_complete(
+                    system_prompt=system_prompt,
+                    user_prompt=(
+                        f"{user_prompt}\n\n"
+                        f"Your previous reply was not valid JSON ({bad_json}). "
+                        "Reply again with ONLY one complete, valid JSON object matching the requested keys "
+                        "(no markdown headings, no tables, no prose)."
+                    ),
+                    provider=llm_provider,
+                    model=llm_model,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                )
+                if retry.get("content") and ar.parse_json_object(retry.get("content")) is not None:
+                    llm_res = retry
             truncated_flags.append(bool(llm_res.get("truncated")))
 
             if llm_res.get("content"):

@@ -79,9 +79,25 @@ def _tavily_search(query: str, api_key: str, max_results: int = 5, depth: str = 
     data = resp.json() if resp.content else {}
     results = [
         {"url": str(r.get("url") or ""), "title": str(r.get("title") or ""), "content": str(r.get("content") or "")}
-        for r in (data.get("results") or []) if isinstance(r, dict) and r.get("url")
+        for r in (data.get("results") or [])
+        if isinstance(r, dict) and r.get("url") and not _is_excluded_url(str(r.get("url") or ""), exclude_domains)
     ]
     return {"ok": True, "results": results, "answer": str(data.get("answer") or ""), "error": ""}
+
+
+def _is_excluded_url(url: str, excluded_domains: Optional[List[str]]) -> bool:
+    """True if url's hostname matches or is a subdomain of any domain in excluded_domains."""
+    if not excluded_domains:
+        return False
+    from urllib.parse import urlparse
+    host = (urlparse(str(url)).hostname or "").lower().strip(".")
+    if not host:
+        return False
+    for dom in excluded_domains:
+        d = dom.lower().strip(".")
+        if d and (host == d or host.endswith("." + d)):
+            return True
+    return False
 
 
 def parse_domains(value: Any) -> List[str]:
