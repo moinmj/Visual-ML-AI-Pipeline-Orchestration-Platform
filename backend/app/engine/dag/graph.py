@@ -72,6 +72,8 @@ class WorkflowGraph(BaseModel):
     nodes: List[WorkflowNode]
     edges: List[WorkflowEdge]
     node_configs: Optional[Dict[str, Any]] = None
+    parent_execution_id: Optional[str] = None
+    parent_connections: Optional[List[Dict[str, Any]]] = None
 
     @model_validator(mode="before")
     @classmethod
