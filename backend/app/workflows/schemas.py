@@ -267,11 +267,33 @@ class WorkflowInferSchemaResponse(BaseModel):
     errors: List[str] = Field(default_factory=list)
 
 
+class SubWorkflowParentConnection(BaseModel):
+    """One wire connecting a parent step into a sub-workflow's Workflow Inputs step."""
+    source_node_id: str = Field(..., description="Parent workflow node ID supplying the table")
+    target_handle: Optional[str] = Field(None, description="Inner workflow_start node ID receiving the table")
+    source_handle: Optional[str] = Field(None, description="Optional parent output port ID")
+    execution_id: Optional[str] = Field(
+        None, description="Optional per-connection execution ID; falls back to top-level execution_id"
+    )
+
+
 class SubWorkflowSchemaRequest(WorkflowInferSchemaRequest):
-    """The parent canvas (as sent to /infer-schema) and the Add Workflow step whose sub-workflow is opened."""
-    add_workflow_node_id: str = Field(..., description="Id of the Add Workflow step on the parent canvas")
-    sub_workflow_id: Optional[str] = Field(None, description="Sub-workflow to use; default: the step's workflow_id")
+    """
+    Sub-workflow schema request supporting both:
+    - execution-backed parent connections: workflow_id (sub-workflow ID), execution_id, connections,
+      plus optional sub_workflow_graph for unsaved inner edits;
+    - legacy parent canvas payload: nodes, edges, node_configs, and add_workflow_node_id.
+    """
+    add_workflow_node_id: Optional[str] = Field(None, description="Id of the Add Workflow step on the parent canvas")
+    sub_workflow_id: Optional[str] = Field(None, description="Sub-workflow to use; default: workflow_id or step's workflow_id")
     version: Optional[Any] = Field(None, description="'latest' or a version number; default: the step's workflow_version")
+    execution_id: Optional[str] = Field(None, description="Parent execution ID containing cached outputs for connections")
+    connections: Optional[List[SubWorkflowParentConnection]] = Field(
+        None, description="Port connections from parent execution nodes into inner workflow_start nodes"
+    )
+    sub_workflow_graph: Optional[Dict[str, Any]] = Field(
+        None, description="Optional unsaved sub-workflow graph {nodes, edges, node_configs}"
+    )
 
 
 class SubWorkflowInputColumns(BaseModel):

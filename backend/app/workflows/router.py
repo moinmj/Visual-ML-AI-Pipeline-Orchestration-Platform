@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Body, Query, Response, Request, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.concurrency import run_in_threadpool
 import asyncio
 import time
@@ -3021,6 +3021,12 @@ async def execute_workflow(
     tid = get_current_tenant_id()
     restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
     run_fp = _run_fingerprint(workflow)
+    hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
+    if hydrate_errors:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="; ".join(hydrate_errors),
+        )
     await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
     await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
@@ -3287,6 +3293,14 @@ async def submit_async_workflow(
         _require_resumable(resume_from)
         restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
         run_fp = _run_fingerprint(workflow)
+        hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
+        if hydrate_errors:
+            if reserved_here:
+                job_manager.release_reservation(execution_id)
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "; ".join(hydrate_errors), "errors": hydrate_errors},
+            )
         await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_sub_workflows(
@@ -3893,6 +3907,154 @@ def _columns_of(schema: Any, port: Optional[str]) -> List[NodeColumnInfo]:
     return list(src.column_details) or [NodeColumnInfo(name=c) for c in src.columns]
 
 
+def _column_infos_from_dataframe(df: pd.DataFrame) -> List[NodeColumnInfo]:
+    """Build NodeColumnInfo items with semantic types from a cached execution DataFrame."""
+    out: List[NodeColumnInfo] = []
+    for col in df.columns:
+        dtype = df[col].dtype
+        raw = str(dtype)
+        if pd.api.types.is_bool_dtype(dtype):
+            ctype = "boolean"
+        elif pd.api.types.is_numeric_dtype(dtype):
+            ctype = "numeric"
+        elif pd.api.types.is_datetime64_any_dtype(dtype):
+            ctype = "datetime"
+        else:
+            ctype = "string"
+        out.append(NodeColumnInfo(name=str(col), type=ctype, raw_dtype=raw))
+    return out
+
+
+def _extract_port_df(outputs: Any, port: Optional[str]) -> Optional[pd.DataFrame]:
+    if not isinstance(outputs, dict) or not port:
+        return None
+    val = outputs.get(str(port).strip())
+    return val if isinstance(val, pd.DataFrame) else None
+
+
+async def _resolve_parent_execution_node_df(
+    db: Optional[AsyncSession],
+    execution_id: Optional[str],
+    node_id: Optional[str],
+    source_handle: Optional[str] = None,
+) -> Optional[pd.DataFrame]:
+    """Look up a parent node's cached output DataFrame from the same store used by /{execution_id}/nodes/{node_id}/data."""
+    exec_id = str(execution_id or "").strip()
+    src_id = str(node_id or "").strip()
+    if not exec_id or not src_id:
+        return None
+    port = str(source_handle or "").strip()
+    if port and port.lower() not in ("output", "dataframe", "default"):
+        recent = _RECENT_EXECUTION_RESULTS.get(exec_id)
+        if recent:
+            outs = getattr(recent, "node_outputs", {}) if not isinstance(recent, dict) else recent.get("node_outputs", {})
+            df_port = _extract_port_df((outs or {}).get(src_id), port)
+            if df_port is not None:
+                return df_port
+        job = job_manager.get_job(exec_id)
+        if job:
+            res = job.get("results") or job.get("result")
+            if res:
+                outs = getattr(res, "node_outputs", {}) if not isinstance(res, dict) else res.get("node_outputs", {})
+                df_port = _extract_port_df((outs or {}).get(src_id), port)
+                if df_port is not None:
+                    return df_port
+        try:
+            from backend.app.engine.execution.step_executor import NodeStepExecutor
+            sess_outs = NodeStepExecutor.load_node_output(session_id=exec_id, node_id=src_id)
+            df_port = _extract_port_df(sess_outs, port)
+            if df_port is not None:
+                return df_port
+        except Exception:
+            pass
+    return await _get_execution_node_dataframe(db=db, execution_id=exec_id, node_id=src_id)
+
+
+async def _resolve_parent_connections_data(
+    db: Optional[AsyncSession],
+    start_nodes: List[Any],
+    connections: Optional[List[Dict[str, Any]]],
+    default_execution_id: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """
+    Validate parent->sub-workflow connections and load each connected source node's persisted DataFrame.
+    Returns (bound_by_start_node_id, errors).
+    """
+    start_ids = [
+        str((n.get("id") if isinstance(n, dict) else getattr(n, "id", "")) or "").strip()
+        for n in start_nodes
+    ]
+    start_set = {nid for nid in start_ids if nid}
+    bound: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+
+    for conn in connections or []:
+        if not isinstance(conn, dict):
+            continue
+        src_id = str(conn.get("source_node_id") or conn.get("source") or "").strip()
+        th = str(conn.get("target_handle") or conn.get("targetHandle") or "").strip()
+        sh = str(conn.get("source_handle") or conn.get("sourceHandle") or "").strip() or None
+        conn_exec_id = str(conn.get("execution_id") or default_execution_id or "").strip()
+
+        target_id = th
+        if not target_id:
+            if len(start_ids) == 1:
+                target_id = start_ids[0]
+            else:
+                errors.append(f"Target handle '{th}' does not match any workflow_start node in the sub-workflow.")
+                continue
+        elif target_id not in start_set:
+            errors.append(f"Target handle '{th}' does not match any workflow_start node in the sub-workflow.")
+            continue
+
+        if not src_id:
+            errors.append("Parent connection is missing 'source_node_id'.")
+            continue
+
+        df = await _resolve_parent_execution_node_df(db=db, execution_id=conn_exec_id, node_id=src_id, source_handle=sh)
+        if df is None:
+            errors.append(f"Source node '{src_id}' has not been executed yet.")
+            continue
+
+        if target_id in bound and bound[target_id]["source_node_id"] != src_id:
+            errors.append(
+                f"Target handle '{target_id}' has multiple connections ('{bound[target_id]['source_node_id']}' and '{src_id}')."
+            )
+            continue
+
+        bound[target_id] = {"source_node_id": src_id, "df": df, "execution_id": conn_exec_id}
+
+    return bound, errors
+
+
+async def hydrate_sub_workflow_inputs_from_parent(
+    workflow: WorkflowGraph,
+    db: Optional[AsyncSession],
+) -> List[str]:
+    """Hydrate inner workflow_start nodes from persisted parent execution outputs before executing a sub-workflow."""
+    conns = getattr(workflow, "parent_connections", None)
+    if not conns:
+        return []
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS, _recipe_of
+    start_nodes = [n for n in workflow.nodes if _recipe_of(n) in START_ANCHOR_IDS]
+    bound, errors = await _resolve_parent_connections_data(
+        db=db,
+        start_nodes=start_nodes,
+        connections=conns,
+        default_execution_id=getattr(workflow, "parent_execution_id", None),
+    )
+    if errors:
+        return errors
+    for node in workflow.nodes:
+        nid = str(getattr(node, "id", "") or "")
+        if nid in bound:
+            cfg = dict(node.config or {})
+            cfg["dataframe"] = bound[nid]["df"].copy()
+            cfg["__hydrated_from_parent"] = True
+            node.config = cfg
+    return []
+
+
 @router.post(
     "/sub-workflow-schema",
     response_model=SubWorkflowSchemaResponse,
@@ -3900,11 +4062,12 @@ def _columns_of(schema: Any, port: Optional[str]) -> List[NodeColumnInfo]:
 )
 async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: AsyncSession = Depends(get_db)):
     """
-    Columns of every step inside a sub-workflow opened from a parent's Add Workflow step, before anything
-    runs: each Workflow Inputs step gets the columns of the parent step wired to it (by the wire's
-    target_handle, else 'input_mapping'), and the steps after it are worked out from those.
-    Send the parent canvas as for /infer-schema plus add_workflow_node_id. Nothing is saved: the
-    sub-workflow keeps its own settings, so it can be used in any other parent.
+    Columns of every step inside a sub-workflow opened from a parent's Add Workflow step.
+    Supports both:
+    - execution-backed parent connections: workflow_id (sub-workflow ID), execution_id, connections
+      [{source_node_id, target_handle, execution_id?}], plus optional sub_workflow_graph;
+    - legacy parent canvas payload: nodes, edges, node_configs, and add_workflow_node_id.
+    Nothing is saved: the sub-workflow keeps its own settings.
     """
     from backend.app.workflows.schema_inference import WorkflowSchemaInferencer
     from backend.app.workflows.sub_workflows import (
@@ -3914,6 +4077,87 @@ async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: Async
     nodes = payload.nodes or []
     edges = payload.edges or []
     node_configs = payload.node_configs or {}
+
+    use_connections_mode = (
+        payload.connections is not None
+        or (not nodes and bool(payload.sub_workflow_id or payload.workflow_id or payload.sub_workflow_graph))
+    )
+
+    if use_connections_mode:
+        sub_id = str(payload.sub_workflow_id or payload.workflow_id or "").strip()
+        try:
+            pinned = parse_version(payload.version)
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+        sub = None
+        source: Any = None
+        if sub_id:
+            sub = (await db.execute(select(Workflow).where(
+                Workflow.id == sub_id, Workflow.is_active.is_(True), Workflow.deleted_at.is_(None)))).scalar_one_or_none()
+            source = sub
+            if pinned is not None and sub is not None:
+                source = (await db.execute(select(WorkflowVersion).where(
+                    WorkflowVersion.workflow_id == sub_id, WorkflowVersion.version_number == pinned))).scalar_one_or_none()
+                if source is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                        detail=f"Version {pinned} of sub-workflow '{sub_id}' not found.")
+
+        raw_override = payload.sub_workflow_graph if isinstance(payload.sub_workflow_graph, dict) else None
+        if raw_override is not None:
+            raw_child_nodes = [n for n in (raw_override.get("nodes") or []) if isinstance(n, dict)]
+            child_edges = [e for e in (raw_override.get("edges") or []) if isinstance(e, dict)]
+            child_saved = raw_override.get("node_configs") if isinstance(raw_override.get("node_configs"), dict) else {}
+            wf_ds_id = raw_override.get("dataset_id") or (sub.dataset_id if sub is not None else None)
+        else:
+            if not sub_id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="Sub-workflow ID ('workflow_id') or 'sub_workflow_graph' is required.")
+            if sub is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sub-workflow '{sub_id}' not found.")
+            raw_child_nodes = [n for n in (source.nodes or []) if isinstance(n, dict)]
+            child_edges = list(source.edges or [])
+            child_saved = source.node_configs or {}
+            wf_ds_id = sub.dataset_id
+
+        child_nodes = [
+            {**n, "recipe_id": n.get("recipe_id") or _recipe_of(n)}
+            for n in raw_child_nodes
+        ]
+        child_cfgs = {str(n.get("id")): _effective_config(n, child_saved.get(str(n.get("id")))) for n in child_nodes}
+        starts = [n for n in child_nodes if _recipe_of(n) in START_ANCHOR_IDS]
+        specs = input_specs([{**n, "config": child_cfgs[str(n.get("id"))]} for n in starts])
+
+        conn_dicts = [c.model_dump() for c in (payload.connections or [])]
+        bound, problems = await _resolve_parent_connections_data(
+            db=db,
+            start_nodes=starts,
+            connections=conn_dicts,
+            default_execution_id=payload.execution_id,
+        )
+
+        inputs: List[SubWorkflowInputColumns] = []
+        for s in specs:
+            nid = s["node_id"]
+            info = bound.get(nid)
+            src = info["source_node_id"] if info else None
+            cols = _column_infos_from_dataframe(info["df"]) if info else []
+            inputs.append(SubWorkflowInputColumns(node_id=nid, name=s["name"], from_step=src, columns=cols))
+            if cols:
+                child_cfgs[nid] = {**child_cfgs[nid], "parent_columns": [c.model_dump() for c in cols]}
+
+        child = await WorkflowSchemaInferencer.infer_schema(
+            nodes=child_nodes, edges=child_edges, node_configs=child_cfgs,
+            session_id=payload.session_id, db=db, workflow_dataset_id=wf_ds_id)
+        all_errors = problems + list(child.errors)
+        return SubWorkflowSchemaResponse(
+            success=not all_errors, node_schemas=child.node_schemas,
+            errors=all_errors, sub_workflow_id=sub_id or "unsaved",
+            version=pinned if pinned is not None else "latest", inputs=inputs)
+
+    if not payload.add_workflow_node_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="'add_workflow_node_id' is required when sending a parent canvas.")
     add_id = str(payload.add_workflow_node_id)
     add_node = next((n for n in nodes if str(n.get("id")) == add_id), None)
     if add_node is None:
