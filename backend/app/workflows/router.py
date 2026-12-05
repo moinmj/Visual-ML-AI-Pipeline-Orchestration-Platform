@@ -85,6 +85,7 @@ from backend.app.core.tenant_context import (
     get_current_tenant_id,
     tenant_cache_dir,
     set_current_tenant_id,
+    set_current_user_id,
     set_current_workflow_id,
     set_current_execution_id,
     get_current_session_id,
@@ -99,10 +100,17 @@ from backend.app.workflows.endpoint_router import endpoint_router  # noqa: F401
 # (infrastructure/database/tenant_guard.py). Another tenant's workflow therefore
 # behaves exactly like a non-existent one (404). Jobs, live models and temp
 # caches are separated per tenant as well.
+async def _bind_tenant_context(user: TokenData = Depends(get_current_user)) -> TokenData:
+    """Keep ContextVar tenant/user aligned with the resolved caller (including test overrides)."""
+    set_current_tenant_id(getattr(user, "tenant_id", None))
+    set_current_user_id(getattr(user, "sub", None))
+    return user
+
+
 router = APIRouter(
     prefix="/workflows",
     tags=["Workflows & DAG Execution"],
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(_bind_tenant_context)],
 )
 
 # WebSocket routes live on their own router: the HTTP login dependency above (HTTPBearer) cannot run
@@ -2936,18 +2944,55 @@ async def _persist_execution(
 _PERSIST_TASKS: set = set()
 
 _RECENT_EXECUTION_RESULTS: Dict[str, Any] = {}
+_RECENT_EXECUTION_TENANTS: Dict[str, Optional[int]] = {}
 _MAX_RECENT_RESULTS = 100
+_TENANT_UNSET = object()
 
 
-def _cache_recent_execution_result(execution_id: str, result: Any) -> None:
+def _normalize_tenant_id(tid: Any) -> Optional[int]:
+    if tid is None:
+        return None
+    try:
+        return int(tid)
+    except (ValueError, TypeError):
+        return None
+
+
+def _cache_recent_execution_result(execution_id: str, result: Any, tenant_id: Any = _TENANT_UNSET) -> None:
     try:
         if execution_id and result:
+            owner_tid = _normalize_tenant_id(get_current_tenant_id() if tenant_id is _TENANT_UNSET else tenant_id)
+            if execution_id in _RECENT_EXECUTION_TENANTS and _RECENT_EXECUTION_TENANTS[execution_id] != owner_tid:
+                logger.warning(f"Refusing to overwrite recent execution cache '{execution_id}' of another tenant")
+                return
             _RECENT_EXECUTION_RESULTS[execution_id] = result
+            _RECENT_EXECUTION_TENANTS[execution_id] = owner_tid
             if len(_RECENT_EXECUTION_RESULTS) > _MAX_RECENT_RESULTS:
                 oldest = next(iter(_RECENT_EXECUTION_RESULTS))
                 _RECENT_EXECUTION_RESULTS.pop(oldest, None)
+                _RECENT_EXECUTION_TENANTS.pop(oldest, None)
     except Exception:
         pass
+
+
+def _get_recent_execution_result(execution_id: str) -> Any:
+    """Return cached execution result only when it belongs to the current tenant."""
+    if not execution_id:
+        return None
+    cur_tid = _normalize_tenant_id(get_current_tenant_id())
+    if execution_id in _RECENT_EXECUTION_TENANTS:
+        if _RECENT_EXECUTION_TENANTS[execution_id] != cur_tid:
+            return None
+        return _RECENT_EXECUTION_RESULTS.get(execution_id)
+    res = _RECENT_EXECUTION_RESULTS.get(execution_id)
+    if res is None:
+        return None
+    owner_tid = _normalize_tenant_id(
+        getattr(res, "tenant_id", None) if not isinstance(res, dict) else res.get("tenant_id")
+    )
+    if owner_tid != cur_tid:
+        return None
+    return res
 
 
 def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
@@ -2959,6 +3004,7 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
     """
     from backend.app.infrastructure.database.session import AsyncSessionLocal
     future = job_manager.job_futures.get(job_id)
+    owner_tid = get_current_tenant_id()
 
     async def _finalize():
         saved = False
@@ -2968,7 +3014,7 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
             job = job_manager.get_job(job_id)
             result = job.get("result") if job else None
             if result is not None:
-                _cache_recent_execution_result(job_id, result)
+                _cache_recent_execution_result(job_id, result, tenant_id=owner_tid)
                 async with AsyncSessionLocal() as session:
                     saved = await _persist_execution(session, workflow, result, target_id, run_fingerprint)
         except Exception as e:
@@ -3567,7 +3613,7 @@ async def _get_execution_node_dataframe(
     snapshot_fallback: Optional[pd.DataFrame] = None
 
     # 0. Early failure check: if node failed in this execution, never return stale/fallback data
-    recent_res = _RECENT_EXECUTION_RESULTS.get(execution_id)
+    recent_res = _get_recent_execution_result(execution_id)
     if recent_res:
         n_res = getattr(recent_res, "node_results", []) if not isinstance(recent_res, dict) else recent_res.get("node_results", [])
         for nr in n_res:
@@ -3605,17 +3651,19 @@ async def _get_execution_node_dataframe(
             if snapshot_fallback is None:
                 snapshot_fallback = _extract_from_snapshots(snaps)
 
-    # 3. Parquet files on disk (check active tenant folder, cross-tenant fallbacks, and test_sessions)
+    # 3. Parquet files on disk (active tenant folder; legacy root fallbacks only when un-tenanted)
+    t_dir = tenant_cache_dir()
     candidates = [
-        f"{tenant_cache_dir()}/executions/{execution_id}/{node_id}.parquet",
-        f"t_none/executions/{execution_id}/{node_id}.parquet",
-        f"executions/{execution_id}/{node_id}.parquet",
-        f"{tenant_cache_dir()}/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
-        f"t_none/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
-        f"{tenant_cache_dir()}/test_sessions/{execution_id}/node_{node_id}_df.parquet",
-        f"t_none/test_sessions/{execution_id}/node_{node_id}_df.parquet",
-        f"test_sessions/{execution_id}/node_{node_id}_df.parquet",
+        f"{t_dir}/executions/{execution_id}/{node_id}.parquet",
+        f"{t_dir}/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
+        f"{t_dir}/test_sessions/{execution_id}/node_{node_id}_df.parquet",
     ]
+    if get_current_tenant_id() is None:
+        candidates.extend([
+            f"executions/{execution_id}/{node_id}.parquet",
+            f"executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
+            f"test_sessions/{execution_id}/node_{node_id}_df.parquet",
+        ])
     for p_rel in candidates:
         p_abs = storage_manager.get_absolute_path(p_rel)
         if p_abs.exists():
@@ -3945,7 +3993,7 @@ async def _resolve_parent_execution_node_df(
         return None
     port = str(source_handle or "").strip()
     if port and port.lower() not in ("output", "dataframe", "default"):
-        recent = _RECENT_EXECUTION_RESULTS.get(exec_id)
+        recent = _get_recent_execution_result(exec_id)
         if recent:
             outs = getattr(recent, "node_outputs", {}) if not isinstance(recent, dict) else recent.get("node_outputs", {})
             df_port = _extract_port_df((outs or {}).get(src_id), port)
@@ -4338,7 +4386,7 @@ async def get_test_step_table_preview(
             detail=f"Node '{node_id}' execution failed: {err_msg}."
         )
 
-    rec_res = _RECENT_EXECUTION_RESULTS.get(session_id)
+    rec_res = _get_recent_execution_result(session_id)
     if rec_res:
         node_results = getattr(rec_res, "node_results", []) if not isinstance(rec_res, dict) else rec_res.get("node_results", [])
         for nr in node_results:
@@ -4392,12 +4440,17 @@ async def get_test_step_table_preview(
             if art_file.exists():
                 df = pd.read_parquet(art_file)
             else:
-                for subpath in [
-                    f"{tenant_cache_dir()}/executions/{session_id}/{node_id}.parquet",
-                    f"executions/{session_id}/{node_id}.parquet",
-                    f"{tenant_cache_dir()}/executions/{session_id}/node_{node_id}.parquet",
-                    f"executions/{session_id}/node_{node_id}.parquet",
-                ]:
+                t_dir = tenant_cache_dir()
+                subpaths = [
+                    f"{t_dir}/executions/{session_id}/{node_id}.parquet",
+                    f"{t_dir}/executions/{session_id}/node_{node_id}.parquet",
+                ]
+                if get_current_tenant_id() is None:
+                    subpaths.extend([
+                        f"executions/{session_id}/{node_id}.parquet",
+                        f"executions/{session_id}/node_{node_id}.parquet",
+                    ])
+                for subpath in subpaths:
                     p_abs = storage_manager.get_absolute_path(subpath)
                     if p_abs.exists():
                         df = pd.read_parquet(p_abs)
