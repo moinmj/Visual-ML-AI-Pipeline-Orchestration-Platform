@@ -149,6 +149,7 @@ _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
     "stripe_connector": ("Apps & Integrations", "CRM / Support / Business"),
     "shopify_connector": ("Apps & Integrations", "CRM / Support / Business"),
     "google_ads_connector": ("Apps & Integrations", "CRM / Support / Business"),
+    "dataforseo_connector": ("Apps & Integrations", "Market & Reference Data"),
     "meta_ads_connector": ("Apps & Integrations", "CRM / Support / Business"),
     "jira_connector": ("Apps & Integrations", "Project & Dev Tools"),
     "linear_connector": ("Apps & Integrations", "Project & Dev Tools"),
