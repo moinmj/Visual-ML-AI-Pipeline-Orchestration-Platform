@@ -2,7 +2,8 @@
 build_pipeline(): the six builder stages (design doc, "Builder stages").
 
   1 gather context   sources ready? columns + masked summaries, secrets stripped
-  2 understand       pattern, capabilities, ML hints (LLM, keyword fallback)
+  2 understand       pattern, capabilities, ML hints (LLM, keyword fallback); unclear requests
+                     or ones the data cannot settle get questions back (needs_clarification)
   3 candidates       the recipes this request may use, within the token budget
   4 plan             the LLM fills the pattern's skeleton
   5 check / repair   deterministic checks; errors go back to the LLM, at most 2 retries
@@ -14,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.app.core.logging import logger
 from backend.app.recommendation.workflow_builder import catalog as cat
-from backend.app.recommendation.workflow_builder import planner
+from backend.app.recommendation.workflow_builder import clarify, planner
 from backend.app.recommendation.workflow_builder.checker import check_plan
 from backend.app.recommendation.workflow_builder.context import check_source, read_source
 from backend.app.recommendation.workflow_builder.layout import finish_edges, layout
@@ -43,7 +44,8 @@ def _normalize_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build",
-                   hints: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   hints: Optional[Dict[str, Any]] = None,
+                   answers: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     mode = (mode or "build").strip()
     if mode not in MODES:
         return _status("error", message=f"Unknown mode '{mode}'. Use one of {list(MODES)}.")
@@ -71,12 +73,23 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
     if problems:
         return _status("needs_source_config", missing_fields=problems,
                        message="Some sources are not fully configured.")
+    answers = clarify.clean_answers(answers)
+    if not answers:
+        questions = clarify.precheck(query)
+        if questions:   # nothing to build from: ask before spending any LLM call
+            return _status("needs_clarification", questions=questions,
+                           message="Tell me a bit more about what the pipeline should do.")
+    query, hints = clarify.apply_answers(str(query), answers, dict(hints or {}))
 
     # ── 2. understand ──
     intent = planner.understand_request(query, infos)
     for k in ("target_column", "task_type", "time_column"):
         if (hints or {}).get(k):
             intent[k] = hints[k]
+    questions = clarify.gate(intent, infos, answers, query)
+    if questions:
+        return _status("needs_clarification", questions=questions, pattern=intent.get("pattern"),
+                       message="A few details decide how this pipeline is built.")
 
     # ── 3. candidates ──
     metas = cat.select_recipes(intent.get("pattern", "transform"), query, intent.get("capabilities") or [], len(sources))
@@ -140,18 +153,24 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
     nodes.extend(checked.nodes)
     layout(nodes, checked.edges, source_ids)
     edges = finish_edges(nodes, checked.edges)
+    steps = clarify.setup_steps(nodes, checked.needs_setup, source_ids)
+    explanation = str(plan.get("explanation") or "").strip()[:1200]
+    extra = clarify.before_you_run(steps, unsupported)
+    if extra:
+        explanation = f"{explanation}\n\n{extra}" if explanation else extra
     node_configs = {n["id"]: {"recipe_id": n["recipe_id"], "label": n["label"], "config": n["config"],
                               "explanation": n.get("explanation", "")} for n in nodes}
     logger.info(f"Workflow builder: {status}, {len(nodes)} nodes, pattern={intent.get('pattern')}, repairs={repairs}")
     return _status(
         status,
         mode="build",
-        explanation=str(plan.get("explanation") or "")[:1200],
+        explanation=explanation,
         task_type=plan.get("task_type") or intent.get("task_type"),
         target_column=plan.get("target_column") or intent.get("target_column"),
         pattern=intent.get("pattern"),
         recommended_dag={"nodes": nodes, "edges": edges, "node_configs": node_configs},
         needs_setup=checked.needs_setup,
+        setup_steps=steps,
         unsupported=unsupported,
         merges=merges,
         warnings=warnings,

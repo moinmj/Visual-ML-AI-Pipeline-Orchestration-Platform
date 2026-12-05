@@ -43,6 +43,8 @@ class RecommendationRequest(BaseModel):
     task_type: Optional[str] = Field(None, description="Optional forced task: 'classification', 'regression', 'time_series_forecasting', 'anomaly_detection'")
     preset: Optional[str] = Field("balanced", description="Optimization preset: 'balanced', 'speed', 'accuracy', 'explainability'")
     dataframe_records: Optional[List[Dict[str, Any]]] = Field(None, description="Optional inline list of records to profile")
+    answers: Optional[List[Dict[str, Any]]] = Field(None, description="Answers to a needs_clarification reply: "
+                                                    "[{'question', 'answer', 'field'}] (echo each question's 'field').")
 
 
 class AutoWireRequest(BaseModel):
@@ -64,8 +66,11 @@ async def recommend_pipeline(
     # Recommend AI v2: build onto the user's sources. Old requests (dataset_id / dataframe_records
     # + query) are mapped to one source and use the same builder.
     sources = [s.model_dump() for s in (payload.sources or [])]
-    if not sources and payload.dataset_id:
-        sources = [{"node_id": "node_csv", "recipe_id": "csv_loader", "config": {"dataset_id": payload.dataset_id}}]
+    # A dataset picked at the top of the window is a source too, also when other sources were
+    # added (it used to be dropped then), unless one of them already is that dataset.
+    if payload.dataset_id and not any(str((s.get("config") or {}).get("dataset_id") or "") == str(payload.dataset_id)
+                                      for s in sources):
+        sources.insert(0, {"node_id": "node_csv", "recipe_id": "csv_loader", "config": {"dataset_id": payload.dataset_id}})
     elif not sources and payload.dataframe_records:
         sources = [{"node_id": "node_data", "recipe_id": "manual_data_entry", "config": {"data": payload.dataframe_records}}]
     legacy_request = not payload.sources and not payload.mode
@@ -73,7 +78,8 @@ async def recommend_pipeline(
         import asyncio
         from backend.app.recommendation.workflow_builder import build_pipeline
         hints = {"target_column": payload.target_column, "time_column": payload.time_column, "task_type": payload.task_type}
-        built = await asyncio.to_thread(build_pipeline, payload.query or "", sources, payload.mode or "build", hints)
+        built = await asyncio.to_thread(build_pipeline, payload.query or "", sources, payload.mode or "build",
+                                        hints, payload.answers)
         if not (legacy_request and built.get("status") == "llm_unavailable"):
             return await _with_workbook_identity(built, payload, request, db)
         # No AI provider answered: an old-style request still gets the previous recommendation.

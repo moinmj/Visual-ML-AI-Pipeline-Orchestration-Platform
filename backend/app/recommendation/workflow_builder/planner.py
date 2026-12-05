@@ -84,10 +84,16 @@ def understand_request(query: str, sources: List[Dict[str, Any]]) -> Dict[str, A
         '{"pattern": one of ' + json.dumps(list(PATTERNS)) + ', '
         '"capabilities": [short words for what the pipeline must do, e.g. "impute", "email", "web search"], '
         '"task_type": "classification"|"regression"|null, "target_column": a column name from the sources or null, '
-        '"time_column": a column name or null, "merge": {"type": "join"|"append", "keys": [column names]} or null}. '
-        "Use only column names that appear in the sources."
+        '"time_column": a column name or null, "merge": {"type": "join"|"append", "keys": [column names]} or null, '
+        '"clear": true|false, "unclear_reason": string|null, '
+        '"questions": [{"question": "...", "reason": "...", "field": "target_column"|"time_column"|"task_type"|null, '
+        '"options": [short choices, e.g. column names]}]}. '
+        "Use only column names that appear in the sources. Set clear=false (with 1-3 questions) ONLY when the "
+        "request is gibberish, says nothing concrete to build, asks for something these sources cannot be used "
+        "for (e.g. a weather forecast from a sales table with no weather data), or leaves a choice open that "
+        "decides the whole pipeline. Otherwise clear=true and questions=[]."
     )
-    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 600)
+    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 900)
     parsed = _parse(res.get("content"))
     if not parsed or parsed.get("pattern") not in PATTERNS:
         out = heuristic_intent(query, sources)
