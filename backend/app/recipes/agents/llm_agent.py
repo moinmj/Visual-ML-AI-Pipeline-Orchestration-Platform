@@ -345,6 +345,7 @@ class LlmAgentRecipe(BaseRecipe):
                     if json_requested else
                     "Reply with the final answer only. If the task asks for JSON, reply with only that JSON."))
             )
+            use_json_mode = bool(json_requested and not routing_instr)
             llm_res = call_llm_complete(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
@@ -352,6 +353,7 @@ class LlmAgentRecipe(BaseRecipe):
                 model=llm_model,
                 temperature=0.2,
                 max_tokens=max_tokens,
+                json_mode=use_json_mode,
             )
             if (
                 json_requested
@@ -373,6 +375,7 @@ class LlmAgentRecipe(BaseRecipe):
                     model=llm_model,
                     temperature=0.1,
                     max_tokens=max_tokens,
+                    json_mode=use_json_mode,
                 )
                 if retry.get("content") and ar.parse_json_object(retry.get("content")) is not None:
                     llm_res = retry
