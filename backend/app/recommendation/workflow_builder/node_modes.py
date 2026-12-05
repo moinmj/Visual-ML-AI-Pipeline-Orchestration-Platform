@@ -1,0 +1,433 @@
+"""
+Node-level modes of the builder (phase 2), on the canvas the user already has.
+
+  configure_node    settings for ONE selected node, from the request and the columns that reach
+                    it. Returns that node's new config and what changed; no other node is touched.
+                    A request that asks for new steps ("then email it") is answered with
+                    suggest_mode = extend_from_node; the mode is never switched silently.
+  extend_from_node  new nodes and edges attached after the selected node (stages 2-6 of the
+                    builder, with that node as the starting point). Existing nodes, the selected
+                    one included, never change and are never wired to.
+
+Columns flowing through the canvas come from the sources' real data where it can be read (the
+same safe reads as build mode) and from the schema inferencer for the steps after them.
+Secrets are stripped and samples masked exactly as in build mode.
+"""
+import json
+from collections import defaultdict, deque
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from backend.app.core.logging import logger
+from backend.app.recipes.base.registry import recipe_registry
+from backend.app.recommendation.workflow_builder import clarify, planner
+from backend.app.recommendation.workflow_builder.checker import (CheckResult, check_settings, column_errors,
+                                                                 created_columns)
+from backend.app.recommendation.workflow_builder.context import (MAX_COLUMNS_IN_PROMPT, _declared_columns,
+                                                                 check_source, prompt_settings, read_source)
+from backend.app.recommendation.workflow_builder.layout import DY, finish_edges, layout
+
+MAX_REPAIRS = 2
+MAX_CANVAS_NODES_IN_PROMPT = 25
+MAX_PARAMS_IN_PROMPT = 40
+
+
+def _status(status: str, mode: str, **extra: Any) -> Dict[str, Any]:
+    return {"status": status, "mode": mode, "recommendation_source": "workflow_builder", **extra}
+
+
+# ── Canvas ──────────────────────────────────────────────────────────────────────────────
+def _normalize_canvas(canvas: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
+    """{id: node} with node_configs merged in, and edges between known nodes."""
+    canvas = canvas if isinstance(canvas, dict) else {}
+    extra = canvas.get("node_configs") if isinstance(canvas.get("node_configs"), dict) else {}
+    nodes: Dict[str, Dict[str, Any]] = {}
+    for raw in canvas.get("nodes") or []:
+        if not isinstance(raw, dict) or not str(raw.get("id") or "").strip():
+            continue
+        nid = str(raw["id"]).strip()
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+        rid = str(raw.get("recipe_id") or data.get("recipe_id") or data.get("recipeId") or "").strip()
+        cfg = dict(raw.get("config") or data.get("config") or {})
+        ext = extra.get(nid)
+        if isinstance(ext, dict):
+            rid = rid or str(ext.get("recipe_id") or "")
+            cfg.update(ext.get("config") if isinstance(ext.get("config"), dict) else
+                       {k: v for k, v in ext.items() if k not in ("recipe_id", "label", "explanation")})
+        nodes[nid] = {"id": nid, "recipe_id": rid, "label": str(raw.get("label") or data.get("label") or "")[:60],
+                      "config": cfg, "position": raw.get("position") if isinstance(raw.get("position"), dict) else None}
+    edges = []
+    for e in canvas.get("edges") or []:
+        if isinstance(e, dict) and str(e.get("source")) in nodes and str(e.get("target")) in nodes:
+            edges.append({"source": str(e["source"]), "target": str(e["target"]),
+                          **({"sourceHandle": str(e.get("sourceHandle") or e.get("source_handle"))}
+                             if (e.get("sourceHandle") or e.get("source_handle")) else {})})
+    return nodes, edges
+
+
+def _ancestors(target: str, edges: List[Dict[str, str]]) -> Set[str]:
+    parents: Dict[str, List[str]] = defaultdict(list)
+    for e in edges:
+        parents[e["target"]].append(e["source"])
+    seen: Set[str] = set()
+    stack = list(parents[target])
+    while stack:
+        p = stack.pop()
+        if p not in seen and p != target:
+            seen.add(p)
+            stack.extend(parents[p])
+    return seen
+
+
+def _topo(ids: Set[str], edges: List[Dict[str, str]]) -> List[str]:
+    indeg = {i: 0 for i in ids}
+    adj: Dict[str, List[str]] = defaultdict(list)
+    for e in edges:
+        if e["source"] in ids and e["target"] in ids:
+            adj[e["source"]].append(e["target"])
+            indeg[e["target"]] += 1
+    q = deque(sorted(i for i in ids if indeg[i] == 0))
+    out: List[str] = []
+    while q:
+        u = q.popleft()
+        out.append(u)
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    out += sorted(i for i in ids if i not in out)   # hub<->worker loops: keep them, order as given
+    return out
+
+
+def _source_info(node: Dict[str, Any]) -> Dict[str, Any]:
+    """A start node of the canvas: its real columns when the source is ready and safe to read,
+    else its declared columns."""
+    from backend.app.core.crypto import decrypt_node_config_secrets
+    from backend.app.core.tenant_context import with_tenant_config
+    src = {"node_id": node["id"], "recipe_id": node["recipe_id"], "label": node.get("label"), "config": node["config"]}
+    recipe, problems = check_source(src)
+    if recipe is not None and not problems:
+        try:
+            return read_source(src, recipe, decrypt_node_config_secrets(with_tenant_config(node["config"])))
+        except Exception as e:
+            logger.debug(f"Canvas source {node['id']} not read: {e}")
+    cols = _declared_columns(node["id"], node["recipe_id"], node["config"])
+    return {"node_id": node["id"], "recipe_id": node["recipe_id"], "columns": [{"name": c} for c in cols],
+            "column_source": "declared" if cols else "unknown",
+            "note": "Source is not fully configured; using its declared columns." if problems else None}
+
+
+def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]], ids: Set[str],
+                   session_id: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Set[str]]:
+    """Inferred output schema per node in ids (the selected node and everything in front of it).
+    Returns (schemas, source summaries by column name, ids whose columns are unknown)."""
+    from backend.app.workflows.schema_inference import WorkflowSchemaInferencer as Inf
+    from backend.app.workflows.schemas import NodeColumnInfo, NodeInferredSchema, NodePortSchema
+    incoming: Dict[str, List[Dict[str, str]]] = defaultdict(list)
+    for e in edges:
+        if e["source"] in ids and e["target"] in ids:
+            incoming[e["target"]].append(e)
+    schemas: Dict[str, Any] = {}
+    summaries: Dict[str, Dict[str, Any]] = {}
+    unknown: Set[str] = set()
+    for nid in _topo(ids, edges):
+        node = nodes[nid]
+        if not incoming[nid]:
+            info = _source_info(node)
+            cols = [c for c in info.get("columns") or [] if c.get("name")]
+            if info.get("column_source") == "unknown" or info.get("more_columns"):
+                unknown.add(nid)
+            for c in cols:
+                summaries.setdefault(str(c["name"]), c)
+            details = [NodeColumnInfo(name=str(c["name"]), type=str(c.get("type") or "string")) for c in cols]
+            port = NodePortSchema(port_id="output", columns=[d.name for d in details], column_details=details)
+            schemas[nid] = NodeInferredSchema(node_id=nid, recipe_id=node["recipe_id"], columns=port.columns,
+                                              column_details=details, available_left_columns=[],
+                                              available_right_columns=[], ports={"output": port, "dataframe": port})
+            continue
+        try:
+            if node["recipe_id"] == "dataset_join":
+                schemas[nid] = Inf._infer_dataset_join(nid, node["recipe_id"], node["config"], incoming[nid], schemas)
+            else:
+                schemas[nid] = Inf._infer_generic_node(nid, node["recipe_id"], node["config"], incoming[nid], schemas,
+                                                       session_id=session_id)
+        except Exception as e:
+            logger.debug(f"Schema inference failed for {nid}: {e}")
+            unknown.add(nid)
+            schemas[nid] = None
+        if any(p["source"] in unknown for p in incoming[nid]):
+            unknown.add(nid)
+    return schemas, summaries, unknown
+
+
+def _columns_into(target: str, edges: List[Dict[str, str]], schemas: Dict[str, Any]) -> List[str]:
+    cols: List[str] = []
+    for e in edges:
+        if e["target"] == target and schemas.get(e["source"]) is not None:
+            for c in schemas[e["source"]].columns:
+                if c not in cols:
+                    cols.append(c)
+    return cols
+
+
+def _column_summaries(names: List[str], schemas_cols: Dict[str, str], summaries: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Masked source summaries where a column comes straight from a source, else name + type."""
+    out = []
+    for n in names[:MAX_COLUMNS_IN_PROMPT]:
+        out.append(summaries.get(n) or {"name": n, "type": schemas_cols.get(n, "string")})
+    return out
+
+
+def _canvas_note(order: List[str], nodes: Dict[str, Dict[str, Any]]) -> str:
+    lines = []
+    for nid in order[-MAX_CANVAS_NODES_IN_PROMPT:]:
+        n = nodes[nid]
+        lines.append(f"- {nid} ({n['recipe_id']}{', ' + n['label'] if n.get('label') else ''}): "
+                     f"{json.dumps(prompt_settings(n['config']), default=str)[:300]}")
+    return "\n".join(lines)
+
+
+def _prepare(query: str, canvas: Dict[str, Any], target_node_id: Optional[str], mode: str,
+             session_id: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """(error response or None, context)."""
+    nodes, edges = _normalize_canvas(canvas)
+    if not nodes:
+        return _status("needs_canvas", mode, message="Send the current canvas (nodes and edges) with this mode."), {}
+    target = str(target_node_id or "").strip()
+    if target not in nodes:
+        return _status("error", mode, message=f"Node '{target}' is not on the canvas. Select a node and try again."), {}
+    node = nodes[target]
+    if not recipe_registry.has(node["recipe_id"]):
+        return _status("error", mode, message=f"Node '{target}' uses an unknown recipe '{node['recipe_id']}'."), {}
+    meta = recipe_registry.get_metadata(node["recipe_id"])
+    if "canvas" in (meta.roles or []):
+        return _status("error", mode, message=f"'{meta.name}' is a canvas note, not a pipeline step."), {}
+    front = _ancestors(target, edges)
+    schemas, summaries, unknown = canvas_columns(nodes, edges, front | {target}, session_id)
+    return None, {"nodes": nodes, "edges": edges, "target": target, "node": node, "meta": meta, "front": front,
+                  "schemas": schemas, "summaries": summaries, "unknown": unknown,
+                  "order": [i for i in _topo(front, edges)]}
+
+
+# ── configure_node ──────────────────────────────────────────────────────────────────────
+CONFIGURE_FORMAT = (
+    '{"clear": true|false, "questions": [{"question": "...", "reason": "...", "options": [...]}], '
+    '"config": {<ONLY the settings to change, with their new values>}, '
+    '"explanation": "1-3 sentences: what the new settings do and why", '
+    '"needs_setup": [{"field": "...", "why": "..."}], '
+    '"asks_for_new_steps": true|false, "new_steps": "what the request wants after this node, or null"}'
+)
+
+
+def _param_lines(props: Dict[str, Any], required: Set[str]) -> str:
+    lines = []
+    for k, spec in list(props.items())[:MAX_PARAMS_IN_PROMPT]:
+        if k == "description" or not isinstance(spec, dict):
+            continue
+        bits = [str(spec.get("type") or "any")]
+        if spec.get("enum"):
+            bits.append("one of " + "|".join(map(str, spec["enum"][:12])))
+        if "default" in spec and spec["default"] not in (None, "", [], {}):
+            bits.append(f"default {json.dumps(spec['default'], default=str)[:40]}")
+        desc = str(spec.get("description") or spec.get("title") or "")[:110]
+        lines.append(f"- {k}{'*' if k in required else ''} ({', '.join(bits)}): {desc}")
+    return "\n".join(lines)
+
+
+def configure_prompt(query: str, ctx: Dict[str, Any], input_cols: List[Dict[str, Any]], columns_known: bool,
+                     props: Dict[str, Any], required: Set[str]) -> Tuple[str, str]:
+    node, meta = ctx["node"], ctx["meta"]
+    system = (
+        "You configure ONE node of a visual data / AI workflow from the user's request. Reply with ONE JSON "
+        "object and nothing else, in this format:\n" + CONFIGURE_FORMAT + "\n"
+        "RULES:\n"
+        "1. Change only this node's settings, using only the parameters listed (* = required). Put in config "
+        "only the settings that change.\n"
+        "2. Use only column names from the node's input columns (or that this node creates).\n"
+        "3. Never invent credentials, email addresses, phone numbers, chat ids, channel names, URLs or file paths "
+        "that are not in the request: leave them out and list them in needs_setup. A value shown as [set] is a "
+        "secret already set: never output it.\n"
+        "4. If the request asks for things AFTER this node (sending, reporting, another model, explaining), set "
+        "asks_for_new_steps=true and describe them in new_steps; do not try to do them with this node.\n"
+        "5. Set clear=false with 1-3 questions only when the request is gibberish or cannot apply to this node."
+    )
+    user = (
+        f"Request: {query}\n\n"
+        f"Node: {node['id']} = {meta.recipe_id} ({meta.name}): {str(meta.description or '')[:200]}\n"
+        f"Parameters:\n{_param_lines(props, required)}\n\n"
+        f"Current settings (secrets removed): {json.dumps(prompt_settings(node['config']), default=str)[:2000]}\n\n"
+        f"Input columns{'' if columns_known else ' (may be incomplete)'} (sample values masked):\n"
+        f"{json.dumps(input_cols, default=str)}\n\n"
+        f"Pipeline in front of this node:\n{_canvas_note(ctx['order'], ctx['nodes']) or '- (none: this node starts the pipeline)'}"
+    )
+    return system, user
+
+
+def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_names: Optional[Set[str]],
+                  props: Dict[str, Any], required: Set[str]) -> Tuple[Dict[str, Any], CheckResult, Dict[str, Any]]:
+    """(new config, result, accepted changes)."""
+    node = ctx["node"]
+    r = CheckResult()
+    changes_in = reply.get("config") if isinstance(reply.get("config"), dict) else {}
+    haystack = (str(query) + " " + str(node["config"])).lower()
+    new_cfg = check_settings(node["id"], node["recipe_id"], props, required, changes_in, haystack, r, base=node["config"])
+    accepted = {k: v for k, v in new_cfg.items() if k in changes_in and node["config"].get(k) != v}
+    if input_names is not None:
+        allowed = input_names | created_columns(new_cfg)
+        r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted)))
+    for item in reply.get("needs_setup") or []:
+        if isinstance(item, dict) and item.get("field") and not any(x["field"] == item["field"] for x in r.needs_setup):
+            r.needs_setup.append({"node_id": node["id"], "field": str(item["field"]), "why": str(item.get("why") or "")[:200]})
+    return new_cfg, r, accepted
+
+
+def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
+                   hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
+                   session_id: Optional[str] = None) -> Dict[str, Any]:
+    mode = "configure_node"
+    err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
+    if err:
+        return err
+    answers = clarify.clean_answers(answers)
+    if not answers:
+        questions = clarify.precheck_node(query)
+        if questions:
+            return _status("needs_clarification", mode, node_id=ctx["target"], questions=questions,
+                           message="Tell me what this node should do.")
+    query, _ = clarify.apply_answers(str(query), answers, dict(hints or {}))
+
+    node, meta = ctx["node"], ctx["meta"]
+    schema = meta.parameters_schema or {}
+    props = {k: v for k, v in (schema.get("properties") or {}).items() if isinstance(v, dict)}
+    required = set(schema.get("required") or [])
+    in_names = _columns_into(ctx["target"], ctx["edges"], ctx["schemas"])
+    columns_known = not (ctx["front"] & ctx["unknown"]) and bool(in_names or not ctx["front"])
+    types = {d.name: d.type for e in ctx["edges"] if e["target"] == ctx["target"] and ctx["schemas"].get(e["source"])
+             for d in ctx["schemas"][e["source"]].column_details}
+    input_cols = _column_summaries(in_names, types, ctx["summaries"])
+    system, user = configure_prompt(query, ctx, input_cols, columns_known, props, required)
+
+    res = planner._llm(system, user, 1500)
+    reply = planner._parse(res.get("content"))
+    if reply is None:
+        if not res.get("content"):
+            return _status("llm_unavailable", mode, node_id=ctx["target"],
+                           message="No AI provider answered. Check the LLM API keys and try again.",
+                           fallback_reason=res.get("fallback_reason"))
+        return _status("error", mode, node_id=ctx["target"], message="The AI did not return readable settings. Try rephrasing.")
+    if reply.get("clear") is False and not answers:
+        qs = clarify.llm_questions({"source": "llm", "clear": False, "questions": reply.get("questions")})
+        return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
+                       message="A detail decides how this node is set up.")
+
+    in_set = set(in_names) if columns_known and in_names else None
+    new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
+    repairs = 0
+    while not r.ok and repairs < MAX_REPAIRS:
+        repairs += 1
+        fix = (user + "\n\nYour previous reply:\n" + json.dumps(reply, default=str)[:3000]
+               + "\n\nIt has these problems; return the corrected JSON in the same format:\n- " + "\n- ".join(r.all_errors()[:15]))
+        res2 = planner._llm(system, fix, 1500)
+        again = planner._parse(res2.get("content"))
+        if again is None:
+            break
+        reply, res = again, res2
+        new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
+
+    status = "ok"
+    warnings = list(r.warnings)
+    if not r.ok:
+        status = "partial"
+        for nid, field, col in r.column_errors:
+            new_cfg[field] = node["config"].get(field)
+            if new_cfg[field] is None:
+                new_cfg.pop(field, None)
+            accepted.pop(field, None)
+            r.needs_setup.append({"node_id": nid, "field": field,
+                                  "why": f"Column '{col}' does not reach this node; choose one of the input columns."})
+        warnings.extend(r.errors)
+
+    changes = [{"field": k, "old": None if _secret(k) else node["config"].get(k), "new": v} for k, v in accepted.items()]
+    steps = clarify.setup_steps([{"id": node["id"], "recipe_id": node["recipe_id"], "label": node.get("label") or meta.name,
+                                  "config": new_cfg}], r.needs_setup, [])
+    explanation = str(reply.get("explanation") or "").strip()[:800]
+    extra = clarify.before_you_run(steps, [])
+    if extra:
+        explanation = f"{explanation}\n\n{extra}" if explanation else extra
+    out = _status(status, mode, node_id=node["id"], recipe_id=node["recipe_id"], config=new_cfg, changes=changes,
+                  explanation=explanation, needs_setup=r.needs_setup, setup_steps=steps, warnings=warnings,
+                  repairs=repairs, input_columns=in_names, columns_known=columns_known,
+                  llm_generated=True, provider_used=res.get("provider_used"))
+    if reply.get("asks_for_new_steps") is True:
+        out["suggest_mode"] = "extend_from_node"
+        out["suggest_message"] = ("This request also asks for new steps after this node"
+                                  + (f" ({str(reply.get('new_steps'))[:200]})" if reply.get("new_steps") else "")
+                                  + ". Use 'Build the next steps instead' to add them.")
+    logger.info(f"configure_node: {status}, node={node['id']}, {len(changes)} changes, repairs={repairs}")
+    return out
+
+
+def _secret(key: str) -> bool:
+    from backend.app.recommendation.workflow_builder.context import _SECRET_KEY_RE
+    return bool(_SECRET_KEY_RE.search(key))
+
+
+# ── extend_from_node ────────────────────────────────────────────────────────────────────
+def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
+                     hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
+                     session_id: Optional[str] = None) -> Dict[str, Any]:
+    from backend.app.recommendation.workflow_builder.builder import run_stages
+    mode = "extend_from_node"
+    err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
+    if err:
+        return err
+    node, meta, target = ctx["node"], ctx["meta"], ctx["target"]
+    schema = ctx["schemas"].get(target)
+    out_names = list(schema.columns) if schema is not None else []
+    types = {d.name: d.type for d in schema.column_details} if schema is not None else {}
+    known = target not in ctx["unknown"] and bool(out_names)
+    info = {"node_id": target, "recipe_id": node["recipe_id"], "label": node.get("label") or meta.name,
+            "settings": prompt_settings(node["config"]),
+            "columns": _column_summaries(out_names, types, ctx["summaries"]),
+            "column_source": "canvas" if known else "unknown"}
+    if len(out_names) > MAX_COLUMNS_IN_PROMPT:
+        info["more_columns"] = len(out_names) - MAX_COLUMNS_IN_PROMPT
+    start = {"node_id": target, "recipe_id": node["recipe_id"], "label": info["label"], "config": node["config"]}
+    reserved = set(ctx["nodes"]) - {target}
+    note = _canvas_note(ctx["order"] + [target], ctx["nodes"])
+    built = run_stages(query, [start], [info], hints, answers, reserved_ids=reserved, canvas_note=note)
+    built["mode"] = mode
+    built["from_node_id"] = target
+    built.pop("sources", None)
+    dag = built.get("recommended_dag")
+    if not dag:
+        return built
+    new_nodes = [n for n in dag["nodes"] if n["id"] != target]
+    new_edges = list(dag["edges"])          # the checker already refuses edges into the start node
+    _place(new_nodes, new_edges, node, ctx["nodes"], ctx["edges"])
+    built["recommended_dag"] = {"nodes": new_nodes, "edges": finish_edges([node] + new_nodes, new_edges),
+                                "node_configs": {k: v for k, v in dag.get("node_configs", {}).items() if k != target}}
+    # Only new nodes: the selected node is the user's, as it is (setup_steps already skip it).
+    built["needs_setup"] = [x for x in built.get("needs_setup") or [] if x.get("node_id") != target]
+    logger.info(f"extend_from_node: {built.get('status')}, from={target}, {len(new_nodes)} new nodes")
+    return built
+
+
+def _place(new_nodes: List[Dict[str, Any]], new_edges: List[Dict[str, Any]], start: Dict[str, Any],
+           canvas_nodes: Dict[str, Dict[str, Any]], canvas_edges: List[Dict[str, str]]) -> None:
+    """Lay the new branch out from the selected node's position; below the node's existing
+    branches when it already has some, so nothing lands on top of them."""
+    anchor = dict(start)
+    anchor.pop("position", None)
+    nodes = [anchor] + [dict(n) for n in new_nodes]
+    layout(nodes, new_edges, [])
+    base = start.get("position") or {"x": 40, "y": 100}
+    dx = float(base.get("x", 40)) - nodes[0]["position"]["x"]
+    dy = float(base.get("y", 100)) - nodes[0]["position"]["y"]
+    if any(e["source"] == start["id"] for e in canvas_edges):
+        right = [n["position"] for n in canvas_nodes.values()
+                 if n["id"] != start["id"] and isinstance(n.get("position"), dict)
+                 and float(n["position"].get("x", 0)) > float(base.get("x", 0))]
+        if right:
+            dy = max(float(p.get("y", 0)) for p in right) + DY - nodes[0]["position"]["y"]
+    for placed, n in zip(nodes[1:], new_nodes):
+        n["position"] = {"x": int(placed["position"]["x"] + dx), "y": int(placed["position"]["y"] + dy)}

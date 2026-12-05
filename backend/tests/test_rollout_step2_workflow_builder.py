@@ -124,7 +124,7 @@ def test_needs_source_config_stops_before_any_llm_call():
 def test_needs_source_and_query_and_modes():
     assert build_pipeline("x", [])["status"] == "needs_source"
     assert build_pipeline("", [CHURN_SOURCE])["status"] == "needs_query"
-    assert build_pipeline("x", [CHURN_SOURCE], mode="configure_node")["status"] == "unsupported_mode"
+    assert build_pipeline("x", [CHURN_SOURCE], mode="configure_node")["status"] == "needs_canvas"   # phase 2
     assert build_pipeline("x", [CHURN_SOURCE], mode="weird")["status"] == "error"
 
 

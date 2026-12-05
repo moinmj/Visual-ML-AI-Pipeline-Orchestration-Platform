@@ -90,6 +90,15 @@ def precheck(query: str) -> List[Dict[str, Any]]:
     return []
 
 
+def precheck_node(query: str) -> List[Dict[str, Any]]:
+    """precheck() for a request about one node (configure_node)."""
+    if not precheck(query):
+        return []
+    return [_q("What should this node do?",
+               "The request does not say how to set this node up. For example: 'predict churned and favour "
+               "recall', or 'keep only rows from 2026'.")]
+
+
 def _known_columns(infos: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
     """All source columns, or None when any source's columns are unknown (then no data checks)."""
     cols: List[Dict[str, Any]] = []
@@ -208,7 +217,8 @@ def _filled(v: Any) -> bool:
 
 
 def setup_steps(nodes: List[Dict[str, Any]], needs_setup: List[Dict[str, Any]], source_ids: List[str]) -> List[Dict[str, Any]]:
-    """Per node: every needs_setup item, plus required settings that are still empty."""
+    """Per node: every needs_setup item, plus required settings that are still empty. Start nodes
+    (the user's sources, or the node extend_from_node continues from) are the user's and left out."""
     from backend.app.recipes.base.registry import recipe_registry
     by_node: Dict[str, Dict[str, Dict[str, str]]] = {}
     specs: Dict[str, Tuple[Dict[str, Any], List[str]]] = {}
@@ -220,7 +230,7 @@ def setup_steps(nodes: List[Dict[str, Any]], needs_setup: List[Dict[str, Any]], 
         specs[n["id"]] = (schema.get("properties") or {}, list(schema.get("required") or []))
     for item in needs_setup:
         nid, field = str(item.get("node_id") or ""), str(item.get("field") or "")
-        if nid in specs:
+        if nid in specs and nid not in source_ids:
             by_node.setdefault(nid, {})[field] = {"why": str(item.get("why") or "")}
     for n in nodes:
         if n["id"] in source_ids:

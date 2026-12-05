@@ -117,13 +117,23 @@ PLAN_FORMAT = (
 )
 
 
-def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]], catalog: str) -> Tuple[str, str]:
+_RULE1_BUILD = (
+    "1. The sources are given and already configured. Reference them by their node_id; never add, change or "
+    "re-declare a source node. Sources have no incoming edges.\n")
+_RULE1_EXTEND = (
+    "1. The pipeline already exists up to the node given under Sources; you add the NEXT steps after it. Start "
+    "from that node's node_id; never add, change or re-declare it, and never repeat steps the existing pipeline "
+    "already has. It has no incoming edges. Do not connect to any other existing node.\n")
+
+
+def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]], catalog: str,
+                canvas_note: str = "") -> Tuple[str, str]:
+    """canvas_note (extend_from_node): the pipeline already on the canvas in front of the node."""
     pattern = intent.get("pattern", "transform")
     system = (
         "You are the pipeline architect of a visual workflow platform. Build ONE pipeline as JSON.\n"
         "RULES:\n"
-        "1. The sources are given and already configured. Reference them by their node_id; never add, change or "
-        "re-declare a source node. Sources have no incoming edges.\n"
+        + (_RULE1_EXTEND if canvas_note else _RULE1_BUILD) +
         "2. Use only recipe_ids from the CATALOG, with settings from their listed params (* = required).\n"
         "3. Use only column names that appear in the sources' columns (or that an earlier step creates).\n"
         "4. Never invent credentials, email addresses, phone numbers, chat ids, channel names, URLs or file paths "
@@ -136,7 +146,9 @@ def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]
     )
     user = (
         f"Request: {query}\n\nWhat the request needs: {json.dumps({k: intent.get(k) for k in ('pattern', 'capabilities', 'task_type', 'target_column', 'time_column', 'merge') if intent.get(k)})}\n\n"
-        "Sources (column summaries; sample values are masked; settings have secrets removed):\n"
+        + (f"Existing pipeline in front of the node you continue from (do not repeat it):\n{canvas_note}\n\n"
+           if canvas_note else "")
+        + "Sources (column summaries; sample values are masked; settings have secrets removed):\n"
         + json.dumps(sources, default=str)
     )
     return system, user

@@ -200,7 +200,7 @@ BUILDER = "backend.app.recommendation.workflow_builder.build_pipeline"
 def _capture():
     seen = {}
 
-    def fake(query, sources, mode="build", hints=None, answers=None):
+    def fake(query, sources, mode="build", hints=None, answers=None, *node_mode_args):
         seen.update(query=query, sources=sources, answers=answers)
         return {"status": "needs_clarification", "recommendation_source": "workflow_builder", "questions": []}
     return seen, fake

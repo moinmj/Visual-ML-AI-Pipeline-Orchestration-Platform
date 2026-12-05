@@ -10,6 +10,7 @@ build_pipeline(): the six builder stages (design doc, "Builder stages").
   6 draft            layout, per-node explanations, needs_setup, unsupported, merges
 
 Runs synchronously (call it from a worker thread); the request's tenant context must be set.
+configure_node / extend_from_node (phase 2, on the user's canvas) are in node_modes.py.
 """
 from typing import Any, Dict, List, Optional
 
@@ -45,15 +46,18 @@ def _normalize_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build",
                    hints: Optional[Dict[str, Any]] = None,
-                   answers: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+                   answers: Optional[List[Dict[str, Any]]] = None,
+                   canvas: Optional[Dict[str, Any]] = None, target_node_id: Optional[str] = None,
+                   session_id: Optional[str] = None) -> Dict[str, Any]:
     mode = (mode or "build").strip()
     if mode not in MODES:
         return _status("error", message=f"Unknown mode '{mode}'. Use one of {list(MODES)}.")
-    if mode != "build":
-        return _status("unsupported_mode", mode=mode,
-                       message=f"'{mode}' is planned for phase 2 and not available yet.")
     if not str(query or "").strip():
-        return _status("needs_query", message="Describe what the pipeline should do.")
+        return _status("needs_query", mode=mode, message="Describe what the pipeline (or node) should do.")
+    if mode != "build":
+        from backend.app.recommendation.workflow_builder import node_modes
+        run = node_modes.configure_node if mode == "configure_node" else node_modes.extend_from_node
+        return run(query, canvas or {}, target_node_id, hints=hints, answers=answers, session_id=session_id)
     sources = _normalize_sources(sources)
     if not sources:
         return _status("needs_source", message="Pick at least one source (Data Ingestion, a connector or a trigger).")
@@ -73,6 +77,15 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
     if problems:
         return _status("needs_source_config", missing_fields=problems,
                        message="Some sources are not fully configured.")
+    return run_stages(query, sources, infos, hints, answers)
+
+
+def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, Any]],
+               hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
+               reserved_ids: Any = frozenset(), canvas_note: str = "") -> Dict[str, Any]:
+    """Stages 2-6 onto ready sources (infos = their summaries). extend_from_node passes the node
+    it continues from as the one source, the other canvas ids as reserved_ids, and a note on the
+    pipeline already in front of it."""
     answers = clarify.clean_answers(answers)
     if not answers:
         questions = clarify.precheck(query)
@@ -93,7 +106,7 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
 
     # ── 3. candidates ──
     metas = cat.select_recipes(intent.get("pattern", "transform"), query, intent.get("capabilities") or [], len(sources))
-    system, user = planner.plan_prompt(query, intent, infos, cat.catalog_text(metas))
+    system, user = planner.plan_prompt(query, intent, infos, cat.catalog_text(metas), canvas_note=canvas_note)
 
     # ── 4. plan ──
     plan, res = planner.plan_pipeline(system, user)
@@ -104,7 +117,7 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
         return _status("error", message="The AI planner did not return a readable pipeline. Try rephrasing the request.")
 
     # ── 5. check / repair ──
-    checked = check_plan(plan, sources, infos, query)
+    checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
     repairs = 0
     while not checked.ok and repairs < MAX_REPAIRS:
         repairs += 1
@@ -112,7 +125,7 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
         if fixed is None:
             break
         plan = fixed
-        checked = check_plan(plan, sources, infos, query)
+        checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
 
     status = "ok"
     warnings = list(checked.warnings)
