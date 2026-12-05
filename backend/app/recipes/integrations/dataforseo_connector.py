@@ -56,18 +56,27 @@ def _is_excluded_url(url: str, excluded_domains: List[str]) -> bool:
     return any(host == d or host.endswith("." + d) for d in excluded_domains)
 
 
-def _post_dataforseo(endpoint: str, payload: List[Dict[str, Any]], auth_header: str, timeout: float = 30.0) -> Dict[str, Any]:
+def _post_dataforseo(endpoint: str, payload: List[Dict[str, Any]], auth_header: str, timeout: float = 45.0) -> Dict[str, Any]:
     """POST to a DataForSEO v3 endpoint and return {"ok", "task_result", "cost", "error"}."""
     import httpx
-    try:
-        resp = httpx.post(
-            f"{DATAFORSEO_BASE}{endpoint}",
-            headers={"Authorization": auth_header, "Content-Type": "application/json"},
-            json=payload,
-            timeout=timeout,
-        )
-    except Exception as ex:
-        return {"ok": False, "task_result": {}, "cost": 0.0, "error": f"{type(ex).__name__}: {ex}"[:300]}
+    resp = None
+    last_err = ""
+    for attempt in range(2):
+        try:
+            resp = httpx.post(
+                f"{DATAFORSEO_BASE}{endpoint}",
+                headers={"Authorization": auth_header, "Content-Type": "application/json"},
+                json=payload,
+                timeout=timeout,
+            )
+            break
+        except Exception as ex:
+            last_err = f"{type(ex).__name__}: {ex}"[:300]
+            if attempt == 0 and isinstance(ex, (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout)):
+                continue
+            return {"ok": False, "task_result": {}, "cost": 0.0, "error": last_err}
+    if resp is None:
+        return {"ok": False, "task_result": {}, "cost": 0.0, "error": last_err or "Request failed"}
 
     if resp.status_code != 200:
         return {"ok": False, "task_result": {}, "cost": 0.0, "error": f"DataForSEO HTTP {resp.status_code}: {resp.text[:200]}"}
@@ -277,7 +286,7 @@ class DataForSEOConnectorRecipe(BaseRecipe):
         self, query: str, auth_header: str, depth: int, location_code: int, language_code: str, excluded: List[str]
     ) -> Dict[str, Any]:
         res = _post_dataforseo(
-            "/serp/google/organic/live/regular",
+            "/serp/google/organic/live/advanced",
             [{"keyword": query, "location_code": location_code, "language_code": language_code, "depth": depth}],
             auth_header,
         )
@@ -326,7 +335,7 @@ class DataForSEOConnectorRecipe(BaseRecipe):
                                  "fetch_status": "no_query", "fetch_error": "Empty query.", "cost_usd": 0.0})
                 continue
             res = _post_dataforseo(
-                "/serp/google/organic/live/regular",
+                "/serp/google/organic/live/advanced",
                 [{"keyword": query, "location_code": location_code, "language_code": language_code, "depth": depth}],
                 auth_header,
             )
