@@ -572,6 +572,12 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "color": "#4285F4",
         "label": "Google Ads",
     },
+    "dataforseo_connector": {
+        "icon": "search",
+        "svg": "search.svg",
+        "color": "#2563EB",
+        "label": "DataForSEO",
+    },
     "google_calendar_connector": {
         "icon": "google-calendar",
         "svg": "google-calendar.svg",

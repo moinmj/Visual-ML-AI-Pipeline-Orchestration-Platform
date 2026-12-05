@@ -40,6 +40,7 @@ EXPLICIT_ROLES: Dict[str, List[str]] = {
     "stripe_connector": [SOURCE],
     "shopify_connector": [SOURCE],
     "google_ads_connector": [SOURCE],
+    "dataforseo_connector": [SOURCE],
     "meta_ads_connector": [SOURCE],
     "jira_connector": [SOURCE],
     "linear_connector": [SOURCE],
