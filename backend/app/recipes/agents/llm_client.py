@@ -77,6 +77,7 @@ def _call_groq(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     keys = _collect_groq_keys()
     if not keys:
@@ -100,6 +101,7 @@ def _call_groq(
                     ],
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    **({"response_format": {"type": "json_object"}} if json_mode else {}),
                 },
                 timeout=timeout,
             )
@@ -136,6 +138,7 @@ def _call_gemini(
     max_tokens: int,
     timeout: float,
     image_path: Optional[str] = None,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     api_key = _get_env_or_setting("GEMINI_API_KEY")
     if not api_key:
@@ -156,6 +159,8 @@ def _call_gemini(
                 pass
 
     generation_config: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
     # Gemini 2.5 "thinking" tokens count against maxOutputTokens, so short budgets (routing JSON,
     # chat replies) get cut off. Flash models allow turning thinking off; Pro models do not.
     if "2.5" in target_model and "flash" in target_model:
@@ -197,6 +202,7 @@ def _call_openai(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     api_key = _get_env_or_setting("OPENAI_API_KEY")
     if not api_key:
@@ -215,6 +221,7 @@ def _call_openai(
                 ],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                **({"response_format": {"type": "json_object"}} if json_mode else {}),
             },
             timeout=timeout,
         )
@@ -242,6 +249,7 @@ def call_live_llm(
     max_tokens: int = 512,
     timeout: float = 15.0,
     image_path: Optional[str] = None,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Calls an online live LLM provider with automatic fallback diagnostics.
@@ -278,11 +286,11 @@ def call_live_llm(
     errors: List[str] = []
     for p in order:
         if p == "groq":
-            res = _call_groq(system_prompt, user_prompt, model if prov == "groq" else None, temperature, max_tokens, timeout)
+            res = _call_groq(system_prompt, user_prompt, model if prov == "groq" else None, temperature, max_tokens, timeout, json_mode=json_mode)
         elif p == "gemini":
-            res = _call_gemini(system_prompt, user_prompt, model if prov == "gemini" else None, temperature, max_tokens, timeout, image_path=image_path)
+            res = _call_gemini(system_prompt, user_prompt, model if prov == "gemini" else None, temperature, max_tokens, timeout, image_path=image_path, json_mode=json_mode)
         else:
-            res = _call_openai(system_prompt, user_prompt, model if prov == "openai" else None, temperature, max_tokens, timeout)
+            res = _call_openai(system_prompt, user_prompt, model if prov == "openai" else None, temperature, max_tokens, timeout, json_mode=json_mode)
 
         if res.get("ok"):
             truncated = bool(res.get("truncated"))

@@ -177,3 +177,22 @@ def test_llm_agent_retries_non_json_when_json_requested():
         )
     assert m.call_count == 2
     assert json.loads(res["dataframe"]["agent_final_answer"].iloc[0])["listicle_count"] == "2"
+
+
+def test_llm_client_json_mode_payloads(monkeypatch):
+    from backend.app.recipes.agents.llm_client import call_live_llm
+    monkeypatch.setenv("GEMINI_API_KEY", "gk")
+    monkeypatch.setenv("GROQ_API_KEY", "qk")
+    gem_resp = MagicMock(status_code=200)
+    gem_resp.json.return_value = {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}, "finishReason": "STOP"}]}
+    with patch("httpx.post", return_value=gem_resp) as post:
+        res = call_live_llm("Return JSON", "hi", provider="gemini", json_mode=True)
+    assert res["ok"] if "ok" in res else res["content"] == '{"ok": true}'
+    assert post.call_args.kwargs["json"]["generationConfig"]["responseMimeType"] == "application/json"
+
+    groq_resp = MagicMock(status_code=200)
+    groq_resp.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]}
+    with patch("httpx.post", return_value=groq_resp) as post:
+        res2 = call_live_llm("Return JSON", "hi", provider="groq", json_mode=True)
+    assert res2["content"] == '{"ok": true}'
+    assert post.call_args.kwargs["json"]["response_format"] == {"type": "json_object"}
