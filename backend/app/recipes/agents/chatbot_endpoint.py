@@ -66,8 +66,10 @@ def _generate_assistant_reply(
     elif intent == "technical":
         reply = f"I've logged your technical query regarding: '{clean_msg[:50]}...'. Let's isolate the issue step-by-step."
     else:
-        persona_prefix = f"[{system_persona}] " if system_persona else ""
-        reply = f"{persona_prefix}Regarding '{clean_msg}': I have processed your request through our pipeline intelligence core. Ready for next instructions."
+        reply = (
+            "Thanks for reaching out! I'm having a brief issue generating a full response right now—"
+            "could you share a few more details about your request so I can help?"
+        )
 
     return reply, quick_replies
 

@@ -196,3 +196,15 @@ def test_llm_client_json_mode_payloads(monkeypatch):
         res2 = call_live_llm("Return JSON", "hi", provider="groq", json_mode=True)
     assert res2["content"] == '{"ok": true}'
     assert post.call_args.kwargs["json"]["response_format"] == {"type": "json_object"}
+
+
+def test_chatbot_fallback_never_leaks_system_persona():
+    from backend.app.recipes.agents.chatbot_endpoint import _generate_assistant_reply
+    reply, _ = _generate_assistant_reply(
+        "So the issue is that I am not feeling good",
+        bot_name="Datarept",
+        system_persona="Polite enterprise billing specialist. Check policy via Document Q&A Agent, then FINISH.",
+    )
+    assert "Polite enterprise billing specialist" not in reply
+    assert "Document Q&A Agent" not in reply
+    assert "pipeline intelligence core" not in reply
