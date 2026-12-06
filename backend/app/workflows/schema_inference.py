@@ -480,6 +480,12 @@ class WorkflowSchemaInferencer:
                 extra = config.get("extra_columns") if isinstance(config.get("extra_columns"), dict) else {}
                 parent_cols += [str(k) for k in extra if str(k) not in parent_cols]
                 parent_details = [NodeColumnInfo(name=c, type="numeric" if c in ("message_id", "update_id") else "string") for c in parent_cols]
+            elif recipe_id == "teams_trigger":
+                parent_cols = ["conversation_id", "session_id", "message", "user_name", "user_id", "activity_id",
+                               "conversation_type", "team_id", "channel"]
+                extra = config.get("extra_columns") if isinstance(config.get("extra_columns"), dict) else {}
+                parent_cols += [str(k) for k in extra if str(k) not in parent_cols]
+                parent_details = [NodeColumnInfo(name=c, type="string") for c in parent_cols]
             elif recipe_id in ["cron_trigger", "webhook_trigger"]:
                 parent_cols = ["timestamp", "trigger_time", "payload"]
                 parent_details = [NodeColumnInfo(name=c, type="string") for c in parent_cols]

@@ -31,8 +31,16 @@ class SourceSpec(BaseModel):
     position: Optional[Dict[str, Any]] = Field(None, description="Canvas position to keep")
 
 
+class CanvasSpec(BaseModel):
+    """The canvas as it is now (configure_node / extend_from_node)."""
+    nodes: List[Dict[str, Any]] = Field(default_factory=list, description="Canvas nodes: id, recipe_id, label, config, position")
+    edges: List[Dict[str, Any]] = Field(default_factory=list, description="Canvas edges: source, target, sourceHandle")
+    node_configs: Optional[Dict[str, Any]] = Field(None, description="Optional per-node settings, merged over each node's config")
+
+
 class RecommendationRequest(BaseModel):
-    mode: Optional[str] = Field(None, description="'build' (default). 'configure_node' and 'extend_from_node' are planned (phase 2).")
+    mode: Optional[str] = Field(None, description="'build' (default): a pipeline onto sources. 'configure_node': settings for "
+                                "target_node_id. 'extend_from_node': new steps after target_node_id. The node modes need canvas.")
     sources: Optional[List[SourceSpec]] = Field(None, description="One or more configured sources. The pipeline is built onto them.")
     dataset_id: Optional[str] = Field(None, description="Optional ID of an uploaded dataset")
     workflow_id: Optional[str] = Field(None, description="Optional ID of active workbook to preserve")
@@ -43,6 +51,12 @@ class RecommendationRequest(BaseModel):
     task_type: Optional[str] = Field(None, description="Optional forced task: 'classification', 'regression', 'time_series_forecasting', 'anomaly_detection'")
     preset: Optional[str] = Field("balanced", description="Optimization preset: 'balanced', 'speed', 'accuracy', 'explainability'")
     dataframe_records: Optional[List[Dict[str, Any]]] = Field(None, description="Optional inline list of records to profile")
+    canvas: Optional[CanvasSpec] = Field(None, description="Required for configure_node / extend_from_node: the current canvas.")
+    target_node_id: Optional[str] = Field(None, description="Required for configure_node / extend_from_node: the selected node's id.")
+    session_id: Optional[str] = Field(None, description="Optional: the canvas test session, so columns of steps already "
+                                      "tested come from their real output.")
+    answers: Optional[List[Dict[str, Any]]] = Field(None, description="Answers to a needs_clarification reply: "
+                                                    "[{'question', 'answer', 'field'}] (echo each question's 'field').")
 
 
 class AutoWireRequest(BaseModel):
@@ -64,8 +78,11 @@ async def recommend_pipeline(
     # Recommend AI v2: build onto the user's sources. Old requests (dataset_id / dataframe_records
     # + query) are mapped to one source and use the same builder.
     sources = [s.model_dump() for s in (payload.sources or [])]
-    if not sources and payload.dataset_id:
-        sources = [{"node_id": "node_csv", "recipe_id": "csv_loader", "config": {"dataset_id": payload.dataset_id}}]
+    # A dataset picked at the top of the window is a source too, also when other sources were
+    # added (it used to be dropped then), unless one of them already is that dataset.
+    if payload.dataset_id and not any(str((s.get("config") or {}).get("dataset_id") or "") == str(payload.dataset_id)
+                                      for s in sources):
+        sources.insert(0, {"node_id": "node_csv", "recipe_id": "csv_loader", "config": {"dataset_id": payload.dataset_id}})
     elif not sources and payload.dataframe_records:
         sources = [{"node_id": "node_data", "recipe_id": "manual_data_entry", "config": {"data": payload.dataframe_records}}]
     legacy_request = not payload.sources and not payload.mode
@@ -73,7 +90,9 @@ async def recommend_pipeline(
         import asyncio
         from backend.app.recommendation.workflow_builder import build_pipeline
         hints = {"target_column": payload.target_column, "time_column": payload.time_column, "task_type": payload.task_type}
-        built = await asyncio.to_thread(build_pipeline, payload.query or "", sources, payload.mode or "build", hints)
+        built = await asyncio.to_thread(
+            build_pipeline, payload.query or "", sources, payload.mode or "build", hints, payload.answers,
+            payload.canvas.model_dump() if payload.canvas else None, payload.target_node_id, payload.session_id)
         if not (legacy_request and built.get("status") == "llm_unavailable"):
             return await _with_workbook_identity(built, payload, request, db)
         # No AI provider answered: an old-style request still gets the previous recommendation.

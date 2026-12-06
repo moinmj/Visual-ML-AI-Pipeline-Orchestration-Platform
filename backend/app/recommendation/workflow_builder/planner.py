@@ -37,7 +37,7 @@ SKELETONS: Dict[str, str] = {
         "trigger source -> agent_guardrail when the query mentions PII or safety -> a hub (chatbot_endpoint for chat, "
         "multi_agent_orchestrator otherwise) with workers (e.g. document_qa_agent), each with hub->worker and "
         "worker->hub edges -> ONE exit edge to the reply destination on the same channel as the trigger "
-        "(telegram_trigger -> telegram, email trigger -> gmail)."
+        "(telegram_trigger -> telegram, teams_trigger -> ms_teams_notifier, email trigger -> gmail)."
     ),
 }
 
@@ -84,10 +84,16 @@ def understand_request(query: str, sources: List[Dict[str, Any]]) -> Dict[str, A
         '{"pattern": one of ' + json.dumps(list(PATTERNS)) + ', '
         '"capabilities": [short words for what the pipeline must do, e.g. "impute", "email", "web search"], '
         '"task_type": "classification"|"regression"|null, "target_column": a column name from the sources or null, '
-        '"time_column": a column name or null, "merge": {"type": "join"|"append", "keys": [column names]} or null}. '
-        "Use only column names that appear in the sources."
+        '"time_column": a column name or null, "merge": {"type": "join"|"append", "keys": [column names]} or null, '
+        '"clear": true|false, "unclear_reason": string|null, '
+        '"questions": [{"question": "...", "reason": "...", "field": "target_column"|"time_column"|"task_type"|null, '
+        '"options": [short choices, e.g. column names]}]}. '
+        "Use only column names that appear in the sources. Set clear=false (with 1-3 questions) ONLY when the "
+        "request is gibberish, says nothing concrete to build, asks for something these sources cannot be used "
+        "for (e.g. a weather forecast from a sales table with no weather data), or leaves a choice open that "
+        "decides the whole pipeline. Otherwise clear=true and questions=[]."
     )
-    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 600)
+    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 900)
     parsed = _parse(res.get("content"))
     if not parsed or parsed.get("pattern") not in PATTERNS:
         out = heuristic_intent(query, sources)
@@ -111,13 +117,23 @@ PLAN_FORMAT = (
 )
 
 
-def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]], catalog: str) -> Tuple[str, str]:
+_RULE1_BUILD = (
+    "1. The sources are given and already configured. Reference them by their node_id; never add, change or "
+    "re-declare a source node. Sources have no incoming edges.\n")
+_RULE1_EXTEND = (
+    "1. The pipeline already exists up to the node given under Sources; you add the NEXT steps after it. Start "
+    "from that node's node_id; never add, change or re-declare it, and never repeat steps the existing pipeline "
+    "already has. It has no incoming edges. Do not connect to any other existing node.\n")
+
+
+def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]], catalog: str,
+                canvas_note: str = "") -> Tuple[str, str]:
+    """canvas_note (extend_from_node): the pipeline already on the canvas in front of the node."""
     pattern = intent.get("pattern", "transform")
     system = (
         "You are the pipeline architect of a visual workflow platform. Build ONE pipeline as JSON.\n"
         "RULES:\n"
-        "1. The sources are given and already configured. Reference them by their node_id; never add, change or "
-        "re-declare a source node. Sources have no incoming edges.\n"
+        + (_RULE1_EXTEND if canvas_note else _RULE1_BUILD) +
         "2. Use only recipe_ids from the CATALOG, with settings from their listed params (* = required).\n"
         "3. Use only column names that appear in the sources' columns (or that an earlier step creates).\n"
         "4. Never invent credentials, email addresses, phone numbers, chat ids, channel names, URLs or file paths "
@@ -130,7 +146,9 @@ def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]
     )
     user = (
         f"Request: {query}\n\nWhat the request needs: {json.dumps({k: intent.get(k) for k in ('pattern', 'capabilities', 'task_type', 'target_column', 'time_column', 'merge') if intent.get(k)})}\n\n"
-        "Sources (column summaries; sample values are masked; settings have secrets removed):\n"
+        + (f"Existing pipeline in front of the node you continue from (do not repeat it):\n{canvas_note}\n\n"
+           if canvas_note else "")
+        + "Sources (column summaries; sample values are masked; settings have secrets removed):\n"
         + json.dumps(sources, default=str)
     )
     return system, user

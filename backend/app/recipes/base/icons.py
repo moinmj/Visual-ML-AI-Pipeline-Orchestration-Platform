@@ -1424,6 +1424,12 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "color": "#0284C7",
         "label": "Web Scraper",
     },
+    "teams_trigger": {
+        "icon": "ms-teams",
+        "svg": "ms-teams.svg",
+        "color": "#6264A7",
+        "label": "Microsoft Teams Trigger",
+    },
     "telegram_trigger": {
         "icon": "telegram",
         "svg": "telegram.svg",

@@ -80,8 +80,69 @@ def _mentioned(value: Any, haystack: str) -> bool:
     return bool(text) and text in haystack
 
 
+# Placeholders the prompts show instead of real values (context.prompt_settings); never a real setting.
+_PLACEHOLDER_RE = re.compile(r"^\[(set|\d+ rows|text, \d+ chars)\]$")
+
+
+def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str], cfg_in: Dict[str, Any],
+                   haystack: str, r: CheckResult, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One node's settings from the LLM. Unknown keys dropped, values coerced, invented credentials
+    and contacts moved to needs_setup, enums checked; then required settings on the result.
+    base: the node's current settings (configure mode); cfg_in then holds only the changes, and the
+    returned config is base with the accepted changes."""
+    cfg: Dict[str, Any] = dict(base or {})
+    for key, value in cfg_in.items():
+        spec = props.get(key)
+        if spec is None:
+            r.warnings.append(f"Node '{nid}': dropped unknown setting '{key}'.")
+            continue
+        if isinstance(value, str) and _PLACEHOLDER_RE.match(value.strip()):
+            continue   # the LLM echoed a placeholder: keep what is there
+        value = _coerce(value, spec)
+        if _SECRET_KEY_RE.search(key) and _filled(value):
+            r.needs_setup.append({"node_id": nid, "field": key, "why": "Credential: enter it in the node settings."})
+            continue
+        if _CONTACT_KEY_RE.search(key) and _filled(value) and not _mentioned(value, haystack):
+            r.needs_setup.append({"node_id": nid, "field": key, "why": "Not given in the request; enter it in the node settings."})
+            continue
+        enum = spec.get("enum")
+        if isinstance(enum, list) and enum and _filled(value) and not isinstance(value, (list, dict)) and value not in enum:
+            r.errors.append(f"Node '{nid}': setting '{key}' must be one of {enum[:12]}, not '{value}'.")
+            continue
+        cfg[key] = value
+    for key in required:
+        if _filled(cfg.get(key)) or _filled((props.get(key) or {}).get("default")):
+            continue
+        if _SECRET_KEY_RE.search(key) or _CONTACT_KEY_RE.search(key):
+            if not any(n["node_id"] == nid and n["field"] == key for n in r.needs_setup):
+                r.needs_setup.append({"node_id": nid, "field": key, "why": "Required; enter it in the node settings."})
+        else:
+            title = (props.get(key) or {}).get("title") or key
+            r.errors.append(f"Node '{nid}': required setting '{key}' ({title}) is empty.")
+    return cfg
+
+
+def column_errors(nid: str, config: Dict[str, Any], allowed: Set[str], keys: Optional[Set[str]] = None) -> List[Tuple[str, str, str]]:
+    """(node, setting, column) for every column a setting names that is not in allowed."""
+    out = []
+    for key, value in config.items():
+        if keys is not None and key not in keys:
+            continue
+        if _COLUMN_KEY_RE.search(key) and not _CREATES_COLUMN_RE.search(key):
+            for col in _column_names(value):
+                if col not in allowed and col != "*":
+                    out.append((nid, key, col))
+    return out
+
+
+def created_columns(config: Dict[str, Any]) -> Set[str]:
+    return {v.strip() for k, v in config.items() if _CREATES_COLUMN_RE.search(k) and isinstance(v, str)}
+
+
 def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info: List[Dict[str, Any]],
-               query: str) -> CheckResult:
+               query: str, reserved_ids: Set[str] = frozenset()) -> CheckResult:
+    """reserved_ids: ids of other nodes already on the canvas (extend mode); new nodes may not reuse
+    them or connect to them."""
     r = CheckResult()
     source_ids = [str(s["node_id"]) for s in sources]
     source_set = set(source_ids)
@@ -115,6 +176,10 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
         if nid in seen:
             r.errors.append(f"Node id '{nid}' is used twice.")
             continue
+        if nid in reserved_ids:
+            r.errors.append(f"Node id '{nid}' is already used on the canvas; give the new node another id. "
+                            "Do not change or connect to existing nodes.")
+            continue
         seen.add(nid)
         if not recipe_registry.has(rid):
             r.errors.append(f"Node '{nid}': unknown recipe_id '{rid}'. Use one from the catalog.")
@@ -129,33 +194,7 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
         props = (meta.parameters_schema or {}).get("properties") or {}
         required = set((meta.parameters_schema or {}).get("required") or [])
         cfg_in = raw.get("config") if isinstance(raw.get("config"), dict) else {}
-        cfg: Dict[str, Any] = {}
-        for key, value in cfg_in.items():
-            spec = props.get(key)
-            if spec is None:
-                r.warnings.append(f"Node '{nid}': dropped unknown setting '{key}'.")
-                continue
-            value = _coerce(value, spec)
-            if _SECRET_KEY_RE.search(key) and _filled(value):
-                r.needs_setup.append({"node_id": nid, "field": key, "why": "Credential: enter it in the node settings."})
-                continue
-            if _CONTACT_KEY_RE.search(key) and _filled(value) and not _mentioned(value, haystack):
-                r.needs_setup.append({"node_id": nid, "field": key, "why": "Not given in the request; enter it in the node settings."})
-                continue
-            enum = spec.get("enum")
-            if isinstance(enum, list) and enum and _filled(value) and not isinstance(value, (list, dict)) and value not in enum:
-                r.errors.append(f"Node '{nid}': setting '{key}' must be one of {enum[:12]}, not '{value}'.")
-                continue
-            cfg[key] = value
-        for key in required:
-            if _filled(cfg.get(key)) or _filled((props.get(key) or {}).get("default")):
-                continue
-            if _SECRET_KEY_RE.search(key) or _CONTACT_KEY_RE.search(key):
-                if not any(n["node_id"] == nid and n["field"] == key for n in r.needs_setup):
-                    r.needs_setup.append({"node_id": nid, "field": key, "why": "Required; enter it in the node settings."})
-            else:
-                title = (props.get(key) or {}).get("title") or key
-                r.errors.append(f"Node '{nid}': required setting '{key}' ({title}) is empty.")
+        cfg = check_settings(nid, rid, props, required, cfg_in, haystack, r)
         r.nodes.append({
             "id": nid, "recipe_id": rid, "label": str(raw.get("label") or meta.name)[:60],
             "config": cfg, "explanation": str(raw.get("explanation") or "")[:300],
@@ -167,16 +206,10 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
     if known_cols is not None:
         created: Set[str] = set()
         for n in r.nodes:
-            for key, value in n["config"].items():
-                if _CREATES_COLUMN_RE.search(key) and isinstance(value, str):
-                    created.add(value.strip())
+            created |= created_columns(n["config"])
         allowed = known_cols | created
         for n in r.nodes:
-            for key, value in n["config"].items():
-                if _COLUMN_KEY_RE.search(key) and not _CREATES_COLUMN_RE.search(key):
-                    for col in _column_names(value):
-                        if col not in allowed and col != "*":
-                            r.column_errors.append((n["id"], key, col))
+            r.column_errors.extend(column_errors(n["id"], n["config"], allowed))
 
     # ── edges ──
     pairs: Set[Tuple[str, str]] = set()
@@ -184,6 +217,10 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
         if not isinstance(e, dict):
             continue
         src, tgt = str(e.get("source") or ""), str(e.get("target") or "")
+        if src in reserved_ids or tgt in reserved_ids:
+            r.errors.append(f"Edge {src} -> {tgt}: connect only new nodes and the node you continue from; "
+                            "existing canvas nodes cannot be wired to.")
+            continue
         if src not in node_ids or tgt not in node_ids:
             r.errors.append(f"Edge {src} -> {tgt} points to a node that does not exist.")
             continue

@@ -34,15 +34,8 @@ def _get_env_or_setting(key: str, default: str = "") -> str:
 
 def _collect_groq_keys() -> List[str]:
     keys: List[str] = []
-    for k in [
-        "GROQ_API_KEY",
-        "GROQ_API_KEY_1",
-        "GROQ_API_KEY_2",
-        "GROQ_API_KEY_3",
-        "GROQ_API_KEY_4",
-        "GROQ_API_KEY_5",
-        "GROQ_API_KEY_6",
-    ]:
+    candidates = ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(1, 21)]
+    for k in candidates:
         v = _get_env_or_setting(k)
         if v and v not in keys:
             keys.append(v)

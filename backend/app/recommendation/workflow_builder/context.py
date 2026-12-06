@@ -36,6 +36,10 @@ _SECRET_COLUMN_RE = re.compile(r"(pass(word|wd)?|secret|token|api[_-]?key|card|c
 _RUNNABLE_SUBGROUPS = {"load", "database & warehouse connectors", "data lake & object storage",
                        "cloud storage connectors"}
 _RUNNABLE_IDS = {"web_scraper", "rss_atom_aggregator"}
+# Paid or metered APIs: every call costs credits or quota, so a recommendation never calls them;
+# their declared columns are used instead.
+METERED_IDS = {"dataforseo_connector", "google_ads_connector", "meta_ads_connector",
+               "twitter_connector", "linkedin_connector"}
 
 
 # ── Secrets ─────────────────────────────────────────────────────────────────────────────
@@ -184,6 +188,8 @@ def _model_source_ok(ms: Any) -> bool:
 
 # ── Columns ─────────────────────────────────────────────────────────────────────────────
 def _runnable(meta: Any) -> bool:
+    if meta.recipe_id in METERED_IDS:
+        return False
     if meta.recipe_id in _RUNNABLE_IDS:
         return True
     if str(meta.subgroup or "").lower() in _RUNNABLE_SUBGROUPS:
