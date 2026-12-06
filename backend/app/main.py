@@ -38,6 +38,7 @@ from backend.app.auth.router import router as auth_router
 from backend.app.tenant_data.router import router as tenant_data_router
 from backend.app.credentials.router import router as credentials_router
 from backend.app.workflows.telegram_router import telegram_router
+from backend.app.workflows.teams_router import teams_router
 from backend.app.voice.router import voice_router
 
 
@@ -174,6 +175,7 @@ app.include_router(auth_router, prefix=settings.API_V1_STR)
 app.include_router(tenant_data_router, prefix=settings.API_V1_STR)
 app.include_router(credentials_router, prefix=settings.API_V1_STR)
 app.include_router(telegram_router, prefix=settings.API_V1_STR)
+app.include_router(teams_router, prefix=settings.API_V1_STR)
 app.include_router(voice_router, prefix=settings.API_V1_STR)
 app.include_router(endpoint_router)
 app.include_router(endpoint_router, prefix=settings.API_V1_STR)

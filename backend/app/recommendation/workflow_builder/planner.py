@@ -37,7 +37,7 @@ SKELETONS: Dict[str, str] = {
         "trigger source -> agent_guardrail when the query mentions PII or safety -> a hub (chatbot_endpoint for chat, "
         "multi_agent_orchestrator otherwise) with workers (e.g. document_qa_agent), each with hub->worker and "
         "worker->hub edges -> ONE exit edge to the reply destination on the same channel as the trigger "
-        "(telegram_trigger -> telegram, email trigger -> gmail)."
+        "(telegram_trigger -> telegram, teams_trigger -> ms_teams_notifier, email trigger -> gmail)."
     ),
 }
 

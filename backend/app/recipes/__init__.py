@@ -109,6 +109,7 @@ from backend.app.recipes.triggers.webhook_trigger import WebhookTriggerRecipe
 from backend.app.recipes.triggers.telegram_trigger import TelegramTriggerRecipe
 from backend.app.recipes.triggers.cron_trigger import CronScheduleTriggerRecipe
 from backend.app.recipes.triggers.email_trigger_imap import EmailTriggerIMAPRecipe
+from backend.app.recipes.triggers.teams_trigger import TeamsTriggerRecipe
 
 # Flow Control Recipes
 from backend.app.recipes.flow_control.if_condition import IfConditionRecipe
@@ -284,6 +285,7 @@ def register_all_recipes():
     recipe_registry.register(TelegramTriggerRecipe())
     recipe_registry.register(CronScheduleTriggerRecipe())
     recipe_registry.register(EmailTriggerIMAPRecipe())
+    recipe_registry.register(TeamsTriggerRecipe())
     recipe_registry.register(ColumnSelectorRecipe())
     recipe_registry.register(DataTypeConverterRecipe())
     recipe_registry.register(DuplicateRemoverRecipe())
