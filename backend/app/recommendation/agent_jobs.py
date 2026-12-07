@@ -51,6 +51,8 @@ class AgentJobManager:
         user_id: Optional[str] = None,
         requested_target: Optional[str] = None,
         requested_task_type: Optional[str] = None,
+        column_roles: Optional[Dict[str, Any]] = None,
+        explore_all_attempts: bool = False,
     ) -> str:
         if not self._capacity.acquire(blocking=False):
             raise AgentQueueFullError("Agent worker capacity is full; retry the request shortly.")
@@ -82,6 +84,8 @@ class AgentJobManager:
                 requested_task_type,
                 tenant_id,
                 user_id,
+                column_roles,
+                explore_all_attempts,
             )
         except RuntimeError as exc:
             with self._lock:
@@ -114,6 +118,8 @@ class AgentJobManager:
         requested_task_type: Optional[str],
         tenant_id: int,
         user_id: Optional[str],
+        column_roles: Optional[Dict[str, Any]] = None,
+        explore_all_attempts: bool = False,
     ) -> None:
         started = time.monotonic()
         # Worker threads do not inherit the request's context, so set the caller's
@@ -128,6 +134,7 @@ class AgentJobManager:
             max_attempts=max_attempts,
             target_column=requested_target,
             task_type=requested_task_type,
+            explore_all_attempts=explore_all_attempts,
         )
         with self._lock:
             job = self._jobs.get(job_id)
@@ -148,6 +155,8 @@ class AgentJobManager:
                         tenant_id=tenant_id,
                         user_id=user_id,
                         job_id=job_id,
+                        column_roles=column_roles,
+                        explore_all_attempts=explore_all_attempts,
                     )
                 )
             with self._lock:
@@ -201,6 +210,8 @@ class AgentJobManager:
         tenant_id: int,
         user_id: Optional[str] = None,
         job_id: Optional[str] = None,
+        column_roles: Optional[Dict[str, Any]] = None,
+        explore_all_attempts: bool = False,
     ) -> Dict[str, Any]:
         from backend.app.infrastructure.storage.storage_manager import storage_manager
         from backend.app.recommendation.agent_graph import run_pipeline_agent
@@ -212,7 +223,7 @@ class AgentJobManager:
             raise ValueError("The agent planner requires dataset column names to be strings.")
         if dataframe.empty or len(dataframe.columns) < 2:
             raise ValueError(
-                "Supervised planning requires a non-empty dataset with a target and at least one feature column."
+                "Planning requires a non-empty dataset with at least two columns."
             )
         if requested_target and requested_target not in dataframe.columns:
             raise ValueError(f"Target column '{requested_target}' is not present in the dataset.")
@@ -225,6 +236,8 @@ class AgentJobManager:
             max_attempts=max_attempts,
             requested_target=requested_target,
             requested_task_type=requested_task_type,
+            column_roles=column_roles,
+            explore_all_attempts=explore_all_attempts,
         )
         with_frontend_workflow(result)  # best candidate's workflow in the frontend's shape
         # Keep the run's query + summary in the database. A failed save returns None and

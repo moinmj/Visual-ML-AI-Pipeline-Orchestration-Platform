@@ -15,6 +15,7 @@ from backend.app.recommendation.agent_jobs import (
     AgentJobManager,
     AgentQueueFullError,
 )
+from backend.app.recommendation.pipeline_families import recipe_runtime_available
 from backend.app.recommendation.agent_service import (
     AgentPlanningError,
     agent_provider_available,
@@ -51,6 +52,7 @@ def test_agent_tools_discover_registered_trainers_for_requested_task():
         metadata.recipe_id
         for metadata in recipe_registry.list_all(category="training")
         if "model" not in metadata.input_types  # stackers/tuners need an existing model
+        and recipe_runtime_available(metadata.recipe_id)  # its ML package is installed
         and "regression"
         in recipe_registry.get(metadata.recipe_id)
         .get_schema()
@@ -58,10 +60,13 @@ def test_agent_tools_discover_registered_trainers_for_requested_task():
         .get("task_type", {})
         .get("enum", [])
     }
+    # Refiners (hyperparameter_tuner, model_calibration) take an existing model as input; they
+    # are offered as an optional step after the trainer, not as trainers.
     offered_trainers = {
         recipe_id
         for recipe_id in recipe_tools.values()
         if recipe_registry.get(recipe_id).category == "training"
+        and "model" not in recipe_registry.get(recipe_id).input_types
     }
     assert offered_trainers == expected_regression_trainers
     assert "select_recipe_random_forest_trainer" in recipe_tools
