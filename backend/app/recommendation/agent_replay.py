@@ -59,15 +59,21 @@ class ReplayStep:
 @dataclass(frozen=True)
 class ReplaySpec:
     task_type: str
-    target_column: str
+    target_column: Optional[str]
     steps: List[ReplayStep]
     fingerprint: Optional[str]
+    column_roles: Optional[Dict[str, Any]] = None
 
 
 _STEPS_MARKER = "Planned steps, in this order: "
 _HEADER_RE = re.compile(
     r"Supervised (\w+) pipeline that predicts the target column '(.*?)'\.\s+(?:It was planned|Planned steps)"
 )
+# Non-supervised families: "<Label> pipeline (problem type 'clustering') [that models the target column 'x']."
+_FAMILY_HEADER_RE = re.compile(
+    r"pipeline \(problem type '(\w+)'\)(?: that models the target column '(.*?)')?\."
+)
+_ROLES_MARKER = "Column roles: "
 _STEP_RE = re.compile(r"(\d+)\) (\S+) \(tool (\S+)\) with exactly these arguments ")
 _FINGERPRINT_RE = re.compile(r"Pipeline fingerprint: ([0-9a-f]{8,64})")
 _UNREADABLE = "This summary does not follow the expected format, so it cannot be replayed."
@@ -77,7 +83,7 @@ def parse_plan_summary(text: str) -> ReplaySpec:
     """Read task type, target, steps and fingerprint back out of a saved summary paragraph."""
     if not text or not text.strip():
         raise AgentReplayError("The saved summary is empty.")
-    header = _HEADER_RE.search(text)
+    header = _HEADER_RE.search(text) or _FAMILY_HEADER_RE.search(text)
     start = text.find(_STEPS_MARKER)
     if not header or start < 0:
         raise AgentReplayError(_UNREADABLE)
@@ -86,6 +92,13 @@ def parse_plan_summary(text: str) -> ReplaySpec:
         raise AgentReplayError(f"Unsupported task type '{task_type}' in the saved summary.")
 
     decoder = json.JSONDecoder()
+    column_roles: Optional[Dict[str, Any]] = None
+    roles_at = text.find(_ROLES_MARKER)
+    if 0 <= roles_at < start:
+        try:
+            column_roles, _ = decoder.raw_decode(text, roles_at + len(_ROLES_MARKER))
+        except json.JSONDecodeError as exc:
+            raise AgentReplayError("Could not read the column roles in the saved summary.") from exc
     position = start + len(_STEPS_MARKER)
     steps: List[ReplayStep] = []
     while True:
@@ -112,7 +125,13 @@ def parse_plan_summary(text: str) -> ReplaySpec:
         raise AgentReplayError(_UNREADABLE)
 
     fingerprint = _FINGERPRINT_RE.search(text)
-    return ReplaySpec(task_type, target_column, steps, fingerprint.group(1) if fingerprint else None)
+    return ReplaySpec(
+        task_type,
+        target_column,
+        steps,
+        fingerprint.group(1) if fingerprint else None,
+        column_roles if isinstance(column_roles, dict) else None,
+    )
 
 
 def _check_spec(spec: ReplaySpec, dataset_context: Dict[str, Any]) -> None:
@@ -123,7 +142,10 @@ def _check_spec(spec: ReplaySpec, dataset_context: Dict[str, Any]) -> None:
                 f"Recipe '{step.recipe_id}' from this summary is no longer registered."
             )
     columns = set((dataset_context.get("columns") or {}).keys())
-    needed = [spec.target_column]
+    needed = [spec.target_column] if spec.target_column else []
+    for value in (spec.column_roles or {}).values():
+        if isinstance(value, str):
+            needed.append(value)
     for step in spec.steps:
         if isinstance(step.arguments.get("columns"), list):
             needed.extend(step.arguments["columns"])
@@ -274,6 +296,7 @@ async def _replay(
             target_column=spec.target_column,
             recipe_selections=selections,
             task_type=spec.task_type,
+            column_roles=spec.column_roles,
         )
     except AgentPlanningError as exc:
         raise AgentReplayError(f"The saved pipeline can no longer be built: {exc}") from exc
@@ -286,6 +309,7 @@ async def _replay(
         dataset_context,
         source="replay",
         user_request=user_request,
+        column_roles=spec.column_roles,
     )
     actual = plan_summary["fingerprint"]
     verified = expected is not None and actual == expected

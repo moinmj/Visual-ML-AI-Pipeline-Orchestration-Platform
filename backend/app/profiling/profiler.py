@@ -147,7 +147,7 @@ class DataProfiler:
                     if variances:
                         inferred_target = max(variances, key=variances.get)
 
-        inferred_target = inferred_target or (candidates[-1] if candidates else (list(df.columns)[-1] if df.columns else None))
+        inferred_target = inferred_target or (candidates[-1] if candidates else (df.columns[-1] if len(df.columns) else None))
 
         return {
             "row_count": row_count,
