@@ -14,14 +14,15 @@ same safe reads as build mode) and from the schema inferencer for the steps afte
 Secrets are stripped and samples masked exactly as in build mode.
 """
 import json
+import re
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.app.core.logging import logger
 from backend.app.recipes.base.registry import recipe_registry
 from backend.app.recommendation.workflow_builder import clarify, planner
-from backend.app.recommendation.workflow_builder.checker import (CheckResult, check_settings, column_errors,
-                                                                 created_columns)
+from backend.app.recommendation.workflow_builder.checker import (_HINT_WORDS, CheckResult, _model_step,
+                                                                 check_settings, column_errors, created_columns)
 from backend.app.recommendation.workflow_builder.context import (MAX_COLUMNS_IN_PROMPT, _declared_columns,
                                                                  check_source, prompt_settings, read_source)
 from backend.app.recommendation.workflow_builder.layout import DY, finish_edges, layout
@@ -117,9 +118,11 @@ def _source_info(node: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]], ids: Set[str],
-                   session_id: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Set[str]]:
+                   session_id: Optional[str] = None, rows_out: Optional[Dict[str, int]] = None
+                   ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Set[str]]:
     """Inferred output schema per node in ids (the selected node and everything in front of it).
-    Returns (schemas, source summaries by column name, ids whose columns are unknown)."""
+    Returns (schemas, source summaries by column name, ids whose columns are unknown); rows_out
+    gets the row count of each start node whose data was read."""
     from backend.app.workflows.schema_inference import WorkflowSchemaInferencer as Inf
     from backend.app.workflows.schemas import NodeColumnInfo, NodeInferredSchema, NodePortSchema
     incoming: Dict[str, List[Dict[str, str]]] = defaultdict(list)
@@ -133,6 +136,8 @@ def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]]
         node = nodes[nid]
         if not incoming[nid]:
             info = _source_info(node)
+            if rows_out is not None and isinstance(info.get("row_count"), int):
+                rows_out[nid] = info["row_count"]
             cols = [c for c in info.get("columns") or [] if c.get("name")]
             if info.get("column_source") == "unknown" or info.get("more_columns"):
                 unknown.add(nid)
@@ -202,9 +207,12 @@ def _prepare(query: str, canvas: Dict[str, Any], target_node_id: Optional[str], 
     if "canvas" in (meta.roles or []):
         return _status("error", mode, message=f"'{meta.name}' is a canvas note, not a pipeline step."), {}
     front = _ancestors(target, edges)
-    schemas, summaries, unknown = canvas_columns(nodes, edges, front | {target}, session_id)
+    rows: Dict[str, int] = {}
+    schemas, summaries, unknown = canvas_columns(nodes, edges, front | {target}, session_id, rows_out=rows)
+    starts = [i for i in front | {target} if not any(e["target"] == i for e in edges)]
     return None, {"nodes": nodes, "edges": edges, "target": target, "node": node, "meta": meta, "front": front,
                   "schemas": schemas, "summaries": summaries, "unknown": unknown,
+                  "row_count": min(rows[i] for i in starts) if starts and all(i in rows for i in starts) else None,
                   "order": [i for i in _topo(front, edges)]}
 
 
@@ -274,6 +282,16 @@ def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_
     if input_names is not None:
         allowed = input_names | created_columns(new_cfg)
         r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted)))
+    target = accepted.get("target_column")
+    hint = (ctx["summaries"].get(str(target)) or {}).get("hint") if isinstance(target, str) else None
+    if hint in _HINT_WORDS and _model_step(node["recipe_id"]):
+        r.errors.append(f"'{target}' is {_HINT_WORDS[hint]}, so a model cannot learn to predict it. "
+                        "Use another target column, one with a few repeating values or a number.")
+        accepted.pop("target_column", None)        # never kept, even if the repairs do not fix it
+        if "target_column" in node["config"]:
+            new_cfg["target_column"] = node["config"]["target_column"]
+        else:
+            new_cfg.pop("target_column", None)
     for item in reply.get("needs_setup") or []:
         if isinstance(item, dict) and item.get("field") and not any(x["field"] == item["field"] for x in r.needs_setup):
             r.needs_setup.append({"node_id": node["id"], "field": str(item["field"]), "why": str(item.get("why") or "")[:200]})
@@ -391,11 +409,35 @@ def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optiona
             "column_source": "canvas" if known else "unknown"}
     if len(out_names) > MAX_COLUMNS_IN_PROMPT:
         info["more_columns"] = len(out_names) - MAX_COLUMNS_IN_PROMPT
+    if ctx.get("row_count") is not None:
+        info["row_count"] = ctx["row_count"]
     start = {"node_id": target, "recipe_id": node["recipe_id"], "label": info["label"], "config": node["config"]}
     reserved = set(ctx["nodes"]) - {target}
     note = _canvas_note(ctx["order"] + [target], ctx["nodes"])
-    built = run_stages(query, [start], [info], hints, answers, reserved_ids=reserved, canvas_note=note)
+    new_sources = requested_sources(query, meta)
+    copied: List[str] = []
+    same_data = bool(_SAME_DATA_RE.search(str(query)))
+
+    def prefill(plan: Dict[str, Any]) -> None:
+        """A new source of the selected node's recipe, when the request says 'same data', gets
+        the selected node's settings (on the server: they never pass through the LLM)."""
+        if not (same_data and node["recipe_id"] in new_sources):
+            return
+        for raw in plan.get("nodes") or []:
+            if isinstance(raw, dict) and raw.get("recipe_id") == node["recipe_id"] and raw.get("id") != target:
+                raw["config"] = dict(node["config"])
+                if known:
+                    raw["_columns"] = list(out_names)
+                if raw.get("id") not in copied:
+                    copied.append(str(raw.get("id")))
+
+    built = run_stages(query, [start], [info], hints, answers, reserved_ids=reserved, canvas_note=note,
+                       new_source_recipes=new_sources, prefill=prefill)
     built["mode"] = mode
+    dag_ids = {n["id"] for n in (built.get("recommended_dag") or {}).get("nodes") or []}
+    for cid in copied:
+        if cid in dag_ids:
+            built.setdefault("warnings", []).insert(0, f"New node '{cid}' uses the same data as '{target}' (settings copied).")
     built["from_node_id"] = target
     built.pop("sources", None)
     dag = built.get("recommended_dag")
@@ -410,6 +452,31 @@ def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optiona
     built["needs_setup"] = [x for x in built.get("needs_setup") or [] if x.get("node_id") != target]
     logger.info(f"extend_from_node: {built.get('status')}, from={target}, {len(new_nodes)} new nodes")
     return built
+
+
+_ADD_RE = re.compile(r"\b(add|another|new|second|extra|duplicate|copy|also load|bring in)\b", re.IGNORECASE)
+_SAME_DATA_RE = re.compile(r"\b(same data|same rows|same records|same as (this|that|the)|duplicate|copy of (this|that|it)|"
+                           r"identical)\b", re.IGNORECASE)
+
+
+def requested_sources(query: str, start_meta: Any) -> Set[str]:
+    """Source recipes the request asks to add ('add another Manual Data Entry node with the same
+    data'): named sources, and the selected node's own recipe for 'same data'. Only these may
+    appear as new start nodes in extend_from_node."""
+    q = str(query or "").lower()
+    if not _ADD_RE.search(q):
+        return set()
+    out: Set[str] = set()
+    from backend.app.recommendation.workflow_builder.catalog import available_metas
+    for meta in available_metas():          # skips a recipe whose metadata cannot be built
+        if (meta.roles or []) != ["source"]:
+            continue
+        for name in {str(meta.name).lower(), meta.recipe_id.replace("_", " ")}:
+            if len(name) >= 5 and re.search(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", q):
+                out.add(meta.recipe_id)
+    if _SAME_DATA_RE.search(q) and (start_meta.roles or []) == ["source"]:
+        out.add(start_meta.recipe_id)
+    return out
 
 
 def _place(new_nodes: List[Dict[str, Any]], new_edges: List[Dict[str, Any]], start: Dict[str, Any],

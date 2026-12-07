@@ -135,7 +135,10 @@ def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]
         "RULES:\n"
         + (_RULE1_EXTEND if canvas_note else _RULE1_BUILD) +
         "2. Use only recipe_ids from the CATALOG, with settings from their listed params (* = required).\n"
-        "3. Use only column names that appear in the sources' columns (or that an earlier step creates).\n"
+        "3. Use only column names that appear in the sources' columns (or that an earlier step creates). Columns "
+        "with hint 'identifier' (names, ids, emails, phones) or 'free_text' (sentences) are never a model target and "
+        "never one-hot encoded; free text goes to text steps. Never encode or drop the target column before the "
+        "split and the trainer: list the encoder's columns explicitly.\n"
         "4. Never invent credentials, email addresses, phone numbers, chat ids, channel names, URLs or file paths "
         "that are not in the request. Leave that setting empty and add it to needs_setup.\n"
         "5. If part of the request cannot be done with the catalog, leave it out and list it in unsupported.\n"

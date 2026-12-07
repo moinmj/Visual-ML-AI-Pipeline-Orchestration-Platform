@@ -86,19 +86,22 @@ def recipe_line(meta: Any) -> str:
 
 
 def select_recipes(pattern: str, query: str, capabilities: Iterable[str] = (), n_sources: int = 1,
-                   budget_tokens: int = CATALOG_TOKEN_BUDGET) -> List[Any]:
+                   budget_tokens: int = CATALOG_TOKEN_BUDGET, extra_ids: Iterable[str] = ()) -> List[Any]:
     """Enabled, non-canvas recipes for this request, most relevant first, within the budget.
-    Sources are not offered: the pipeline's sources are the user's."""
+    Sources are not offered (the pipeline's sources are the user's), except extra_ids: source
+    recipes the request explicitly asks to add (extend_from_node)."""
+    extra_ids = set(extra_ids or ())
     cats = _PATTERN_CATEGORIES.get(pattern, [])
     weight = {c: len(cats) - i for i, c in enumerate(cats)}
     extras = set(_PATTERN_EXTRAS.get(pattern, set()))
     if n_sources > 1:
         extras.add("dataset_join")
+    extras |= extra_ids
     words = _tokens(query) | _tokens(" ".join(capabilities))
     scored = []
     for meta in available_metas():
         roles = meta.roles or []
-        if "canvas" in roles or roles == ["source"]:
+        if "canvas" in roles or (roles == ["source"] and meta.recipe_id not in extra_ids):
             continue
         hay = _tokens(f"{meta.recipe_id} {meta.name} {meta.description}")
         overlap = len(words & hay)

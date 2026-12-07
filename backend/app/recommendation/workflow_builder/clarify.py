@@ -109,17 +109,34 @@ def _known_columns(infos: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]
     return cols
 
 
-def _target_options(cols: List[Dict[str, Any]]) -> List[str]:
-    """Columns that could be a label: few distinct values or numeric, never id-like."""
-    picks = []
-    for c in cols:
-        name = str(c["name"])
-        if re.search(r"(^id$|_id$|^id_|uuid|email|phone|name$)", name, re.IGNORECASE):
-            continue
-        distinct = c.get("distinct")
-        if (isinstance(distinct, (int, float)) and 2 <= distinct <= 20) or c.get("type") == "numeric":
-            picks.append(name)
-    return picks or [str(c["name"]) for c in cols]
+# Minimum rows before a model step is proposed, per pattern.
+ML_MIN_ROWS = {"ml_supervised": 20, "ml_forecast": 12, "ml_unsupervised": 10}
+ML_SKIP = "Skip the model for now"
+ML_BUILD = "Build it anyway (I will add more data before running)"
+_CUE_RES = [
+    re.compile(r"\b([a-z][a-z0-9_]{1,30})\s+as\s+(?:the\s+|a\s+)?(?:target|label)\b"),
+    re.compile(r"\b(?:predict|predicting|forecast|forecasting|classify|target(?:\s+(?:column|variable))?\s*(?:is|=|:))\s+"
+               r"(?:the\s+|a\s+)?([a-z][a-z0-9_]{1,30})"),
+]
+_STOP = {"the", "a", "an", "it", "this", "that", "data", "model", "value", "values", "which", "what", "whether",
+         "if", "next", "how", "who", "when", "future", "some", "all"}
+# Choices the builder makes itself (merge type and keys, task type, encoders): never asked.
+_BUILDER_DECIDES_RE = re.compile(r"\b(join|merge|append|union|keys?|classification|regression|task type|algorithm|"
+                                 r"which model|model type|kind of model|type of (ml|model)|encod|scal|split)", re.IGNORECASE)
+
+
+def _bad_target(col: Dict[str, Any]) -> bool:
+    return col.get("hint") in ("identifier", "free_text")
+
+
+def _target_options(cols: List[Dict[str, Any]], exclude: Any = ()) -> List[str]:
+    """Columns that could be a label: few distinct values or numeric; never ids, names, contacts
+    or free text."""
+    ok = [c for c in cols if str(c["name"]) not in exclude and not _bad_target(c)
+          and not re.search(r"(^id$|_id$|^id_|uuid|email|phone|name$)", str(c["name"]), re.IGNORECASE)]
+    picks = [str(c["name"]) for c in ok
+             if (isinstance(c.get("distinct"), (int, float)) and 2 <= c["distinct"] <= 20) or c.get("type") == "numeric"]
+    return picks or [str(c["name"]) for c in ok] or [str(c["name"]) for c in cols if str(c["name"]) not in exclude]
 
 
 def _mentioned_columns(query: str, names: List[str]) -> List[str]:
@@ -133,17 +150,90 @@ def _mentioned_columns(query: str, names: List[str]) -> List[str]:
     return out
 
 
-def data_questions(intent: Dict[str, Any], infos: List[Dict[str, Any]], query: str = "") -> List[Dict[str, Any]]:
-    """What the request needs from the data and the data does not settle. A target the request
-    names (exactly one column mentioned) is filled into the intent instead of asked."""
+def resolve_column(word: str, names: Any) -> Optional[str]:
+    """The column a word most likely means: exact, then a close spelling ('query' -> 'inquiry'),
+    then a unique containing name. None when nothing is close or it is ambiguous."""
+    import difflib
+    w = str(word or "").strip().lower()
+    if len(w) < 3:
+        return None
+    lower = {str(n).lower(): str(n) for n in names}
+    spaced = {k.replace("_", " "): v for k, v in lower.items()}
+    if w in lower or w in spaced:
+        return lower.get(w) or spaced[w]
+    close = difflib.get_close_matches(w, list(lower), n=2, cutoff=0.6)
+    if len(close) == 1 or (len(close) == 2 and difflib.SequenceMatcher(None, w, close[0]).ratio()
+                           > difflib.SequenceMatcher(None, w, close[1]).ratio() + 0.1):
+        return lower[close[0]]
+    contains = [v for k, v in lower.items() if len(w) >= 4 and (w in k or k in w)]
+    return contains[0] if len(contains) == 1 else None
+
+
+def _cue_words(query: str) -> List[str]:
+    q = str(query or "").lower()
+    words = []
+    for rx in _CUE_RES:
+        for m in rx.finditer(q):
+            if m.group(1) not in _STOP and m.group(1) not in words:
+                words.append(m.group(1))
+    return words
+
+
+def _rows(infos: List[Dict[str, Any]]) -> Optional[int]:
+    counts = [i.get("row_count") for i in infos]
+    if not counts or not all(isinstance(c, int) for c in counts):
+        return None
+    return min(counts)
+
+
+def data_questions(intent: Dict[str, Any], infos: List[Dict[str, Any]], query: str = "",
+                   answers: Any = ()) -> List[Dict[str, Any]]:
+    """What the request needs from the data and the data does not settle. Settled here instead of
+    asked: a target the request names (also misspelt: 'query' -> 'inquiry'); a model on too few
+    rows is asked about once (skip it, or build anyway). Assumptions made go to
+    intent["assumptions"] and are shown as warnings."""
     cols = _known_columns(infos)
     if cols is None:
         return []
-    names = {str(c["name"]) for c in cols}
+    by_name = {str(c["name"]): c for c in cols}
+    names = set(by_name)
     pattern = intent.get("pattern")
+    notes = intent.setdefault("assumptions", [])
     out: List[Dict[str, Any]] = []
+
+    rows, min_rows = _rows(infos), ML_MIN_ROWS.get(pattern)
+    if min_rows and rows is not None and rows < min_rows:
+        choice = next((a["answer"] for a in answers or [] if a.get("field") == "ml_anyway"), "")
+        if not choice:
+            return [_q(f"Your data has {rows} row{'' if rows == 1 else 's'}, and a model needs at least {min_rows}. "
+                       "What should I do?",
+                       "With this few rows the model step would fail when the pipeline runs.",
+                       "ml_anyway", [ML_SKIP, ML_BUILD])]
+        if choice.lower().startswith("skip"):
+            intent["pattern"] = "transform"
+            notes.append(f"Left out the model steps: the data has {rows} row(s) and a model needs at least {min_rows}.")
+            return out
+        notes.append(f"Model steps built anyway: load at least {min_rows} rows before running (the data has {rows}).")
+
+    def _fix(target: Any) -> Any:
+        if target and str(target) not in names:
+            fixed = resolve_column(str(target), names)
+            if fixed:
+                notes.append(f"Took '{target}' to mean the column '{fixed}'.")
+                return fixed
+        return target
+
+    chosen = {a["answer"] for a in answers or [] if a.get("field") == "target_column"}
     if pattern == "ml_supervised":
-        target = intent.get("target_column")
+        target = intent["target_column"] = _fix(intent.get("target_column"))
+        if not target:
+            for word in _cue_words(query):
+                fixed = resolve_column(word, names)
+                if fixed:
+                    if fixed.lower() not in (word, word.replace(" ", "_")):
+                        notes.append(f"Took '{word}' to mean the column '{fixed}'.")
+                    intent["target_column"] = target = fixed
+                    break
         if not target:
             named = _mentioned_columns(query, sorted(_target_options(cols)))
             if len(named) == 1:
@@ -154,34 +244,52 @@ def data_questions(intent: Dict[str, Any], infos: List[Dict[str, Any]], query: s
             why = (f"'{target}' is not a column in your sources." if target
                    else "A prediction model needs one column to learn to predict.")
             out.append(_q("Which column should the model predict?", why, "target_column", _target_options(cols)))
+        elif _bad_target(by_name[str(target)]) and str(target) not in chosen:
+            kind = ("a name or id, different for every person" if by_name[str(target)].get("hint") == "identifier"
+                    else "free text (sentences that differ from row to row)")
+            out.append(_q("Which column should the model predict?",
+                          f"'{target}' is {kind}, so a model cannot learn to predict it.",
+                          "target_column", _target_options(cols, exclude={str(target)})))
     elif pattern == "ml_forecast":
-        tcol = intent.get("time_column")
+        tcol = intent["time_column"] = _fix(intent.get("time_column"))
         dated = [str(c["name"]) for c in cols if c.get("type") == "datetime" or _DATE_NAME_RE.search(str(c["name"]))]
         if (not tcol or str(tcol) not in names) and not dated:
             out.append(_q("Which column holds the date or time of each row?",
                           "A forecast needs a date column, and none of your source columns looks like one.",
                           "time_column", [str(c["name"]) for c in cols]))
-        target = intent.get("target_column")
+        target = intent["target_column"] = _fix(intent.get("target_column"))
         if target and str(target) not in names:
             out.append(_q("Which value should be forecast?", f"'{target}' is not a column in your sources.",
                           "target_column", [str(c["name"]) for c in cols if c.get("type") == "numeric"]))
     return out
 
 
-def llm_questions(intent: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Questions the intent LLM asked because the request is unclear or unrelated to the sources."""
+def llm_questions(intent: Dict[str, Any], infos: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Questions the intent LLM asked because the request is unclear or unrelated to the sources.
+    Questions about choices the builder makes itself (merge type and keys, task type, encoding)
+    are dropped, and column options are kept to real columns."""
     if intent.get("source") != "llm" or intent.get("clear") is not False:
         return []
+    cols = _known_columns(infos or [])
+    names = {str(c["name"]) for c in cols} if cols else None
+    raw = intent.get("questions") or []
     out = []
-    for item in intent.get("questions") or []:
-        if isinstance(item, dict) and str(item.get("question") or "").strip():
-            field = str(item.get("field") or "").strip()
-            opts = item.get("options") if isinstance(item.get("options"), list) else None
-            out.append(_q(str(item["question"]).strip()[:300], str(item.get("reason") or "").strip()[:300],
-                          field if field in HINT_FIELDS else None, opts))
-        elif isinstance(item, str) and item.strip():
-            out.append(_q(item.strip()[:300], ""))
-    if not out:
+    for item in raw:
+        if isinstance(item, str):
+            item = {"question": item}
+        if not isinstance(item, dict) or not str(item.get("question") or "").strip():
+            continue
+        question = str(item["question"]).strip()[:300]
+        field = str(item.get("field") or "").strip()
+        if field == "task_type" or (field not in ("target_column", "time_column") and _BUILDER_DECIDES_RE.search(question)):
+            continue
+        opts = [str(o) for o in item["options"]] if isinstance(item.get("options"), list) else None
+        if field in ("target_column", "time_column") and names is not None:
+            real = [o for o in (opts or []) if o in names]
+            opts = real or (_target_options(cols) if field == "target_column" else sorted(names))
+        out.append(_q(question, str(item.get("reason") or "").strip()[:300],
+                      field if field in HINT_FIELDS else None, opts))
+    if not out and not raw:
         out.append(_q("Could you describe the result you want from these sources?",
                       str(intent.get("unclear_reason") or "The request is not clear enough to build a pipeline.")[:300]))
     return out[:4]
@@ -189,10 +297,12 @@ def llm_questions(intent: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def gate(intent: Dict[str, Any], infos: List[Dict[str, Any]], answers: List[Dict[str, str]],
          query: str = "") -> List[Dict[str, Any]]:
-    """Questions to ask before planning ([] = go ahead). After the user has answered once, the
-    LLM's 'unclear' verdict is not asked again (no question loop); only open data questions are."""
-    qs = [] if answers else llm_questions(intent)
-    qs += data_questions(intent, infos, query)
+    """Questions to ask before planning ([] = go ahead). Data questions come first; a too-few-rows
+    question is asked alone. After the user has answered once, the LLM's 'unclear' verdict is not
+    asked again (no question loop); only open data questions are."""
+    qs = data_questions(intent, infos, query, answers)
+    if not any(q.get("field") == "ml_anyway" for q in qs):
+        qs += [] if answers else llm_questions(intent, infos)
     return [q for q in qs if not _answered(q, answers)][:4]
 
 

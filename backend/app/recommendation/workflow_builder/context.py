@@ -118,6 +118,26 @@ def _secret_column(name: str, series: pd.Series) -> bool:
     return False
 
 
+_ID_NAME_RE = re.compile(r"(^id$|_id$|^id_|uuid|guid|email|e_mail|phone|mobile|^name$|_name$|^name_|full_?name|"
+                         r"first_?name|last_?name|address|ssn|passport|account_?(no|num|number))", re.IGNORECASE)
+FREE_TEXT_AVG_LEN = 40
+
+
+def column_hint(name: str, dtype: Optional[str], distinct: Any, rows: int, avg_length: Optional[float]) -> Optional[str]:
+    """'identifier' (names, ids, emails, phones, or a different text value in every row) or
+    'free_text' (sentences); None for ordinary columns. Used to keep such columns out of ML
+    targets and one-hot encoding."""
+    if _ID_NAME_RE.search(str(name)):
+        return "identifier"
+    if dtype in ("numeric", "datetime", "boolean"):
+        return None
+    if avg_length is not None and avg_length >= FREE_TEXT_AVG_LEN:
+        return "free_text"
+    if isinstance(distinct, (int, float)) and rows >= 10 and distinct >= rows:
+        return "identifier"
+    return None
+
+
 def summarize_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
     """Column summaries for the LLM, computed on the full table. No raw values leave here."""
     from backend.app.profiling.profiler import DataProfiler
@@ -137,9 +157,16 @@ def summarize_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
                     entry[k] = stats[k]
         elif meta.get("inferred_type") in ("categorical", "text", "boolean", "datetime"):
             series = df[name]
+            if meta.get("inferred_type") in ("categorical", "text"):
+                lengths = series.dropna().astype(str).str.len()
+                if len(lengths):
+                    entry["avg_length"] = round(float(lengths.mean()), 1)
             if not _secret_column(name, series):
                 vals = series.dropna().astype(str).drop_duplicates().head(MAX_SAMPLES).tolist()
                 entry["samples_masked"] = [mask_value(v) for v in vals]
+        hint = column_hint(name, entry["type"], entry["distinct"], len(df), entry.get("avg_length"))
+        if hint:
+            entry["hint"] = hint
         cols.append(entry)
     return {"row_count": profile.get("row_count", len(df)), "columns": cols,
             "more_columns": max(0, len(df.columns) - MAX_COLUMNS_IN_PROMPT)}

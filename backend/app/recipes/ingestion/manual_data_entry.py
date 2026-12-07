@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import re
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
@@ -9,6 +10,23 @@ import pandas as pd
 from backend.app.core.exceptions import ValidationException
 from backend.app.core.logging import logger
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
+
+
+# Values that look like numbers but are labels: converting them loses a leading "+" or zeros.
+_TEXT_NUMBER_NAME_RE = re.compile(
+    r"(phone|mobile|tel$|^tel|fax|whatsapp|zip|post_?code|postal|pin_?code|^pin$|iban|account_?(no|num|number)|"
+    r"card_?(no|num|number)|ssn|aadhaar|pan_?(no|number)?$)", re.IGNORECASE)
+
+
+def keep_as_text(name: Any, series: pd.Series) -> bool:
+    """True for phone numbers, postcodes, account numbers and anything with a leading '+' or 0."""
+    vals = series.dropna().astype(str).str.strip()
+    vals = vals[vals != ""]
+    if vals.empty:
+        return False
+    if vals.str.match(r"^\+\d").any() or vals.str.match(r"^0\d").any():
+        return True
+    return bool(_TEXT_NUMBER_NAME_RE.search(str(name))) and bool(vals.str.fullmatch(r"[\d\s\-+().]+").all())
 
 
 class ManualDataEntryRecipe(BaseRecipe):
@@ -366,6 +384,8 @@ class ManualDataEntryRecipe(BaseRecipe):
                     continue
                 # Try numeric conversion
                 if df[col].dtype == object:
+                    if keep_as_text(col, df[col]):
+                        continue   # phone numbers, postcodes, ids with leading zeros stay text
                     try:
                         converted_numeric = pd.to_numeric(df[col])
                         df[col] = converted_numeric
