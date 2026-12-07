@@ -82,10 +82,12 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
 
 def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, Any]],
                hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
-               reserved_ids: Any = frozenset(), canvas_note: str = "") -> Dict[str, Any]:
+               reserved_ids: Any = frozenset(), canvas_note: str = "",
+               new_source_recipes: Any = frozenset(), prefill: Optional[Any] = None) -> Dict[str, Any]:
     """Stages 2-6 onto ready sources (infos = their summaries). extend_from_node passes the node
-    it continues from as the one source, the other canvas ids as reserved_ids, and a note on the
-    pipeline already in front of it."""
+    it continues from as the one source, the other canvas ids as reserved_ids, a note on the
+    pipeline already in front of it, the source recipes the request asks to add
+    (new_source_recipes) and prefill(plan), which fills those new sources before each check."""
     answers = clarify.clean_answers(answers)
     if not answers:
         questions = clarify.precheck(query)
@@ -105,7 +107,8 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
                        message="A few details decide how this pipeline is built.")
 
     # ── 3. candidates ──
-    metas = cat.select_recipes(intent.get("pattern", "transform"), query, intent.get("capabilities") or [], len(sources))
+    metas = cat.select_recipes(intent.get("pattern", "transform"), query, intent.get("capabilities") or [],
+                               len(sources) + len(new_source_recipes), extra_ids=new_source_recipes)
     system, user = planner.plan_prompt(query, intent, infos, cat.catalog_text(metas), canvas_note=canvas_note)
 
     # ── 4. plan ──
@@ -117,7 +120,15 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
         return _status("error", message="The AI planner did not return a readable pipeline. Try rephrasing the request.")
 
     # ── 5. check / repair ──
-    checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
+    targets_ok = {str(hints["target_column"])} if (hints or {}).get("target_column") else set()
+
+    def _check(p: Dict[str, Any]):
+        if prefill is not None:
+            prefill(p)
+        return check_plan(p, sources, infos, query, reserved_ids=set(reserved_ids),
+                          new_source_recipes=set(new_source_recipes), targets_ok=targets_ok)
+
+    checked = _check(plan)
     repairs = 0
     while not checked.ok and repairs < MAX_REPAIRS:
         repairs += 1
@@ -125,10 +136,10 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
         if fixed is None:
             break
         plan = fixed
-        checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
+        checked = _check(plan)
 
     status = "ok"
-    warnings = list(checked.warnings)
+    warnings = list(intent.get("assumptions") or []) + list(checked.warnings)
     if not checked.ok:
         status = "partial"
         # Columns still unknown after repair: clear them and ask the user, instead of failing.
@@ -140,7 +151,7 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
                                         "why": f"Column '{col}' was not found; choose one of the available columns."})
         warnings.extend(checked.errors)
         # Keep only what is reachable from the sources and has valid edges (the checker already did).
-        reachable = _reachable(sources, checked.edges)
+        reachable = _reachable(sources + [{"node_id": i} for i in checked.new_sources], checked.edges)
         checked.nodes = [n for n in checked.nodes if n["id"] in reachable]
         keep = {s["node_id"] for s in sources} | {n["id"] for n in checked.nodes}
         checked.edges = [e for e in checked.edges if e["source"] in keep and e["target"] in keep]

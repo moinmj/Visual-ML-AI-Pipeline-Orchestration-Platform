@@ -43,6 +43,17 @@ def diagnose_execution_error(
     err_str = str(error)
     rec_name = getattr(recipe, "name", "Processor")
 
+    # 0. Too few rows to split or train (our splitters' message, and scikit-learn's own)
+    if any(k in err_str for k in ["Not enough rows to split", "resulting train set will be empty",
+                                  "resulting test set will be empty", "least populated class in y has only 1 member",
+                                  "should be greater or equal to the number of classes"]):
+        return {
+            "title": "Not Enough Data",
+            "message": f"'{rec_name}' does not have enough rows: {err_str}",
+            "suggestion": "Load more rows into the source (a split needs at least 2; a useful model 20 or more), "
+                          "or remove the split and model steps until there is more data.",
+        }
+
     # 1. Unencoded Categorical/String Columns in ML Trainers
     if any(k in err_str for k in ["enable_categorical", "DataFrame.dtypes for data must be int, float", "could not convert string to float", "cannot convert string"]):
         return {

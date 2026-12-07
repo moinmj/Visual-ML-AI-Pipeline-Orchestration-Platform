@@ -31,6 +31,7 @@ class CheckResult:
         self.column_errors: List[Tuple[str, str, str]] = []   # (node_id, field, column)
         self.needs_setup: List[Dict[str, str]] = []
         self.warnings: List[str] = []
+        self.new_sources: List[str] = []    # extend_from_node: sources the request asked to add
 
     @property
     def ok(self) -> bool:
@@ -84,8 +85,15 @@ def _mentioned(value: Any, haystack: str) -> bool:
 _PLACEHOLDER_RE = re.compile(r"^\[(set|\d+ rows|text, \d+ chars)\]$")
 
 
+# Encoders that replace the columns they encode (one-hot, binary): later steps cannot use those names.
+_REPLACING_ENCODINGS = {"categorical_encoder": ("method", "one_hot", {"one_hot", "binary"})}
+_HINT_WORDS = {"identifier": "a name or id (different for every person or row)",
+               "free_text": "free text (sentences that differ from row to row)"}
+
+
 def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str], cfg_in: Dict[str, Any],
-                   haystack: str, r: CheckResult, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   haystack: str, r: CheckResult, base: Optional[Dict[str, Any]] = None,
+                   required_to_setup: bool = False) -> Dict[str, Any]:
     """One node's settings from the LLM. Unknown keys dropped, values coerced, invented credentials
     and contacts moved to needs_setup, enums checked; then required settings on the result.
     base: the node's current settings (configure mode); cfg_in then holds only the changes, and the
@@ -113,7 +121,7 @@ def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str]
     for key in required:
         if _filled(cfg.get(key)) or _filled((props.get(key) or {}).get("default")):
             continue
-        if _SECRET_KEY_RE.search(key) or _CONTACT_KEY_RE.search(key):
+        if _SECRET_KEY_RE.search(key) or _CONTACT_KEY_RE.search(key) or required_to_setup:
             if not any(n["node_id"] == nid and n["field"] == key for n in r.needs_setup):
                 r.needs_setup.append({"node_id": nid, "field": key, "why": "Required; enter it in the node settings."})
         else:
@@ -140,9 +148,13 @@ def created_columns(config: Dict[str, Any]) -> Set[str]:
 
 
 def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info: List[Dict[str, Any]],
-               query: str, reserved_ids: Set[str] = frozenset()) -> CheckResult:
+               query: str, reserved_ids: Set[str] = frozenset(), new_source_recipes: Set[str] = frozenset(),
+               targets_ok: Set[str] = frozenset()) -> CheckResult:
     """reserved_ids: ids of other nodes already on the canvas (extend mode); new nodes may not reuse
-    them or connect to them."""
+    them or connect to them. new_source_recipes: source recipes the request asks to add (extend
+    mode); such nodes start the pipeline too, and their empty required settings go to needs_setup.
+    A plan node may carry "_columns" (set by the caller when it copied a known source).
+    targets_ok: targets the user chose themselves, allowed even when they look like ids."""
     r = CheckResult()
     source_ids = [str(s["node_id"]) for s in sources]
     source_set = set(source_ids)
@@ -188,13 +200,21 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
         if not meta.enabled or "canvas" in (meta.roles or []):
             r.errors.append(f"Node '{nid}': '{rid}' cannot be used in a pipeline.")
             continue
-        if meta.roles == ["source"]:
+        new_source = meta.roles == ["source"] and rid in new_source_recipes
+        if meta.roles == ["source"] and not new_source:
             r.errors.append(f"Node '{nid}': do not add sources ('{rid}'); use the given source node ids.")
             continue
         props = (meta.parameters_schema or {}).get("properties") or {}
         required = set((meta.parameters_schema or {}).get("required") or [])
         cfg_in = raw.get("config") if isinstance(raw.get("config"), dict) else {}
-        cfg = check_settings(nid, rid, props, required, cfg_in, haystack, r)
+        cfg = check_settings(nid, rid, props, required, cfg_in, haystack, r, required_to_setup=new_source)
+        if new_source:
+            r.new_sources.append(nid)
+            cols = raw.get("_columns")
+            if isinstance(cols, list) and known_cols is not None:
+                known_cols.update(str(c) for c in cols)
+            elif not isinstance(cols, list):
+                known_cols = None     # a new source of unknown shape: column checks are skipped
         r.nodes.append({
             "id": nid, "recipe_id": rid, "label": str(raw.get("label") or meta.name)[:60],
             "config": cfg, "explanation": str(raw.get("explanation") or "")[:300],
@@ -226,7 +246,7 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
             continue
         if src == tgt or (src, tgt) in pairs:
             continue
-        if tgt in source_set:
+        if tgt in source_set or tgt in r.new_sources:
             r.errors.append(f"Edge {src} -> {tgt}: sources take no incoming edges.")
             continue
         pairs.add((src, tgt))
@@ -240,7 +260,8 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
     out_adj: Dict[str, List[str]] = defaultdict(list)
     for s, t in pairs:
         out_adj[s].append(t)
-    reach, stack = set(source_ids), list(source_ids)
+    starts = list(source_ids) + list(r.new_sources)
+    reach, stack = set(starts), list(starts)
     while stack:
         for nxt in out_adj[stack.pop()]:
             if nxt not in reach:
@@ -249,6 +270,10 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
     for n in r.nodes:
         if n["id"] not in reach:
             r.errors.append(f"Node '{n['id']}' is not connected to any source.")
+
+    # ── data fitness: what columns are, and what earlier steps did to them ──
+    if known_cols is not None:
+        _check_data_fitness(r, pairs, source_info, targets_ok)
 
     # ── loops: only hub <-> worker ──
     recipe_of = {n["id"]: n["recipe_id"] for n in r.nodes}
@@ -276,6 +301,73 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
             if not any(x["node_id"] == entry["node_id"] and x["field"] == entry["field"] for x in r.needs_setup):
                 r.needs_setup.append(entry)
     return r
+
+
+def _descendants(start: str, pairs: Set[Tuple[str, str]]) -> Set[str]:
+    out_adj: Dict[str, List[str]] = defaultdict(list)
+    for s, t in pairs:
+        out_adj[s].append(t)
+    seen: Set[str] = set()
+    stack = list(out_adj[start])
+    while stack:
+        n = stack.pop()
+        if n not in seen and n != start:
+            seen.add(n)
+            stack.extend(out_adj[n])
+    return seen
+
+
+def _model_step(rid: str) -> bool:
+    try:
+        meta = recipe_registry.get_metadata(rid)
+    except Exception:
+        return False
+    return meta.group == "Modeling" or meta.subgroup == "Splitting"
+
+
+def _check_data_fitness(r: CheckResult, pairs: Set[Tuple[str, str]], source_info: List[Dict[str, Any]],
+                        targets_ok: Set[str]) -> None:
+    """Errors (sent back to the planner) for steps that cannot work on this data:
+      - a model or split whose target is an id, a name or free text;
+      - an encoder that one-hot encodes free text or ids (one column per sentence or person), or
+        that has no columns set while such columns exist (it would encode them all);
+      - a step that uses a column an earlier encoder has already replaced (e.g. the target)."""
+    info = {str(c.get("name")): c for i in source_info for c in i.get("columns") or [] if c.get("name")}
+    bad = {n: c["hint"] for n, c in info.items() if c.get("hint") in _HINT_WORDS}
+    for n in r.nodes:
+        cfg = n["config"]
+        target = cfg.get("target_column")
+        if isinstance(target, str) and target in bad and target not in targets_ok and _model_step(n["recipe_id"]):
+            r.errors.append(f"Node '{n['id']}': '{target}' is {_HINT_WORDS[bad[target]]}, so a model cannot learn "
+                            "to predict it. Use another target column, one with a few repeating values or a number.")
+        rule = _REPLACING_ENCODINGS.get(n["recipe_id"])
+        if not rule:
+            continue
+        key, default, replacing = rule
+        named = _column_names(cfg.get("columns"))
+        own_target = cfg.get("target_column")
+        picked = named or [c for c, ci in info.items() if ci.get("type") not in ("numeric", "datetime", "boolean")
+                           and c != own_target]
+        for col in picked:
+            if col in bad:
+                how = "Leave it out of" if named else "Set"
+                r.errors.append(f"Node '{n['id']}': '{col}' is {_HINT_WORDS[bad[col]]}; encoding it makes a column per "
+                                f"value. {how} 'columns' {'' if named else 'to only the short categorical columns '}"
+                                "(free text belongs in text steps such as sentiment or an LLM agent).")
+        if str(cfg.get("method") or default) not in replacing:
+            continue
+        gone = set(picked)
+        for d in _descendants(n["id"], pairs):
+            node = next((x for x in r.nodes if x["id"] == d), None)
+            if node is None:
+                continue
+            for field, value in node["config"].items():
+                if _COLUMN_KEY_RE.search(field) and not _CREATES_COLUMN_RE.search(field):
+                    for col in _column_names(value):
+                        if col in gone:
+                            r.errors.append(f"Node '{d}': setting '{field}' uses '{col}', but node '{n['id']}' before it "
+                                            f"already encodes '{col}' into new columns. Leave '{col}' out of "
+                                            f"'{n['id']}' columns.")
 
 
 def _nodes_in_long_cycles(pairs: Set[Tuple[str, str]]) -> List[str]:

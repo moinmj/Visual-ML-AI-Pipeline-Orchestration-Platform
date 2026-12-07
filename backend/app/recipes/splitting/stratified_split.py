@@ -80,6 +80,8 @@ class StratifiedSplitRecipe(BaseRecipe):
 
         test_size = float(config.get("test_size", 0.2))
         random_state = int(config.get("random_state", 42))
+        from backend.app.recipes.splitting.split_guard import check_split_rows
+        check_split_rows(len(df), test_size)
 
         X = df.drop(columns=[target_col])
         y = df[target_col]
