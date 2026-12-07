@@ -89,6 +89,19 @@ class StorageManager:
                 logger.warning(f"safe_to_parquet failed writing to {p}: {e}")
                 return False
 
+    @staticmethod
+    def _read_csv_with_fallback(source: Union[BytesIO, Path]) -> pd.DataFrame:
+        """Read CSV trying UTF-8 (with optional BOM) first, then cp1252 and latin-1."""
+        last_err: Optional[Exception] = None
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                if isinstance(source, BytesIO):
+                    source.seek(0)
+                return pd.read_csv(source, encoding=enc)
+            except UnicodeDecodeError as e:
+                last_err = e
+        raise last_err  # pragma: no cover
+
     def read_dataframe(self, relative_path: str, tenant_id: Optional[int] = None) -> pd.DataFrame:
         """
         Reads tabular data from storage into a Pandas DataFrame based on file extension.
@@ -104,7 +117,7 @@ class StorageManager:
             data = get_file_bytes_from_ozone(key, tenant_id)
             buf = BytesIO(data)
             if suffix == ".csv":
-                return pd.read_csv(buf)
+                return self._read_csv_with_fallback(buf)
             elif suffix in [".xlsx", ".xls"]:
                 return pd.read_excel(buf)
             elif suffix == ".parquet":
@@ -120,7 +133,7 @@ class StorageManager:
 
         suffix = abs_path.suffix.lower()
         if suffix == ".csv":
-            return pd.read_csv(abs_path)
+            return self._read_csv_with_fallback(abs_path)
         elif suffix in [".xlsx", ".xls"]:
             return pd.read_excel(abs_path)
         elif suffix == ".parquet":

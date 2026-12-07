@@ -95,7 +95,11 @@ def _simulate_react_cycle(
         return final_ans, "\n".join(history), tools_called, iterations
 
     # Check for context attribute lookup
-    lookup_match = re.search(r"(?:look up|find|get|check)\s+(?:the\s+)?([a-zA-Z_0-9]+)", clean_task, re.IGNORECASE)
+    # Whole words only ("target audience" is not "get audience"), and only for a field the row
+    # really has, so ordinary wording never triggers a pretend tool call.
+    lookup_match = re.search(r"\b(?:look up|find|get|check)\s+(?:the\s+)?([a-zA-Z_0-9]+)\b", clean_task, re.IGNORECASE)
+    if lookup_match and str(lookup_match.group(1)).lower() not in {str(k).lower() for k in (row_data or {})}:
+        lookup_match = None
     if "data_lookup" in tools and lookup_match:
         target_key = lookup_match.group(1)
         history.append(f"Action 1: data_lookup({target_key})")
@@ -162,6 +166,36 @@ class LlmAgentRecipe(BaseRecipe):
                     "default": ["calculator", "python_eval", "data_lookup"],
                     "description": "Tools the agent is permitted to invoke."
                 },
+                "required_agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Required Agents",
+                    "default": [],
+                    "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
+                },
+                "sources_only": {
+                    "type": "boolean",
+                    "title": "Facts From Sources Only",
+                    "input_type": "checkbox",
+                    "default": False,
+                    "description": "On: facts must come from the agents' findings, tool results or the input row; anything not found is written as 'not found in sources', never filled in from the model's memory.",
+                },
+                "observation_budget": {
+                    "type": "integer",
+                    "title": "Observation Budget (characters)",
+                    "default": 8000,
+                    "minimum": 1000,
+                    "maximum": 30000,
+                    "description": "How much of the connected agents' results this node reads (newest first; each result up to 3,000 characters). Raise it when long research summaries get cut.",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 2048,
+                    "minimum": 256,
+                    "maximum": 8192,
+                    "description": "Longest reply the LLM may write. Reasoning models (e.g. gpt-oss) spend part of this on thinking. A reply that is still cut off is retried once with 'continue'; the truncated column says if it stayed incomplete.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Thought / Loop Iterations",
@@ -220,7 +254,7 @@ class LlmAgentRecipe(BaseRecipe):
         else:
             df = pd.DataFrame([{"task": str(raw_input or "")}])
 
-        from backend.app.recipes.agents.llm_client import call_live_llm
+        from backend.app.recipes.agents.llm_client import call_llm_complete
 
         task_col = config.get("task_column")
         system_prompt = str(config.get("system_prompt") or "You are an autonomous ReAct AI agent. Think step by step, choose tools when needed, and produce a clear final answer.")
@@ -261,16 +295,28 @@ class LlmAgentRecipe(BaseRecipe):
         providers_used: List[str] = []
         fallback_reasons: List[str] = []
 
-        available_agents = context.get("available_agents", []) if isinstance(context, dict) else []
-        prior_obs = context.get("agent_observations", []) if isinstance(context, dict) else []
-        can_route = len(available_agents) > 1 or (len(available_agents) == 1 and len(prior_obs) > 0)
+        from backend.app.recipes.agents import agent_routing as ar
+
+        can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Who decided the route: "llm" (valid routing JSON), "llm_no_decision" (prose reply,
+        # treated as FINISH) or "offline_fallback" (no LLM answered).
+        route_source: Optional[str] = None
+        # Called by a hub: its instruction is this agent's task.
+        hub_instr = ar.hub_instruction(context)
+        required_agents = config.get("required_agents") or []
+        forced_instruction: Optional[str] = None
+        truncated_flags: List[bool] = []
+        needs_final_turn = False
+        max_tokens = int(config.get("max_tokens") or 2048)
+        if config.get("sources_only", False) or ar.sources_only_requested(context):
+            system_prompt = f"{system_prompt}{ar.SOURCES_ONLY_RULE}"
 
         direct_query = str(config.get("query") or "").strip()
         for i in range(len(df)):
             row = df.iloc[i]
             row_task = str(row[task_col]) if pd.notna(row[task_col]) else ""
-            task_val = direct_query if direct_query else row_task
+            task_val = hub_instr or direct_query or row_task
             row_dict = row.to_dict()
 
             # Run local tools first as context, then call live online LLM as primary
@@ -281,56 +327,92 @@ class LlmAgentRecipe(BaseRecipe):
                 max_iterations=max_iters
             )
 
-            obs_block = f"\nPrior Agent Observations: {json.dumps(prior_obs, default=str)[:1500]}" if prior_obs else ""
-            routing_instr = ""
-            if can_route:
-                agents_desc = ", ".join(
-                    f"{a['node_id']} ({a['recipe_id']}: {a.get('description') or a['label']})"
-                    for a in available_agents
-                )
-                routing_instr = (
-                    f"\nConnected Downstream Agents: [{agents_desc}]\n"
-                    'If you need a connected agent to perform a sub-task, respond strictly in JSON: {"next_node_id": "<node_id>", "answer": "<instruction/reason>"}.\n'
-                    'If you have enough information to produce the final answer, respond strictly in JSON: {"next_node_id": "FINISH", "answer": "<final answer>"}.'
-                )
+            obs_block = ar.format_observations(context, budget=ar.observation_budget(config))
+            routing_instr = ar.routing_instructions(context) if can_route else ""
 
+            # Only a local tool that really ran is shown as an observation; the canned
+            # "direct_reasoning" trace is not evidence and is not passed to the LLM.
+            tool_block = sim_trajectory if n_tools > 0 else "(no local tool was run)"
+            json_requested = ("json" in task_val.lower()) or ("json" in system_prompt.lower())
             user_prompt = (
                 f"Task: {task_val}\n"
                 f"Permitted Tools: {', '.join(tools)}\n"
-                f"Row Context: {json.dumps({k: str(v) for k, v in row_dict.items()}, default=str)[:1000]}\n"
-                f"Tool Observations:\n{sim_trajectory}{obs_block}{routing_instr}\n\n"
-                "Provide a concise Thought -> Final Answer response."
+                f"Row Context: {json.dumps({k: str(v) for k, v in row_dict.items()}, default=str)[:3000]}\n"
+                f"Tool Observations:\n{tool_block}{obs_block}{routing_instr}{ar.final_turn_note(context)}\n\n"
+                + ("Reply in the routing JSON described above."
+                   if routing_instr else
+                   ("Reply with ONLY a valid JSON object matching the requested keys (no markdown or prose)."
+                    if json_requested else
+                    "Reply with the final answer only. If the task asks for JSON, reply with only that JSON."))
             )
-            llm_res = call_live_llm(
+            use_json_mode = bool(json_requested and not routing_instr)
+            llm_res = call_llm_complete(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=max_tokens,
+                json_mode=use_json_mode,
             )
+            if (
+                json_requested
+                and not routing_instr
+                and not llm_res.get("truncated")
+                and llm_res.get("content")
+                and ar.parse_json_object(llm_res.get("content")) is None
+            ):
+                bad_json = ar.json_error(llm_res.get("content")) or "reply was not a JSON object"
+                retry = call_llm_complete(
+                    system_prompt=system_prompt,
+                    user_prompt=(
+                        f"{user_prompt}\n\n"
+                        f"Your previous reply was not valid JSON ({bad_json}). "
+                        "Reply again with ONLY one complete, valid JSON object matching the requested keys "
+                        "(no markdown headings, no tables, no prose)."
+                    ),
+                    provider=llm_provider,
+                    model=llm_model,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                    json_mode=use_json_mode,
+                )
+                if retry.get("content") and ar.parse_json_object(retry.get("content")) is not None:
+                    llm_res = retry
+            truncated_flags.append(bool(llm_res.get("truncated")))
 
             if llm_res.get("content"):
                 ans = llm_res["content"]
                 if can_route:
-                    try:
-                        raw_txt = ans.strip().strip("`")
-                        if raw_txt.startswith("json"):
-                            raw_txt = raw_txt[4:].strip()
-                        parsed = json.loads(raw_txt)
-                        if isinstance(parsed, dict) and "next_node_id" in parsed:
-                            if routed_next_node is None:
-                                routed_next_node = str(parsed["next_node_id"]).strip()
-                            ans = str(parsed.get("answer") or ans)
-                    except Exception:
-                        if routed_next_node is None:
-                            routed_next_node = "FINISH"
-                trajectory = f"{sim_trajectory}\n[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
+                    nxt, parsed_ans = ar.parse_route(ans)
+                    if routed_next_node is None:
+                        # A prose reply with no routing JSON is a final answer.
+                        routed_next_node = nxt or "FINISH"
+                        route_source = "llm" if nxt else "llm_no_decision"
+                    if parsed_ans:
+                        ans = parsed_ans
+                trajectory = (f"{sim_trajectory}\n" if n_tools > 0 else "") + \
+                    f"[Live LLM ({llm_res['provider_used']}/{llm_res['model_used']})]: {ans}"
+                if llm_res.get("continuations"):
+                    trajectory += f"\n[Reply was cut off at max tokens; continued {llm_res['continuations']}x" + \
+                        (", still incomplete]" if llm_res.get("truncated") else "]")
+                if n_tools == 0:
+                    iters = 1
             else:
                 ans = sim_ans
                 trajectory = sim_trajectory
                 if can_route and routed_next_node is None:
-                    routed_next_node = "FINISH"
+                    routed_next_node = ar.offline_next(context)
+                    route_source = "offline_fallback"
+            if can_route and route_source == "llm" and i == 0 \
+                    and ar.is_repeat_delegation(context, routed_next_node, ans):
+                routed_next_node, route_source, needs_final_turn = "FINISH", "repeat_guard", True
+            if can_route and routed_next_node is not None and route_source != "required_agent":
+                routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
+                if forced:
+                    route_source = "required_agent"
+                    forced_instruction = task_val
+                    needs_final_turn = False
 
             final_answers.append(ans)
             thoughts.append(trajectory)
@@ -351,6 +433,7 @@ class LlmAgentRecipe(BaseRecipe):
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
+        out_df["truncated"] = truncated_flags
         if routed_next_node is not None:
             out_df["next_node_id"] = routed_next_node
 
@@ -378,6 +461,11 @@ class LlmAgentRecipe(BaseRecipe):
         }
         if routed_next_node is not None:
             result_payload["next_node_id"] = routed_next_node
+            result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = first_ans
+                result_payload["hub_instruction"] = ar.with_sources_rule(
+                    forced_instruction or first_ans,
+                    bool(config.get("sources_only", False) or ar.sources_only_requested(context)))
+            if needs_final_turn:
+                result_payload["needs_final_turn"] = True
         return result_payload

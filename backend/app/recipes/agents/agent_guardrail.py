@@ -22,11 +22,24 @@ from backend.app.recipes.base.recipe import BaseRecipe
 # Built-in Regex Patterns for PII and Prompt Injections
 # ─────────────────────────────────────────────────────────────────────────────
 _PII_PATTERNS = {
+    # Checked first, so digits inside a key are not half-redacted as a phone or card number.
+    # OpenAI (sk-, sk-proj-), Anthropic (sk-ant-), Groq (gsk_), Tavily (tvly-), GitHub (ghp_ and
+    # friends), Google (AIza), AWS access keys (AKIA/ASIA), Slack tokens (xox?-).
+    "api_key": re.compile(
+        r"(?<![A-Za-z0-9_-])(?:"
+        r"sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}"
+        r"|gsk_[A-Za-z0-9]{16,}"
+        r"|tvly-[A-Za-z0-9_-]{16,}"
+        r"|gh[pousr]_[A-Za-z0-9]{30,}"
+        r"|AIza[0-9A-Za-z_-]{35}"
+        r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+        r"|xox[abprs]-[A-Za-z0-9-]{10,}"
+        r")(?![A-Za-z0-9_-])"
+    ),
     "credit_card": re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
     "ssn": re.compile(r"\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b"),
     "email": re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,7}\b"),
     "phone": re.compile(r"\b(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"),
-    "api_key": re.compile(r"\b(?:sk-[a-zA-Z0-9]{20,48}|ghp_[a-zA-Z0-9]{36}|AIza[0-9A-Za-z-_]{35})\b"),
     "ipv4": re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 }
 
@@ -44,6 +57,18 @@ _TOXICITY_KEYWORDS = {
     "kill", "attack", "bomb", "weapon", "terrorist", "suicide",
     "hack", "crack", "steal", "fraud", "phishing"
 }
+
+
+_ID_COLUMN_RE = re.compile(r"(^id$|_id$|^id_|uuid|^key$|_key$|code$|number$|^ref)", re.IGNORECASE)
+
+
+def _longest_text_column(df: pd.DataFrame) -> str:
+    """The text column with the longest values, skipping ID-like columns (ticket_id, order_number)."""
+    str_cols = [c for c in df.columns if df[c].dtype == object or str(df[c].dtype).startswith("str")]
+    pool = [c for c in str_cols if not _ID_COLUMN_RE.search(str(c))] or str_cols
+    if not pool:
+        return df.columns[0]
+    return max(pool, key=lambda c: df[c].astype(str).str.len().mean())
 
 
 def _scan_text(
@@ -125,7 +150,14 @@ class AgentGuardrailRecipe(BaseRecipe):
                 "target_column": {
                     "type": "string",
                     "title": "Target Content Column",
-                    "description": "Column containing prompt or LLM response to scan. Auto-detected if empty."
+                    "description": "Column containing prompt or LLM response to scan. Empty: the first of prompt / message / goal / task / query / body / description / content / text, else the column with the longest text (never an ID column)."
+                },
+                "replace_scanned_column": {
+                    "type": "boolean",
+                    "title": "Replace Original Text",
+                    "input_type": "checkbox",
+                    "default": True,
+                    "description": "On: with 'redact_in_place' or 'block_and_flag', the scanned column itself is overwritten with the redacted / blocked text, so no node after this one can read the original. Off: only sanitized_content holds the safe text."
                 },
                 "action_on_violation": {
                     "type": "string",
@@ -223,13 +255,13 @@ class AgentGuardrailRecipe(BaseRecipe):
         # 3. Resolve Target Column
         if not target_col or str(target_col).strip() in ["", "-- Select Column --", "(None)"]:
             # Priority order for agent pipelines
-            candidate_cols = ["rendered_prompt", "prompt", "message", "generated_answer", "text", "query"]
+            candidate_cols = ["rendered_prompt", "prompt", "message", "goal", "task", "generated_answer",
+                              "text", "query", "question", "body", "description", "content", "email_body"]
             found = [c for c in candidate_cols if c in df.columns]
             if found:
                 target_col = found[0]
             else:
-                str_cols = [c for c in df.columns if df[c].dtype == object or str(df[c].dtype).startswith("str")]
-                target_col = str_cols[0] if str_cols else df.columns[0]
+                target_col = _longest_text_column(df)
         else:
             target_col = str(target_col).strip()
 
@@ -281,6 +313,17 @@ class AgentGuardrailRecipe(BaseRecipe):
 
         # 5. Build Output DataFrame
         out_df = df.copy().reset_index(drop=True)
+        replace_original = bool(config.get("replace_scanned_column", True)) and action in ("redact_in_place", "block_and_flag")
+        replaced_rows = 0
+        if replace_original:
+            # Overwrite only flagged rows; safe rows keep their full original text (the scan
+            # copy may be cut at Max Character Length).
+            col_vals = out_df[target_col].astype(object).tolist()
+            for i, (ok, clean) in enumerate(zip(is_safe_list, sanitized_content_list)):
+                if not ok:
+                    col_vals[i] = clean
+                    replaced_rows += 1
+            out_df[target_col] = col_vals
         out_df["is_safe"] = is_safe_list
         out_df["risk_score"] = risk_score_list
         out_df["violations_found"] = violations_list
@@ -293,10 +336,20 @@ class AgentGuardrailRecipe(BaseRecipe):
             "violation_rate": round(total_violations / len(out_df), 3) if len(out_df) > 0 else 0.0,
             "target_column": target_col,
             "action_applied": action,
+            "original_text_replaced_rows": replaced_rows,
             "duration_ms": duration_ms
         }
 
+        # One-line verdict for hubs in agent loops (read from "answer" into the loop's observations).
+        flagged = sorted({v for vs in violations_list for v in json.loads(vs)})
+        if total_violations:
+            verdict = (f"UNSAFE: {total_violations}/{len(out_df)} item(s) in '{target_col}' flagged "
+                       f"{flagged}; max risk {max(risk_score_list):.2f}; action {action}.")
+        else:
+            verdict = f"SAFE: no violations in '{target_col}' ({len(out_df)} item(s) scanned)."
         return {
             "dataframe": out_df,
+            "answer": verdict,
+            "is_safe": total_violations == 0,
             "summary": summary
         }

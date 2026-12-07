@@ -74,10 +74,17 @@ def test_voice_ai_agent_live_and_fallback():
 
     recipe = VoiceAiAgentRecipe()
 
-    # 1. Missing API key falls back transparently
+    # 1. Missing API key: the node fails (no invented call results)...
+    import pytest
+    with pytest.raises(RuntimeError, match="VAPI_API_KEY"):
+        recipe.execute(
+            inputs={"dataframe": [{"phone": "+14155550199", "name": "Alice"}]},
+            config={"provider": "vapi", "api_key": ""},
+        )
+    # ...unless Demo Mode is on: then a clearly labelled simulated call
     res_fb = recipe.execute(
         inputs={"dataframe": [{"phone": "+14155550199", "name": "Alice"}]},
-        config={"provider": "vapi", "api_key": ""},
+        config={"provider": "vapi", "api_key": "", "demo_mode": True},
         context={"hub_instruction": "Qualify Alice for 50-seat plan"},
     )
     assert res_fb["dataframe"].iloc[0]["execution_mode"] == "OFFLINE_FALLBACK"

@@ -1,0 +1,223 @@
+"""
+build_pipeline(): the six builder stages (design doc, "Builder stages").
+
+  1 gather context   sources ready? columns + masked summaries, secrets stripped
+  2 understand       pattern, capabilities, ML hints (LLM, keyword fallback); unclear requests
+                     or ones the data cannot settle get questions back (needs_clarification)
+  3 candidates       the recipes this request may use, within the token budget
+  4 plan             the LLM fills the pattern's skeleton
+  5 check / repair   deterministic checks; errors go back to the LLM, at most 2 retries
+  6 draft            layout, per-node explanations, needs_setup, unsupported, merges
+
+Runs synchronously (call it from a worker thread); the request's tenant context must be set.
+configure_node / extend_from_node (phase 2, on the user's canvas) are in node_modes.py.
+"""
+from typing import Any, Dict, List, Optional
+
+from backend.app.core.logging import logger
+from backend.app.recommendation.workflow_builder import catalog as cat
+from backend.app.recommendation.workflow_builder import clarify, planner
+from backend.app.recommendation.workflow_builder.checker import check_plan
+from backend.app.recommendation.workflow_builder.context import check_source, read_source
+from backend.app.recommendation.workflow_builder.layout import finish_edges, layout
+
+MAX_REPAIRS = 2
+MODES = ("build", "configure_node", "extend_from_node")
+
+
+def _status(status: str, **extra: Any) -> Dict[str, Any]:
+    return {"status": status, "recommendation_source": "workflow_builder", **extra}
+
+
+def _normalize_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out, used = [], set()
+    for i, s in enumerate(sources or [], 1):
+        s = dict(s or {})
+        nid = str(s.get("node_id") or s.get("id") or "").strip() or f"src_{i}"
+        while nid in used:
+            nid = f"{nid}_{i}"
+        used.add(nid)
+        s["node_id"] = nid
+        s["recipe_id"] = str(s.get("recipe_id") or "").strip()
+        s["config"] = dict(s.get("config") or {})
+        out.append(s)
+    return out
+
+
+def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build",
+                   hints: Optional[Dict[str, Any]] = None,
+                   answers: Optional[List[Dict[str, Any]]] = None,
+                   canvas: Optional[Dict[str, Any]] = None, target_node_id: Optional[str] = None,
+                   session_id: Optional[str] = None) -> Dict[str, Any]:
+    mode = (mode or "build").strip()
+    if mode not in MODES:
+        return _status("error", message=f"Unknown mode '{mode}'. Use one of {list(MODES)}.")
+    if not str(query or "").strip():
+        return _status("needs_query", mode=mode, message="Describe what the pipeline (or node) should do.")
+    if mode != "build":
+        from backend.app.recommendation.workflow_builder import node_modes
+        run = node_modes.configure_node if mode == "configure_node" else node_modes.extend_from_node
+        return run(query, canvas or {}, target_node_id, hints=hints, answers=answers, session_id=session_id)
+    sources = _normalize_sources(sources)
+    if not sources:
+        return _status("needs_source", message="Pick at least one source (Data Ingestion, a connector or a trigger).")
+
+    # ── 1. gather context ──
+    from backend.app.core.crypto import decrypt_node_config_secrets
+    from backend.app.core.tenant_context import with_tenant_config
+    problems: List[Dict[str, str]] = []
+    infos: List[Dict[str, Any]] = []
+    for s in sources:
+        recipe, found = check_source(s)
+        problems.extend(found)
+        if recipe is None or found:
+            continue
+        run_cfg = decrypt_node_config_secrets(with_tenant_config(s["config"]))
+        infos.append(read_source(s, recipe, run_cfg))
+    if problems:
+        return _status("needs_source_config", missing_fields=problems,
+                       message="Some sources are not fully configured.")
+    return run_stages(query, sources, infos, hints, answers)
+
+
+def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, Any]],
+               hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
+               reserved_ids: Any = frozenset(), canvas_note: str = "") -> Dict[str, Any]:
+    """Stages 2-6 onto ready sources (infos = their summaries). extend_from_node passes the node
+    it continues from as the one source, the other canvas ids as reserved_ids, and a note on the
+    pipeline already in front of it."""
+    answers = clarify.clean_answers(answers)
+    if not answers:
+        questions = clarify.precheck(query)
+        if questions:   # nothing to build from: ask before spending any LLM call
+            return _status("needs_clarification", questions=questions,
+                           message="Tell me a bit more about what the pipeline should do.")
+    query, hints = clarify.apply_answers(str(query), answers, dict(hints or {}))
+
+    # ── 2. understand ──
+    intent = planner.understand_request(query, infos)
+    for k in ("target_column", "task_type", "time_column"):
+        if (hints or {}).get(k):
+            intent[k] = hints[k]
+    questions = clarify.gate(intent, infos, answers, query)
+    if questions:
+        return _status("needs_clarification", questions=questions, pattern=intent.get("pattern"),
+                       message="A few details decide how this pipeline is built.")
+
+    # ── 3. candidates ──
+    metas = cat.select_recipes(intent.get("pattern", "transform"), query, intent.get("capabilities") or [], len(sources))
+    system, user = planner.plan_prompt(query, intent, infos, cat.catalog_text(metas), canvas_note=canvas_note)
+
+    # ── 4. plan ──
+    plan, res = planner.plan_pipeline(system, user)
+    if plan is None:
+        if not res.get("content"):
+            return _status("llm_unavailable", message="No AI provider answered. Check the LLM API keys and try again.",
+                           fallback_reason=res.get("fallback_reason"))
+        return _status("error", message="The AI planner did not return a readable pipeline. Try rephrasing the request.")
+
+    # ── 5. check / repair ──
+    checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
+    repairs = 0
+    while not checked.ok and repairs < MAX_REPAIRS:
+        repairs += 1
+        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors())
+        if fixed is None:
+            break
+        plan = fixed
+        checked = check_plan(plan, sources, infos, query, reserved_ids=set(reserved_ids))
+
+    status = "ok"
+    warnings = list(checked.warnings)
+    if not checked.ok:
+        status = "partial"
+        # Columns still unknown after repair: clear them and ask the user, instead of failing.
+        for nid, field, col in checked.column_errors:
+            node = next((n for n in checked.nodes if n["id"] == nid), None)
+            if node is not None:
+                node["config"].pop(field, None)
+            checked.needs_setup.append({"node_id": nid, "field": field,
+                                        "why": f"Column '{col}' was not found; choose one of the available columns."})
+        warnings.extend(checked.errors)
+        # Keep only what is reachable from the sources and has valid edges (the checker already did).
+        reachable = _reachable(sources, checked.edges)
+        checked.nodes = [n for n in checked.nodes if n["id"] in reachable]
+        keep = {s["node_id"] for s in sources} | {n["id"] for n in checked.nodes}
+        checked.edges = [e for e in checked.edges if e["source"] in keep and e["target"] in keep]
+        if not checked.nodes:
+            return _status("error", message="The AI planner could not produce a valid pipeline for this request.",
+                           warnings=warnings)
+
+    unsupported = [str(u)[:200] for u in plan.get("unsupported") or [] if str(u).strip()]
+    if unsupported:
+        status = "partial"
+    source_ids = [s["node_id"] for s in sources]
+    merges = [m for m in plan.get("merges") or []
+              if isinstance(m, dict) and set(map(str, m.get("sources") or [])) <= set(source_ids)]
+
+    # ── 6. draft ──
+    nodes: List[Dict[str, Any]] = []
+    for s, info in zip(sources, infos):
+        n = {"id": s["node_id"], "recipe_id": s["recipe_id"], "label": info.get("label"),
+             "config": s["config"], "explanation": _source_explanation(info)}
+        if isinstance(s.get("position"), dict):
+            n["position"] = s["position"]
+        nodes.append(n)
+    nodes.extend(checked.nodes)
+    layout(nodes, checked.edges, source_ids)
+    edges = finish_edges(nodes, checked.edges)
+    steps = clarify.setup_steps(nodes, checked.needs_setup, source_ids)
+    explanation = str(plan.get("explanation") or "").strip()[:1200]
+    extra = clarify.before_you_run(steps, unsupported)
+    if extra:
+        explanation = f"{explanation}\n\n{extra}" if explanation else extra
+    node_configs = {n["id"]: {"recipe_id": n["recipe_id"], "label": n["label"], "config": n["config"],
+                              "explanation": n.get("explanation", "")} for n in nodes}
+    logger.info(f"Workflow builder: {status}, {len(nodes)} nodes, pattern={intent.get('pattern')}, repairs={repairs}")
+    return _status(
+        status,
+        mode="build",
+        explanation=explanation,
+        task_type=plan.get("task_type") or intent.get("task_type"),
+        target_column=plan.get("target_column") or intent.get("target_column"),
+        pattern=intent.get("pattern"),
+        recommended_dag={"nodes": nodes, "edges": edges, "node_configs": node_configs},
+        needs_setup=checked.needs_setup,
+        setup_steps=steps,
+        unsupported=unsupported,
+        merges=merges,
+        warnings=warnings,
+        repairs=repairs,
+        sources=[{"node_id": i["node_id"], "recipe_id": i["recipe_id"], "label": i.get("label"),
+                  "column_source": i.get("column_source"), "row_count": i.get("row_count"),
+                  "columns": [c.get("name") for c in i.get("columns") or []], "note": i.get("note")}
+                 for i in infos],
+        preprocessing_recommendations=[],
+        model_rankings=[],
+        llm_generated=True,
+        provider_used=res.get("provider_used"),
+    )
+
+
+def _reachable(sources: List[Dict[str, Any]], edges: List[Dict[str, Any]]) -> set:
+    adj: Dict[str, List[str]] = {}
+    for e in edges:
+        adj.setdefault(e["source"], []).append(e["target"])
+    seen = {s["node_id"] for s in sources}
+    stack = list(seen)
+    while stack:
+        for nxt in adj.get(stack.pop(), []):
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+    return seen
+
+
+def _source_explanation(info: Dict[str, Any]) -> str:
+    if info.get("recipe_id") == "csv_loader" and isinstance((info.get("settings") or {}).get("model_source"), dict):
+        return "Your model data, pulled fresh on every run."
+    n = info.get("row_count")
+    cols = len(info.get("columns") or [])
+    if info.get("column_source") == "data" and n is not None:
+        return f"Your source: {n} rows, {cols} columns."
+    return "Your source, as you configured it."

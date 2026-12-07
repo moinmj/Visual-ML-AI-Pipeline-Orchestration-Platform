@@ -31,9 +31,19 @@ class RecipeMetadata(BaseModel):
     # True = implemented and usable. False = planned / "coming soon": listed so the
     # frontend can show it, but it cannot be run, tested or validated yet.
     enabled: bool = True
+    # False = hidden by an administrator in the 'workflow_recipes' table: left out of the recipe list,
+    # but workflows that already use it keep running.
+    is_active: bool = True
+    # Row of connector_types this recipe belongs to (from workflow_recipes); None when not mapped
+    connector_id: Optional[int] = None
     # Official recipe icon slug and static asset URL
     icon: Optional[str] = None
     icon_url: Optional[str] = None
+    # Where the recipe can sit in a pipeline: "source" (brings data in), "step" (works on data
+    # that flows in), "destination" (sends or writes data out), "canvas" (notes / layout only).
+    # Some have two, e.g. Google Sheets reads and writes: ["source", "destination"].
+    # Set by the registry (recipes/base/roles.py); the AI builder's source picker filters on it.
+    roles: List[str] = []
 
 class BaseRecipe(ABC):
     """
@@ -301,13 +311,37 @@ class BaseRecipe(ABC):
         schema["properties"] = new_props
         return schema
 
+    @staticmethod
+    def add_description_field(schema: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Every recipe gets a 'Description' setting (single-line text) for notes about what the
+        step does. Recipes that already define their own 'description' setting keep it.
+        The value is only stored with the node; no recipe uses it when the step runs.
+        """
+        if not isinstance(schema, dict):
+            return schema
+        props = schema.get("properties")
+        if not isinstance(props, dict) or "description" in props:
+            return schema
+        field: Dict[str, Any] = {
+            "type": "string",
+            "title": "Description",
+            "input_type": "text",
+            "default": "",
+            "description": "Notes about what this step does. Not used when the step runs.",
+        }
+        sections = schema.get("sections")
+        if isinstance(sections, list) and sections and isinstance(sections[-1], dict) and sections[-1].get("id"):
+            field["section"] = sections[-1]["id"]          # last field of the last section
+        return {**schema, "properties": {**props, "description": field}}
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         if "get_schema" in cls.__dict__:
             orig_get_schema = cls.__dict__["get_schema"]
             def wrapped_get_schema(self, *args, **kw):
                 raw_schema = orig_get_schema(self, *args, **kw)
-                return BaseRecipe.enrich_schema_input_types(raw_schema)
+                return BaseRecipe.add_description_field(BaseRecipe.enrich_schema_input_types(raw_schema))
             # Preserve original docstring and function metadata
             wrapped_get_schema.__name__ = orig_get_schema.__name__
             wrapped_get_schema.__doc__ = orig_get_schema.__doc__
@@ -322,7 +356,7 @@ class BaseRecipe(ABC):
 
     def to_metadata(self) -> RecipeMetadata:
         schema = self.get_schema()
-        schema = self.enrich_schema_input_types(schema)
+        schema = self.add_description_field(self.enrich_schema_input_types(schema))
         from backend.app.recipes.base.icons import resolve_recipe_icon
         icon_slug, icon_url = resolve_recipe_icon(
             recipe_id=self.recipe_id,

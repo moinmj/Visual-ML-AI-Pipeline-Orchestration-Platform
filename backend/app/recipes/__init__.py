@@ -106,8 +106,10 @@ from backend.app.recipes.preprocessing.compliance_tokenization import Compliance
 from backend.app.recipes.preprocessing.sampling_operator import SamplingOperatorRecipe
 from backend.app.recipes.governance.mlflow_tracker import MLflowTrackerRecipe
 from backend.app.recipes.triggers.webhook_trigger import WebhookTriggerRecipe
+from backend.app.recipes.triggers.telegram_trigger import TelegramTriggerRecipe
 from backend.app.recipes.triggers.cron_trigger import CronScheduleTriggerRecipe
 from backend.app.recipes.triggers.email_trigger_imap import EmailTriggerIMAPRecipe
+from backend.app.recipes.triggers.teams_trigger import TeamsTriggerRecipe
 
 # Flow Control Recipes
 from backend.app.recipes.flow_control.if_condition import IfConditionRecipe
@@ -181,6 +183,7 @@ from backend.app.recipes.integrations.dropbox_sync import DropboxSyncRecipe
 from backend.app.recipes.integrations.airtable_connector import AirtableConnectorRecipe
 from backend.app.recipes.integrations.notion_connector import NotionConnectorRecipe
 from backend.app.recipes.integrations.rest_graphql_caller import GenericRestGraphQLCallerRecipe
+from backend.app.recipes.integrations.dataforseo_connector import DataForSEOConnectorRecipe
 
 # Unsupervised & Dimensionality Reduction Recipes
 from backend.app.recipes.unsupervised.clustering import ClusteringRecipe
@@ -229,27 +232,6 @@ from backend.app.recipes.agents.multimodal_agent import MultimodalAgentRecipe
 from backend.app.recipes.agents.code_execution_sandbox import CodeExecutionSandboxRecipe
 from backend.app.recipes.agents.chatbot_endpoint import ChatbotEndpointRecipe
 
-
-
-# Agents & LLM Orchestration recipes
-from backend.app.recipes.agents.prompt_template_manager import PromptTemplateManagerRecipe
-from backend.app.recipes.agents.conversation_memory import ConversationMemoryRecipe
-from backend.app.recipes.agents.structured_output_enforcer import StructuredOutputEnforcerRecipe
-from backend.app.recipes.agents.embedding_generator import EmbeddingGeneratorRecipe
-from backend.app.recipes.agents.vector_db_indexer import VectorDbIndexerRecipe
-from backend.app.recipes.agents.rag_pipeline import RagPipelineRecipe
-from backend.app.recipes.agents.agent_guardrail import AgentGuardrailRecipe
-from backend.app.recipes.agents.cost_aware_model_router import CostAwareModelRouterRecipe
-from backend.app.recipes.agents.llm_evaluation import LlmEvaluationRecipe
-from backend.app.recipes.agents.fine_tuning_trigger import FineTuningTriggerRecipe
-from backend.app.recipes.agents.llm_agent import LlmAgentRecipe
-from backend.app.recipes.agents.multi_agent_orchestrator import MultiAgentOrchestratorRecipe
-from backend.app.recipes.agents.agent_handoff_router import AgentHandoffRouterRecipe
-from backend.app.recipes.agents.web_browsing_agent import WebBrowsingAgentRecipe
-from backend.app.recipes.agents.document_qa_agent import DocumentQaAgentRecipe
-from backend.app.recipes.agents.multimodal_agent import MultimodalAgentRecipe
-from backend.app.recipes.agents.code_execution_sandbox import CodeExecutionSandboxRecipe
-from backend.app.recipes.agents.chatbot_endpoint import ChatbotEndpointRecipe
 from backend.app.recipes.agents.voice_ai_agent import VoiceAiAgentRecipe
 from backend.app.recipes.governance.audit_log_exporter import AuditLogExporterRecipe
 from backend.app.recipes.governance.model_card_generator import ModelCardGeneratorRecipe
@@ -300,8 +282,10 @@ def register_all_recipes():
     recipe_registry.register(ArchiveUnpackerRecipe())
     recipe_registry.register(DatasetJoinRecipe())
     recipe_registry.register(WebhookTriggerRecipe())
+    recipe_registry.register(TelegramTriggerRecipe())
     recipe_registry.register(CronScheduleTriggerRecipe())
     recipe_registry.register(EmailTriggerIMAPRecipe())
+    recipe_registry.register(TeamsTriggerRecipe())
     recipe_registry.register(ColumnSelectorRecipe())
     recipe_registry.register(DataTypeConverterRecipe())
     recipe_registry.register(DuplicateRemoverRecipe())
@@ -454,6 +438,7 @@ def register_all_recipes():
     recipe_registry.register(AirtableConnectorRecipe())
     recipe_registry.register(NotionConnectorRecipe())
     recipe_registry.register(GenericRestGraphQLCallerRecipe())
+    recipe_registry.register(DataForSEOConnectorRecipe())
 
     # Unsupervised & Dimensionality Reduction
     recipe_registry.register(ClusteringRecipe())

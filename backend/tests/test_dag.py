@@ -19,7 +19,8 @@ def test_dag_cycle_detection():
     graph = WorkflowGraph(nodes=nodes, edges=edges)
     errors = graph.validate_graph()
     assert len(errors) > 0
-    assert any("Cycle detected" in (e.get("message", "") if isinstance(e, dict) else str(e)) for e in errors)
+    # An unguarded cycle (no IF/Switch/Loop/agent controller) is rejected.
+    assert any("cycle detected" in (e.get("message", "") if isinstance(e, dict) else str(e)).lower() for e in errors)
 
 
 def test_dag_valid_topological_sort():

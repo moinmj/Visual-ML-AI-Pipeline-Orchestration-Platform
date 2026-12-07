@@ -29,8 +29,9 @@ def _orchestrate_team(
     if not clean_goal:
         return "No goal provided.", {}, "Unable to orchestrate without a defined task goal."
 
-    # 1. Supervisor Plan Breakdown
-    plan_steps = [f"Step {idx+1}: {role} handles domain aspect of '{clean_goal[:45]}'" for idx, role in enumerate(worker_roles)]
+    # 1. Supervisor Plan Breakdown (template; used only when no LLM answers - see plan_source)
+    short_goal = clean_goal if len(clean_goal) <= 60 else clean_goal[:60].rsplit(" ", 1)[0] + "…"
+    plan_steps = [f"Step {idx+1}: {role} handles domain aspect of '{short_goal}'" for idx, role in enumerate(worker_roles)]
     plan_summary = " -> ".join(plan_steps)
 
     # 2. Worker Contributions
@@ -106,6 +107,36 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
                     "default": "You are a Multi-Agent Supervisor coordinating specialized agents to solve the user's goal.",
                     "description": "Behavioral and routing instructions for the supervisor LLM."
                 },
+                "required_agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "title": "Required Agents",
+                    "default": [],
+                    "description": "Connected agents (node id, label or recipe id) that must run before this hub may FINISH. If the LLM tries to finish early, it is sent to the first one not yet visited.",
+                },
+                "sources_only": {
+                    "type": "boolean",
+                    "title": "Facts From Sources Only",
+                    "input_type": "checkbox",
+                    "default": False,
+                    "description": "On: facts must come from the agents' findings, tool results or the input row; anything not found is written as 'not found in sources', never filled in from the model's memory. The rule is also sent to every agent this hub delegates to.",
+                },
+                "observation_budget": {
+                    "type": "integer",
+                    "title": "Observation Budget (characters)",
+                    "default": 8000,
+                    "minimum": 1000,
+                    "maximum": 30000,
+                    "description": "How much of the connected agents' results this node reads (newest first; each result up to 3,000 characters). Raise it when long research summaries get cut.",
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "title": "Max Reply Tokens",
+                    "default": 2048,
+                    "minimum": 256,
+                    "maximum": 8192,
+                    "description": "Longest reply the LLM may write. Reasoning models (e.g. gpt-oss) spend part of this on thinking. A reply that is still cut off is retried once with 'continue'; the truncated column says if it stayed incomplete.",
+                },
                 "max_iterations": {
                     "type": "integer",
                     "title": "Max Loop Iterations",
@@ -119,10 +150,13 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
             "required": ["worker_roles"]
         }
 
+
     def validate_config(self, config: Dict[str, Any]) -> List[str]:
         errors = []
-        roles = config.get("worker_roles", [])
-        if not roles or not isinstance(roles, list):
+        # Missing = use the default roles (execute() falls back to them). Only a value that
+        # was set and is unusable is an error.
+        roles = config.get("worker_roles")
+        if roles is not None and (not isinstance(roles, list) or not [r for r in roles if str(r).strip()]):
             errors.append("worker_roles must be a non-empty list of role names.")
         return errors
 
@@ -183,11 +217,12 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         if task_col not in df.columns:
             df[task_col] = ""
 
-        from backend.app.recipes.agents.llm_client import call_live_llm
+        from backend.app.recipes.agents.llm_client import call_llm_complete
         llm_provider = str(config.get("llm_provider") or "auto").strip().lower()
         llm_model = config.get("llm_model")
 
         plans: List[str] = []
+        plan_sources: List[str] = []
         contribs: List[str] = []
         syntheses: List[str] = []
         exec_modes: List[str] = []
@@ -195,55 +230,121 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         fallback_reasons: List[str] = []
         first_worker_dict = {}
 
-        available_agents = context.get("available_agents", []) if isinstance(context, dict) else []
-        prior_obs = context.get("agent_observations", []) if isinstance(context, dict) else []
-        can_route = len(available_agents) > 1 or (len(available_agents) == 1 and len(prior_obs) > 0)
+        from backend.app.recipes.agents import agent_routing as ar
+
+        can_route = ar.can_route(context)
         routed_next_node: Optional[str] = None
+        # Who decided the route: "llm" (valid routing JSON), "llm_no_decision" (prose reply,
+        # treated as FINISH) or "offline_fallback" (no LLM answered).
+        route_source: Optional[str] = None
+        # Called by a hub: its instruction is this team's goal.
+        hub_instr = ar.hub_instruction(context)
+        required_agents = config.get("required_agents") or []
+        instructions: List[str] = []
+        truncated_flags: List[bool] = []
+        needs_final_turn = False
+        max_tokens = int(config.get("max_tokens") or 2048)
+        sources_only = bool(config.get("sources_only", False))
+        grounding = ar.SOURCES_ONLY_RULE if (sources_only or ar.sources_only_requested(context)) else ""
 
         direct_query = str(config.get("query") or "").strip()
         custom_sys = str(config.get("system_prompt") or f"You are a Multi-Agent Supervisor coordinating these worker roles: {', '.join(worker_roles)}. Synthesize a structured plan and final team answer.").strip()
         for val in df[task_col]:
-            goal_str = direct_query if direct_query else str(val or "")
+            goal_str = hub_instr or direct_query or str(val or "")
             plan, worker_dict, fallback_out = _orchestrate_team(goal_str, worker_roles)
-            obs_block = f"\nPrior Agent Observations: {json.dumps(prior_obs, default=str)[:1500]}" if prior_obs else ""
-            routing_instr = ""
-            if can_route:
-                agents_desc = ", ".join(
-                    f"{a['node_id']} ({a['recipe_id']}: {a.get('description') or a['label']})"
-                    for a in available_agents
-                )
-                routing_instr = (
-                    f"\nConnected Downstream Agents: [{agents_desc}]\n"
-                    'Reply strictly in JSON: {"next_node_id": "<node_id or FINISH>", "answer": "<instruction or final synthesis>"}.'
-                )
-            llm_res = call_live_llm(
-                system_prompt=f"{custom_sys}{routing_instr}",
+            obs_block = ar.format_observations(context, budget=ar.observation_budget(config))
+            routing_instr = ar.routing_instructions(context) if can_route else ""
+            team_format = (
+                "\nReply strictly in JSON with these keys: "
+                '"plan": a list of steps, one per worker role, each "<role>: <what that role does for this goal>", '
+                'written as tasks in the present tense ("Researcher: fetch the pricing page"), not as work already done; '
+                '"contributions": an object mapping a worker role to what the agent observations show it actually '
+                'found or produced; leave out roles with nothing yet and never credit a role with a finding the '
+                'observations do not contain; '
+                + ('"answer": if next_node_id is an agent, the specific instruction for that agent; '
+                   'if next_node_id is FINISH, the final synthesized response for the user. '
+                   'Also include "next_node_id" as described above.'
+                   if routing_instr else '"answer": the synthesized response.')
+                + ' If the goal asks for JSON, make "answer" that JSON object itself, not a string '
+                  'containing JSON. Reply with one valid JSON object and nothing else.'
+            )
+            llm_res = call_llm_complete(
+                system_prompt=f"{custom_sys}{grounding}{routing_instr}{team_format}{ar.final_turn_note(context)}",
                 user_prompt=f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\nProduce a concise, actionable synthesized response.",
                 provider=llm_provider,
                 model=llm_model,
                 temperature=0.2,
-                max_tokens=512,
+                max_tokens=max_tokens,
             )
+            bad_json = ar.json_error(llm_res.get("content"))
+            if bad_json:
+                # The reply tried to be JSON but is broken (e.g. a missing "}"): ask once more,
+                # quoting the parser error, instead of passing broken text on.
+                retry = call_llm_complete(
+                    system_prompt=f"{custom_sys}{grounding}{routing_instr}{team_format}{ar.final_turn_note(context)}",
+                    user_prompt=(
+                        f"Goal: {goal_str}\n\nWorker Roles: {', '.join(worker_roles)}{obs_block}\n"
+                        f"Your previous reply was not valid JSON ({bad_json}). "
+                        "Reply again with one complete, valid JSON object only."
+                    ),
+                    provider=llm_provider,
+                    model=llm_model,
+                    temperature=0.1,
+                    max_tokens=max_tokens,
+                )
+                if retry.get("content"):
+                    llm_res = retry
+                    bad_json = ar.json_error(retry["content"])
+            truncated_flags.append(bool(llm_res.get("truncated")))
             final_out = llm_res["content"] if llm_res.get("content") else fallback_out
+            # Plan and contributions: from the LLM's JSON when it gave them, else the template,
+            # and plan_source says which (so template text is never mistaken for agent work).
+            team = ar.parse_json_object(llm_res.get("content")) if llm_res.get("content") else None
+            if team and (team.get("plan") or team.get("contributions")):
+                raw_plan = team.get("plan")
+                plan = " -> ".join(ar.plan_step_text(p) for p in raw_plan) if isinstance(raw_plan, list) \
+                    else ar.answer_text(raw_plan)
+                # Roles with nothing yet ({}, "", null, "N/A") are left out rather than shown as "{}".
+                worker_dict = {str(k): ar.answer_text(v) for k, v in (team.get("contributions") or {}).items()
+                               if not ar.is_empty_value(v)} \
+                    if isinstance(team.get("contributions"), dict) else {}
+                plan_source = "llm"
+            elif llm_res.get("content"):
+                plan, worker_dict = "", {}
+                plan_source = "llm_invalid_json" if bad_json else "llm_unstructured"
+            else:
+                plan_source = "template"
+            team_answer = ar.answer_text(team.get("answer")).strip() if team else ""
+            if team is not None:
+                # Structured reply: never let the raw JSON become the output. An empty "answer"
+                # falls back to the plan / contributions, and finally the goal itself.
+                final_out = team_answer or plan or "; ".join(f"{k}: {v}" for k, v in worker_dict.items()) or goal_str
+            instruction = team_answer or goal_str
             if can_route and llm_res.get("content"):
-                try:
-                    raw_txt = final_out.strip().strip("`")
-                    if raw_txt.startswith("json"):
-                        raw_txt = raw_txt[4:].strip()
-                    parsed = json.loads(raw_txt)
-                    if isinstance(parsed, dict) and "next_node_id" in parsed:
-                        if routed_next_node is None:
-                            routed_next_node = str(parsed["next_node_id"]).strip()
-                        final_out = str(parsed.get("answer") or final_out)
-                except Exception:
-                    if routed_next_node is None:
-                        routed_next_node = "FINISH"
+                nxt, _ = ar.parse_route(llm_res["content"])
+                if routed_next_node is None:
+                    routed_next_node = nxt or "FINISH"
+                    route_source = "llm" if nxt else ("invalid_json" if bad_json else "llm_no_decision")
             elif can_route and routed_next_node is None:
-                routed_next_node = "FINISH"
+                routed_next_node = ar.offline_next(context)
+                route_source = "offline_fallback"
+            if can_route and route_source == "llm" and not instructions \
+                    and ar.is_repeat_delegation(context, routed_next_node, instruction):
+                # Same instruction to the same agent again: it would return the same result.
+                # Refuse it; the engine gives this hub one final turn to answer instead.
+                routed_next_node, route_source, needs_final_turn = "FINISH", "repeat_guard", True
+            if can_route and routed_next_node is not None:
+                routed_next_node, forced = ar.enforce_required(context, required_agents, routed_next_node)
+                if forced:
+                    route_source = "required_agent"
+                    instruction = goal_str
+                    needs_final_turn = False
+            instructions.append(instruction)
 
             if not first_worker_dict:
                 first_worker_dict = worker_dict
             plans.append(plan)
+            plan_sources.append(plan_source)
             contribs.append(json.dumps(worker_dict))
             syntheses.append(final_out)
             exec_modes.append(llm_res["execution_mode"])
@@ -255,9 +356,11 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         out_df["final_synthesis"] = syntheses
         out_df["supervisor_plan"] = plans
         out_df["worker_contributions"] = contribs
+        out_df["plan_source"] = plan_sources
         out_df["execution_mode"] = exec_modes
         out_df["provider_used"] = providers_used
         out_df["fallback_reason"] = fallback_reasons
+        out_df["truncated"] = truncated_flags
         if routed_next_node is not None:
             out_df["next_node_id"] = routed_next_node
 
@@ -286,6 +389,10 @@ class MultiAgentOrchestratorRecipe(BaseRecipe):
         }
         if routed_next_node is not None:
             result_payload["next_node_id"] = routed_next_node
+            result_payload["route_source"] = route_source
             if routed_next_node.upper() not in ("FINISH", "DONE", "NONE", ""):
-                result_payload["hub_instruction"] = first_syn
+                result_payload["hub_instruction"] = ar.with_sources_rule(
+                    instructions[0] if instructions else first_syn, bool(grounding))
+            if needs_final_turn:
+                result_payload["needs_final_turn"] = True
         return result_payload

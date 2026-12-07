@@ -1,0 +1,306 @@
+"""
+Deterministic checks on a planned pipeline, with the fixes that are always safe.
+
+Errors (strings written for the LLM) go back to the planner for repair. Safe fixes are applied
+here and reported as warnings: unknown setting keys dropped, numbers/booleans coerced, invented
+credentials or contact details blanked and moved to needs_setup, required_agents filled on hubs.
+"""
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from backend.app.recipes.base.registry import recipe_registry
+from backend.app.recommendation.workflow_builder.context import _SECRET_KEY_RE
+from backend.app.recommendation.workflow_builder.planner import HUB_RECIPES
+
+_CONTACT_KEY_RE = re.compile(
+    r"(^to$|to_email|email_to|recipient|^cc$|^bcc$|from_email|sender|phone|chat_id|channel(_id)?$|"
+    r"webhook_url|bot_token|smtp_user|smtp_host|username)", re.IGNORECASE)
+_COLUMN_KEY_RE = re.compile(
+    r"(^|_)(column|columns|col|cols)$|^(target_column|date_column|time_column|group_by|id_column|label_column|"
+    r"text_column|feature_columns|left_on|right_on|on|key_column|value_column)$", re.IGNORECASE)
+_CREATES_COLUMN_RE = re.compile(r"(output_column|new_column|output_col|result_column|new_col|output_field|"
+                                r"rename_to|alias|output_prefix|prefix)$", re.IGNORECASE)
+
+
+class CheckResult:
+    def __init__(self) -> None:
+        self.nodes: List[Dict[str, Any]] = []
+        self.edges: List[Dict[str, Any]] = []
+        self.errors: List[str] = []
+        self.column_errors: List[Tuple[str, str, str]] = []   # (node_id, field, column)
+        self.needs_setup: List[Dict[str, str]] = []
+        self.warnings: List[str] = []
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors and not self.column_errors
+
+    def all_errors(self) -> List[str]:
+        return self.errors + [f"Node '{n}': setting '{f}' uses column '{c}', which no source or earlier step has."
+                              for n, f, c in self.column_errors]
+
+
+def _filled(v: Any) -> bool:
+    return v not in (None, "", [], {})
+
+
+def _coerce(value: Any, spec: Dict[str, Any]) -> Any:
+    typ = spec.get("type")
+    try:
+        if typ == "integer" and isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+            return int(value)
+        if typ == "number" and isinstance(value, str) and re.fullmatch(r"-?\d+(\.\d+)?", value.strip()):
+            return float(value)
+        if typ == "boolean" and isinstance(value, str) and value.strip().lower() in ("true", "false"):
+            return value.strip().lower() == "true"
+    except Exception:
+        pass
+    return value
+
+
+def _column_names(value: Any) -> List[str]:
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    if isinstance(value, list):
+        out: List[str] = []
+        for v in value:
+            if isinstance(v, str):
+                out.append(v.strip())
+            elif isinstance(v, dict):
+                for k in ("column", "name", "left", "right"):
+                    if isinstance(v.get(k), str):
+                        out.append(v[k].strip())
+        return [c for c in out if c]
+    return []
+
+
+def _mentioned(value: Any, haystack: str) -> bool:
+    text = str(value).strip().lower()
+    return bool(text) and text in haystack
+
+
+# Placeholders the prompts show instead of real values (context.prompt_settings); never a real setting.
+_PLACEHOLDER_RE = re.compile(r"^\[(set|\d+ rows|text, \d+ chars)\]$")
+
+
+def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str], cfg_in: Dict[str, Any],
+                   haystack: str, r: CheckResult, base: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One node's settings from the LLM. Unknown keys dropped, values coerced, invented credentials
+    and contacts moved to needs_setup, enums checked; then required settings on the result.
+    base: the node's current settings (configure mode); cfg_in then holds only the changes, and the
+    returned config is base with the accepted changes."""
+    cfg: Dict[str, Any] = dict(base or {})
+    for key, value in cfg_in.items():
+        spec = props.get(key)
+        if spec is None:
+            r.warnings.append(f"Node '{nid}': dropped unknown setting '{key}'.")
+            continue
+        if isinstance(value, str) and _PLACEHOLDER_RE.match(value.strip()):
+            continue   # the LLM echoed a placeholder: keep what is there
+        value = _coerce(value, spec)
+        if _SECRET_KEY_RE.search(key) and _filled(value):
+            r.needs_setup.append({"node_id": nid, "field": key, "why": "Credential: enter it in the node settings."})
+            continue
+        if _CONTACT_KEY_RE.search(key) and _filled(value) and not _mentioned(value, haystack):
+            r.needs_setup.append({"node_id": nid, "field": key, "why": "Not given in the request; enter it in the node settings."})
+            continue
+        enum = spec.get("enum")
+        if isinstance(enum, list) and enum and _filled(value) and not isinstance(value, (list, dict)) and value not in enum:
+            r.errors.append(f"Node '{nid}': setting '{key}' must be one of {enum[:12]}, not '{value}'.")
+            continue
+        cfg[key] = value
+    for key in required:
+        if _filled(cfg.get(key)) or _filled((props.get(key) or {}).get("default")):
+            continue
+        if _SECRET_KEY_RE.search(key) or _CONTACT_KEY_RE.search(key):
+            if not any(n["node_id"] == nid and n["field"] == key for n in r.needs_setup):
+                r.needs_setup.append({"node_id": nid, "field": key, "why": "Required; enter it in the node settings."})
+        else:
+            title = (props.get(key) or {}).get("title") or key
+            r.errors.append(f"Node '{nid}': required setting '{key}' ({title}) is empty.")
+    return cfg
+
+
+def column_errors(nid: str, config: Dict[str, Any], allowed: Set[str], keys: Optional[Set[str]] = None) -> List[Tuple[str, str, str]]:
+    """(node, setting, column) for every column a setting names that is not in allowed."""
+    out = []
+    for key, value in config.items():
+        if keys is not None and key not in keys:
+            continue
+        if _COLUMN_KEY_RE.search(key) and not _CREATES_COLUMN_RE.search(key):
+            for col in _column_names(value):
+                if col not in allowed and col != "*":
+                    out.append((nid, key, col))
+    return out
+
+
+def created_columns(config: Dict[str, Any]) -> Set[str]:
+    return {v.strip() for k, v in config.items() if _CREATES_COLUMN_RE.search(k) and isinstance(v, str)}
+
+
+def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info: List[Dict[str, Any]],
+               query: str, reserved_ids: Set[str] = frozenset()) -> CheckResult:
+    """reserved_ids: ids of other nodes already on the canvas (extend mode); new nodes may not reuse
+    them or connect to them."""
+    r = CheckResult()
+    source_ids = [str(s["node_id"]) for s in sources]
+    source_set = set(source_ids)
+    haystack = (str(query) + " " + str([s.get("config") for s in sources])).lower()
+
+    # Known columns: from sources whose columns are known; None = some source unknown -> skip checks.
+    known_cols: Optional[Set[str]] = set()
+    for info in source_info:
+        if info.get("column_source") == "unknown":
+            known_cols = None
+            break
+        known_cols.update(str(c.get("name")) for c in info.get("columns") or [] if c.get("name"))
+    if known_cols is not None and any(info.get("more_columns") for info in source_info):
+        known_cols = None   # summary was cut; the full column list is not in hand
+
+    # ── nodes ──
+    seen: Set[str] = set()
+    raw_nodes = plan.get("nodes") if isinstance(plan.get("nodes"), list) else []
+    if not raw_nodes:
+        r.errors.append("The plan has no nodes. Add the steps after the sources.")
+    for raw in raw_nodes:
+        if not isinstance(raw, dict):
+            continue
+        nid = str(raw.get("id") or "").strip()
+        rid = str(raw.get("recipe_id") or "").strip()
+        if not nid:
+            r.errors.append(f"A '{rid}' node has no id.")
+            continue
+        if nid in source_set:
+            continue  # the planner re-declared a source: the user's source is kept as sent
+        if nid in seen:
+            r.errors.append(f"Node id '{nid}' is used twice.")
+            continue
+        if nid in reserved_ids:
+            r.errors.append(f"Node id '{nid}' is already used on the canvas; give the new node another id. "
+                            "Do not change or connect to existing nodes.")
+            continue
+        seen.add(nid)
+        if not recipe_registry.has(rid):
+            r.errors.append(f"Node '{nid}': unknown recipe_id '{rid}'. Use one from the catalog.")
+            continue
+        meta = recipe_registry.get_metadata(rid)
+        if not meta.enabled or "canvas" in (meta.roles or []):
+            r.errors.append(f"Node '{nid}': '{rid}' cannot be used in a pipeline.")
+            continue
+        if meta.roles == ["source"]:
+            r.errors.append(f"Node '{nid}': do not add sources ('{rid}'); use the given source node ids.")
+            continue
+        props = (meta.parameters_schema or {}).get("properties") or {}
+        required = set((meta.parameters_schema or {}).get("required") or [])
+        cfg_in = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+        cfg = check_settings(nid, rid, props, required, cfg_in, haystack, r)
+        r.nodes.append({
+            "id": nid, "recipe_id": rid, "label": str(raw.get("label") or meta.name)[:60],
+            "config": cfg, "explanation": str(raw.get("explanation") or "")[:300],
+        })
+
+    node_ids = source_set | {n["id"] for n in r.nodes}
+
+    # ── columns ──
+    if known_cols is not None:
+        created: Set[str] = set()
+        for n in r.nodes:
+            created |= created_columns(n["config"])
+        allowed = known_cols | created
+        for n in r.nodes:
+            r.column_errors.extend(column_errors(n["id"], n["config"], allowed))
+
+    # ── edges ──
+    pairs: Set[Tuple[str, str]] = set()
+    for e in plan.get("edges") if isinstance(plan.get("edges"), list) else []:
+        if not isinstance(e, dict):
+            continue
+        src, tgt = str(e.get("source") or ""), str(e.get("target") or "")
+        if src in reserved_ids or tgt in reserved_ids:
+            r.errors.append(f"Edge {src} -> {tgt}: connect only new nodes and the node you continue from; "
+                            "existing canvas nodes cannot be wired to.")
+            continue
+        if src not in node_ids or tgt not in node_ids:
+            r.errors.append(f"Edge {src} -> {tgt} points to a node that does not exist.")
+            continue
+        if src == tgt or (src, tgt) in pairs:
+            continue
+        if tgt in source_set:
+            r.errors.append(f"Edge {src} -> {tgt}: sources take no incoming edges.")
+            continue
+        pairs.add((src, tgt))
+        edge = {"source": src, "target": tgt}
+        for k in ("source_handle", "target_handle"):
+            if e.get(k):
+                edge[k] = str(e[k])
+        r.edges.append(edge)
+
+    # ── reachability ──
+    out_adj: Dict[str, List[str]] = defaultdict(list)
+    for s, t in pairs:
+        out_adj[s].append(t)
+    reach, stack = set(source_ids), list(source_ids)
+    while stack:
+        for nxt in out_adj[stack.pop()]:
+            if nxt not in reach:
+                reach.add(nxt)
+                stack.append(nxt)
+    for n in r.nodes:
+        if n["id"] not in reach:
+            r.errors.append(f"Node '{n['id']}' is not connected to any source.")
+
+    # ── loops: only hub <-> worker ──
+    recipe_of = {n["id"]: n["recipe_id"] for n in r.nodes}
+    for s, t in pairs:
+        if (t, s) in pairs:
+            hubs = [x for x in (s, t) if recipe_of.get(x) in HUB_RECIPES]
+            if not hubs:
+                r.errors.append(f"Loop {s} <-> {t}: loops are only allowed between a hub "
+                                f"({', '.join(HUB_RECIPES)}) and its workers.")
+    for cycle_node in _nodes_in_long_cycles(pairs):
+        r.errors.append(f"Node '{cycle_node}' is in a cycle that is not a hub<->worker loop.")
+    for n in r.nodes:
+        if n["recipe_id"] not in HUB_RECIPES:
+            continue
+        workers = sorted(t for s, t in pairs if s == n["id"] and (t, n["id"]) in pairs)
+        props = (recipe_registry.get_metadata(n["recipe_id"]).parameters_schema or {}).get("properties") or {}
+        if workers and "required_agents" in props and not _filled(n["config"].get("required_agents")):
+            n["config"]["required_agents"] = workers
+            r.warnings.append(f"Hub '{n['id']}': required agents set to {workers}.")
+
+    # ── needs_setup / unsupported from the plan ──
+    for item in plan.get("needs_setup") or []:
+        if isinstance(item, dict) and str(item.get("node_id")) in node_ids and item.get("field"):
+            entry = {"node_id": str(item["node_id"]), "field": str(item["field"]), "why": str(item.get("why") or "")[:200]}
+            if not any(x["node_id"] == entry["node_id"] and x["field"] == entry["field"] for x in r.needs_setup):
+                r.needs_setup.append(entry)
+    return r
+
+
+def _nodes_in_long_cycles(pairs: Set[Tuple[str, str]]) -> List[str]:
+    """Nodes on a directed cycle of length 3+ (2-cycles are the hub<->worker case, checked above)."""
+    adj: Dict[str, Set[str]] = defaultdict(set)
+    for s, t in pairs:
+        if (t, s) not in pairs:          # ignore the two-way hub<->worker edges
+            adj[s].add(t)
+    bad: Set[str] = set()
+    WHITE, GREY, BLACK = 0, 1, 2
+    color: Dict[str, int] = defaultdict(int)
+    path: List[str] = []
+
+    def visit(u: str) -> None:
+        color[u] = GREY
+        path.append(u)
+        for v in adj[u]:
+            if color[v] == GREY:
+                bad.update(path[path.index(v):])
+            elif color[v] == WHITE:
+                visit(v)
+        path.pop()
+        color[u] = BLACK
+
+    for node in list(adj):
+        if color[node] == WHITE:
+            visit(node)
+    return sorted(bad)

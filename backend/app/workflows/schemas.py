@@ -158,7 +158,9 @@ class WorkflowListItemResponse(BaseModel):
     edges_count: int = Field(0, description="Total number of edge connections in this pipeline")
     is_sub_workflow: bool = Field(False, description="Has a Workflow Inputs and a Workflow Output step, so it can be used through 'Add Workflow'")
     latest_version: Optional[int] = Field(None, description="Latest saved sub-workflow version (sub-workflows only)")
-    workflow_inputs: List[str] = Field(default_factory=list, description="Input Names of its Workflow Inputs steps (sub-workflows only)")
+    workflow_inputs: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Its Workflow Inputs steps as {id, recipe_id, label, category} (sub-workflows only)")
 
     model_config = {"from_attributes": True}
 
@@ -263,6 +265,49 @@ class WorkflowInferSchemaResponse(BaseModel):
     success: bool = True
     node_schemas: Dict[str, NodeInferredSchema] = Field(default_factory=dict)
     errors: List[str] = Field(default_factory=list)
+
+
+class SubWorkflowParentConnection(BaseModel):
+    """One wire connecting a parent step into a sub-workflow's Workflow Inputs step."""
+    source_node_id: str = Field(..., description="Parent workflow node ID supplying the table")
+    target_handle: Optional[str] = Field(None, description="Inner workflow_start node ID receiving the table")
+    source_handle: Optional[str] = Field(None, description="Optional parent output port ID")
+    execution_id: Optional[str] = Field(
+        None, description="Optional per-connection execution ID; falls back to top-level execution_id"
+    )
+
+
+class SubWorkflowSchemaRequest(WorkflowInferSchemaRequest):
+    """
+    Sub-workflow schema request supporting both:
+    - execution-backed parent connections: workflow_id (sub-workflow ID), execution_id, connections,
+      plus optional sub_workflow_graph for unsaved inner edits;
+    - legacy parent canvas payload: nodes, edges, node_configs, and add_workflow_node_id.
+    """
+    add_workflow_node_id: Optional[str] = Field(None, description="Id of the Add Workflow step on the parent canvas")
+    sub_workflow_id: Optional[str] = Field(None, description="Sub-workflow to use; default: workflow_id or step's workflow_id")
+    version: Optional[Any] = Field(None, description="'latest' or a version number; default: the step's workflow_version")
+    execution_id: Optional[str] = Field(None, description="Parent execution ID containing cached outputs for connections")
+    connections: Optional[List[SubWorkflowParentConnection]] = Field(
+        None, description="Port connections from parent execution nodes into inner workflow_start nodes"
+    )
+    sub_workflow_graph: Optional[Dict[str, Any]] = Field(
+        None, description="Optional unsaved sub-workflow graph {nodes, edges, node_configs}"
+    )
+
+
+class SubWorkflowInputColumns(BaseModel):
+    node_id: str = Field(..., description="The Workflow Inputs step inside the sub-workflow")
+    name: str = Field(..., description="Its Input Name")
+    from_step: Optional[str] = Field(None, description="The parent step connected to it (None: nothing connected yet)")
+    columns: List[NodeColumnInfo] = Field(default_factory=list, description="Columns that reach it from the parent")
+
+
+class SubWorkflowSchemaResponse(WorkflowInferSchemaResponse):
+    """node_schemas: every step inside the sub-workflow, with the parent's columns in its Workflow Inputs."""
+    sub_workflow_id: str
+    version: Any = "latest"
+    inputs: List[SubWorkflowInputColumns] = Field(default_factory=list)
 
 
 class NodeTestStepRequest(BaseModel):

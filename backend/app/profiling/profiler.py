@@ -129,11 +129,11 @@ class DataProfiler:
         quality_score = max(round(100.0 - missing_penalty - duplicate_penalty, 1), 0.0)
 
         # Infer primary target column using domain-agnostic metric keywords & variance
-        candidates = [c for c in df.columns if not any(kw in c.lower() for kw in ["date", "time", "year", "ds", "timestamp", "period", "month"])]
+        candidates = [c for c in df.columns if not any(kw in str(c).lower() for kw in ["date", "time", "year", "ds", "timestamp", "period", "month"])]
         primary_keywords = ["weekly_sales", "sales", "revenue", "demand", "target", "label", "y", "class", "churn", "survived", "price", "amount", "score", "value"]
         inferred_target = None
         for kw in primary_keywords:
-            matched = [c for c in candidates if kw == c.lower().strip() or kw in c.lower()]
+            matched = [c for c in candidates if kw == str(c).lower().strip() or kw in str(c).lower()]
             if matched:
                 inferred_target = matched[0]
                 break
@@ -141,7 +141,7 @@ class DataProfiler:
         if not inferred_target and candidates:
             num_candidates = [c for c in candidates if pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique() > 1]
             if num_candidates:
-                non_id = [c for c in num_candidates if not (df[c].nunique() == len(df) and "id" in c.lower()) and df[c].nunique() > 2]
+                non_id = [c for c in num_candidates if not (df[c].nunique() == len(df) and "id" in str(c).lower()) and df[c].nunique() > 2]
                 if non_id:
                     variances = {c: float(df[c].var()) for c in non_id if not pd.isna(df[c].var())}
                     if variances:

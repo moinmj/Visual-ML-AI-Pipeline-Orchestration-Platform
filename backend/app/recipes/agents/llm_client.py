@@ -8,11 +8,14 @@ so recipes can fall back to deterministic local execution while surfacing clear 
 
 import os
 import base64
+import logging
 import mimetypes
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 def _get_env_or_setting(key: str, default: str = "") -> str:
@@ -31,15 +34,8 @@ def _get_env_or_setting(key: str, default: str = "") -> str:
 
 def _collect_groq_keys() -> List[str]:
     keys: List[str] = []
-    for k in [
-        "GROQ_API_KEY",
-        "GROQ_API_KEY_1",
-        "GROQ_API_KEY_2",
-        "GROQ_API_KEY_3",
-        "GROQ_API_KEY_4",
-        "GROQ_API_KEY_5",
-        "GROQ_API_KEY_6",
-    ]:
+    candidates = ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(1, 21)]
+    for k in candidates:
         v = _get_env_or_setting(k)
         if v and v not in keys:
             keys.append(v)
@@ -74,6 +70,7 @@ def _call_groq(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     keys = _collect_groq_keys()
     if not keys:
@@ -97,17 +94,20 @@ def _call_groq(
                     ],
                     "temperature": temperature,
                     "max_tokens": max_tokens,
+                    **({"response_format": {"type": "json_object"}} if json_mode else {}),
                 },
                 timeout=timeout,
             )
             if resp.status_code == 200:
-                content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+                choice = resp.json()["choices"][0]
+                content = (choice["message"].get("content") or "").strip()
                 if content:
                     return {
                         "ok": True,
                         "content": content,
                         "provider_used": "groq",
                         "model_used": target_model,
+                        "truncated": choice.get("finish_reason") == "length",
                     }
                 last_reason = "Empty response content (model used all tokens in reasoning)"
                 continue
@@ -131,6 +131,7 @@ def _call_gemini(
     max_tokens: int,
     timeout: float,
     image_path: Optional[str] = None,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     api_key = _get_env_or_setting("GEMINI_API_KEY")
     if not api_key:
@@ -150,13 +151,21 @@ def _call_gemini(
             except Exception:
                 pass
 
+    generation_config: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
+    # Gemini 2.5 "thinking" tokens count against maxOutputTokens, so short budgets (routing JSON,
+    # chat replies) get cut off. Flash models allow turning thinking off; Pro models do not.
+    if "2.5" in target_model and "flash" in target_model:
+        generation_config["thinkingConfig"] = {"thinkingBudget": 0}
+
     try:
         resp = httpx.post(
             url,
             headers={"Content-Type": "application/json"},
             json={
                 "contents": [{"parts": parts}],
-                "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+                "generationConfig": generation_config,
             },
             timeout=timeout,
         )
@@ -171,6 +180,7 @@ def _call_gemini(
                         "content": text,
                         "provider_used": "gemini",
                         "model_used": target_model,
+                        "truncated": candidates[0].get("finishReason") == "MAX_TOKENS",
                     }
             return {"ok": False, "reason": "Gemini: Empty response candidates"}
         return {"ok": False, "reason": f"Gemini: {_classify_http_error(resp.status_code, resp.text)}"}
@@ -185,6 +195,7 @@ def _call_openai(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     api_key = _get_env_or_setting("OPENAI_API_KEY")
     if not api_key:
@@ -203,16 +214,19 @@ def _call_openai(
                 ],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
+                **({"response_format": {"type": "json_object"}} if json_mode else {}),
             },
             timeout=timeout,
         )
         if resp.status_code == 200:
-            content = resp.json()["choices"][0]["message"]["content"]
+            choice = resp.json()["choices"][0]
+            content = choice["message"]["content"]
             return {
                 "ok": True,
                 "content": content,
                 "provider_used": "openai",
                 "model_used": target_model,
+                "truncated": choice.get("finish_reason") == "length",
             }
         return {"ok": False, "reason": f"OpenAI: {_classify_http_error(resp.status_code, resp.text)}"}
     except Exception as exc:
@@ -228,6 +242,7 @@ def call_live_llm(
     max_tokens: int = 512,
     timeout: float = 15.0,
     image_path: Optional[str] = None,
+    json_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Calls an online live LLM provider with automatic fallback diagnostics.
@@ -264,19 +279,31 @@ def call_live_llm(
     errors: List[str] = []
     for p in order:
         if p == "groq":
-            res = _call_groq(system_prompt, user_prompt, model if prov == "groq" else None, temperature, max_tokens, timeout)
+            res = _call_groq(system_prompt, user_prompt, model if prov == "groq" else None, temperature, max_tokens, timeout, json_mode=json_mode)
         elif p == "gemini":
-            res = _call_gemini(system_prompt, user_prompt, model if prov == "gemini" else None, temperature, max_tokens, timeout, image_path=image_path)
+            res = _call_gemini(system_prompt, user_prompt, model if prov == "gemini" else None, temperature, max_tokens, timeout, image_path=image_path, json_mode=json_mode)
         else:
-            res = _call_openai(system_prompt, user_prompt, model if prov == "openai" else None, temperature, max_tokens, timeout)
+            res = _call_openai(system_prompt, user_prompt, model if prov == "openai" else None, temperature, max_tokens, timeout, json_mode=json_mode)
 
         if res.get("ok"):
+            truncated = bool(res.get("truncated"))
+            if truncated:
+                logger.warning(
+                    "LLM reply from %s/%s hit max_tokens=%s and was cut off; raise the node's max tokens.",
+                    res["provider_used"], res["model_used"], max_tokens,
+                )
             return {
                 "content": res["content"],
                 "execution_mode": "ONLINE_LIVE",
                 "provider_used": res["provider_used"],
                 "model_used": res["model_used"],
-                "fallback_reason": "None (Live Online LLM)",
+                # Say so when an earlier provider failed and this one stepped in (e.g. a Groq rate
+                # limit answered by Gemini); otherwise the switch is invisible in the data.
+                "fallback_reason": (
+                    "None (Live Online LLM)" if not errors
+                    else f"Used {res['provider_used']} after: {' | '.join(errors)}"[:500]
+                ),
+                "truncated": truncated,
             }
         errors.append(res.get("reason", f"{p} failed"))
 
@@ -287,6 +314,33 @@ def call_live_llm(
         "model_used": "deterministic_local",
         "fallback_reason": " | ".join(errors) if errors else "No online LLM provider succeeded",
     }
+
+
+def call_llm_complete(system_prompt: str, user_prompt: str, max_continues: int = 1, **kwargs: Any) -> Dict[str, Any]:
+    """call_live_llm, and when the reply was cut off at max_tokens, ask the same provider to
+    continue (up to max_continues times) and join the parts. "truncated" in the result is True
+    only if the reply is still incomplete after that."""
+    res = call_live_llm(system_prompt=system_prompt, user_prompt=user_prompt, **kwargs)
+    tries = 0
+    while res.get("content") and res.get("truncated") and tries < max_continues:
+        tries += 1
+        tail = str(res["content"])[-400:]
+        more_kwargs = dict(kwargs)
+        if res.get("provider_used") in ("groq", "gemini", "openai"):
+            more_kwargs["provider"] = res["provider_used"]
+        more = call_live_llm(
+            system_prompt=system_prompt,
+            user_prompt=(
+                f"{user_prompt}\n\nYour previous reply was cut off. It ended with:\n{tail}\n\n"
+                "Continue exactly where it stopped. Do not repeat anything and add no preamble."
+            ),
+            **more_kwargs,
+        )
+        if not more.get("content"):
+            break
+        res = {**res, "content": str(res["content"]) + str(more["content"]), "truncated": bool(more.get("truncated"))}
+    res["continuations"] = tries
+    return res
 
 
 def llm_provider_schema_props() -> Dict[str, Any]:
@@ -304,7 +358,8 @@ def llm_provider_schema_props() -> Dict[str, Any]:
             "type": "string",
             "title": "LLM Model (Optional)",
             "default": "",
-            "description": "Optional model ID override (e.g. llama-3.3-70b-versatile, gemini-2.5-flash, gpt-4o-mini). Leave blank for default."
+            "description": "Optional model ID override (e.g. llama-3.3-70b-versatile, gemini-2.5-flash, gpt-4o-mini). Leave blank for default.",
+            "visible_when": {"field": "llm_provider", "not_equals": "offline"},
         },
     }
 

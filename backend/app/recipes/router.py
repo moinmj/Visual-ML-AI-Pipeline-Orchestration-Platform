@@ -4,7 +4,7 @@ from backend.app.credentials.service import CredentialService
 import json
 import os
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from backend.app.core.security import TokenData, get_current_user
+from backend.app.core.security import TokenData, get_current_user, require_role
 from typing import Annotated, List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 from backend.app.recipes.base.recipe import RecipeMetadata
@@ -17,28 +17,76 @@ router = APIRouter(prefix="/recipes", tags=["Recipes & Components"], dependencie
 CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 
 
-@router.get("/", response_model=List[RecipeMetadata])
+@router.get("/", response_model=List[RecipeMetadata], response_model_exclude={"__all__": {"parameters_schema"}})
 async def list_recipes(
     category: Optional[str] = Query(None, description="Filter by category"),
-    enabled: Optional[bool] = Query(None, description="true = only usable recipes, false = only upcoming ones; omit for all"),
+    enabled: Optional[bool] = Query(None, description="Only with include_coming_soon=true: true = only usable recipes, false = only upcoming ones"),
+    include_coming_soon: bool = Query(False, description="true = also list recipes not implemented yet (enabled: false)"),
+    include_inactive: bool = Query(False, description="true = also list recipes hidden in the workflow_recipes table (for admins)"),
+    role: Optional[str] = Query(None, description="Only recipes with this pipeline role: source, step, destination or canvas (e.g. role=source for a source picker)"),
+    db: AsyncSession = Depends(get_db),
 ):
     """
-    Retrieve the entire recipe catalog. Implemented recipes have "enabled": true;
-    planned / coming-soon recipes are included with "enabled": false (show them
-    in the list, but they cannot be run yet).
+    The recipes users can use: implemented in code and active in the 'workflow_recipes' table.
+    Recipes not implemented yet (planned in code, or rows that exist only in the table) and
+    recipes hidden in the table (is_active = false) are left out by default.
     """
-    return recipe_registry.list_all(category=category, enabled=enabled)
+    from backend.app.recipes.catalog import refresh_inactive
+    await refresh_inactive(db)   # a change made directly in the table shows on the next request
+    if not include_coming_soon:
+        enabled = True
+    metas = recipe_registry.list_all(category=category, enabled=enabled, include_inactive=include_inactive)
+    if role:
+        metas = [m for m in metas if role.strip().lower() in m.roles]
+    return metas
 
 
 @router.get("/categories", response_model=List[str])
-async def get_recipe_categories():
+async def get_recipe_categories(db: AsyncSession = Depends(get_db)):
     """
-    Get all unique categories of recipes.
+    Get all unique categories of (visible) recipes.
     """
+    from backend.app.recipes.catalog import refresh_inactive
+    await refresh_inactive(db)
     return recipe_registry.get_categories()
 
 
-@router.get("/{recipe_id}", response_model=RecipeMetadata)
+class RecipeStatusUpdate(BaseModel):
+    is_active: bool = Field(..., description="false = hide the recipe from the recipe list for everyone; true = show it again")
+
+
+@router.patch(
+    "/{recipe_id}/status",
+    dependencies=[Depends(require_role("Tenant Admin"))],
+)
+async def update_recipe_status(
+    recipe_id: str,
+    body: RecipeStatusUpdate,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    **Show or hide a recipe** (stored in the 'workflow_recipes' table, applies to all tenants).
+
+    A hidden recipe is left out of the recipe list, so nobody can add it to a workflow.
+    Workflows that already use it keep running. No code change or redeploy is needed.
+    """
+    from backend.app.recipes.catalog import set_recipe_active
+    row = await set_recipe_active(db, recipe_id, body.is_active, user_id=getattr(user, "sub", None))
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Recipe '{recipe_id}' is not in the workflow_recipes table.")
+    return {
+        "recipe_id": row.recipe_id,
+        "name": row.name,
+        "is_active": row.is_active,
+        "updated_by": row.updated_by,
+        "updated_at": row.updated_at,
+        "message": f"Recipe '{row.name}' is now {'shown' if row.is_active else 'hidden'} in the recipe list.",
+    }
+
+
+@router.get("/{recipe_id}", response_model=RecipeMetadata, response_model_exclude={"parameters_schema"})
 async def get_recipe(recipe_id: str):
     """
     Get recipe metadata by ID (works for enabled and planned recipes).
@@ -58,6 +106,7 @@ async def get_recipe_schema(recipe_id: str):
         "media_type": meta.media_type,
         "parameters_schema": meta.parameters_schema,
         "enabled": meta.enabled,
+        "is_active": meta.is_active,
         "icon": meta.icon,
         "icon_url": meta.icon_url,
     }

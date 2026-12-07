@@ -90,7 +90,7 @@ class AddWorkflowRecipe(BaseRecipe):
                     "title": "Select Sub-Workflow",
                     "input_type": "select",
                     "endpoint": "/api/v1/workflows?sub_workflow_eligible=true",
-                    "description": "A workflow appears here once it has a Workflow Inputs and a Workflow Output step and has run successfully at least once.",
+                    "description": "Select any workflow that has a Workflow Inputs and a Workflow Output step.",
                 },
                 "workflow_version": {
                     "type": "string",
@@ -112,9 +112,8 @@ class AddWorkflowRecipe(BaseRecipe):
                     "endpoint": "/api/v1/workflows/{workflow_id}/sub-workflow-inputs",
                     "depends_on": "workflow_id",
                     "description": (
-                        "Which connected step feeds each Workflow Inputs of the sub-process: "
-                        "{input name: id of a step connected to this node}. Not needed when the "
-                        "sub-process has one input and one table is connected."
+                        "Optional fallback mapping when wires do not specify a Workflow Inputs handle: "
+                        "{input name: id of a step connected to this node}. Not needed when wiring directly to input ports."
                     ),
                 },
                 "workflow_name": {
@@ -350,8 +349,9 @@ class AddWorkflowRecipe(BaseRecipe):
         # credentials and datasets preloaded); see backend/app/workflows/sub_workflows.py.
         from backend.app.workflows.sub_workflows import (
             SUB_WORKFLOW_DEFINITION_KEY, SUB_WORKFLOW_ERROR_KEY, SUB_WORKFLOW_VERSION_INFO_KEY,
-            EXPECTED_COLUMNS_KEY, SUB_WORKFLOW_INPUTS_CONTEXT_KEY, declared_parameters,
-            match_inputs, missing_columns, parse_version, resolve_parameters, substitute_params,
+            EXPECTED_COLUMNS_KEY, SUB_WORKFLOW_INPUTS_CONTEXT_KEY, declared_parameters, input_specs,
+            mapping_from_wires, match_inputs, missing_columns, parse_version, resolve_parameters,
+            substitute_params,
         )
         child_graph = None
         prepare_error = config.get(SUB_WORKFLOW_ERROR_KEY)
@@ -436,9 +436,13 @@ class AddWorkflowRecipe(BaseRecipe):
                 for n in child_nodes
             ]})
 
-        # 5a. Which connected table goes into which Workflow Inputs (by Input Name, see 'Input Mapping')
+        # 5a. Which connected table goes into which Workflow Inputs: the wire's target_handle (the Workflow
+        # Inputs step id it was connected to), then 'Input Mapping' (by Input Name)
+        wire_mapping, wire_problems = mapping_from_wires(
+            input_specs(start_nodes), (inputs or {}).get("parent_edges"), config.get("input_mapping"))
         tables, mapped_from, map_problems = match_inputs(
-            input_names, connected, config.get("input_mapping"), single_table=in_df)
+            input_names, connected, wire_mapping, single_table=in_df)
+        map_problems = wire_problems + map_problems
         if map_problems:
             err_msg = (
                 f"Sub-Workflow '{actual_name}' (ID: {workflow_id}) inputs are not connected correctly: "
@@ -526,6 +530,12 @@ class AddWorkflowRecipe(BaseRecipe):
         finally:
             pool.shutdown(wait=False)
 
+        try:
+            from backend.app.workflows.router import _cache_recent_execution_result
+            _cache_recent_execution_result(sub_exec_id, child_result)
+        except Exception:
+            pass
+
         sub_steps = self._sub_steps(child_graph, child_result)
 
         # 7. Check for Sub-Workflow Failure & Format Structured Warning
@@ -578,7 +588,7 @@ class AddWorkflowRecipe(BaseRecipe):
                          "duration_ms": child_result.total_duration_ms},
                 summary={"failed_step": failed_node_id, "failed_recipe": failed_recipe,
                          "error_message": failed_reason, "warning": structured_warning,
-                         "sub_steps": sub_steps, **version_info},
+                         "sub_execution_id": sub_exec_id, "sub_steps": sub_steps, **version_info},
             )
 
         # 8. Final table, handed over by this run's Workflow Output (same DataFrame, dtypes intact)
@@ -594,7 +604,7 @@ class AddWorkflowRecipe(BaseRecipe):
             return self._soft_failure(
                 "NO_OUTPUT", err_msg, f"Sub-Workflow: {actual_name}", in_df,
                 metrics={"sub_workflow_id": workflow_id, "duration_ms": round((time.time() - t0) * 1000, 2)},
-                summary={"sub_steps": sub_steps, **version_info},
+                summary={"sub_execution_id": sub_exec_id, "sub_steps": sub_steps, **version_info},
             )
 
         elapsed_ms = round((time.time() - t0) * 1000, 2)
@@ -606,6 +616,9 @@ class AddWorkflowRecipe(BaseRecipe):
             "sub_workflow_id": workflow_id,
             "sub_workflow_name": actual_name,
             "sub_workflow_version": version_info.get("version", "latest"),
+            # Run id of the sub-workflow's own run: each of its steps' tables can be read with
+            # GET /workflows/{sub_execution_id}/nodes/{step id inside the sub-workflow}/data
+            "sub_execution_id": sub_exec_id,
             "latest_version": version_info.get("latest_version"),
             "update_available": bool(version_info.get("update_available")),
             "parameters_used": sorted(params),          # names only: values may be sensitive
@@ -623,6 +636,7 @@ class AddWorkflowRecipe(BaseRecipe):
             "status": "SUCCESS",
             "sub_workflow_id": workflow_id,
             "sub_workflow_name": actual_name,
+            "sub_execution_id": sub_exec_id,
             "duration_ms": elapsed_ms,
             "steps_count": total_sub_nodes,
             "input_rows": total_in_rows,

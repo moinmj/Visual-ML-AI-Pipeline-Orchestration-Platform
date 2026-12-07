@@ -193,8 +193,11 @@ class PipelineJobManager:
                 job["node_status"][event.get("node_id")] = "REUSED" if event.get("reused") else status
                 if event.get("iteration"):
                     job.setdefault("node_iterations", {})[event.get("node_id")] = event.get("iteration")
-                if status in ("SUCCESS", "WARNING", "SKIPPED"):   # finished, so progress reaches 100%
-                    job["progress"]["completed"] += 1
+                if status in ("SUCCESS", "WARNING", "SKIPPED"):
+                    job["progress"]["completed"] = sum(
+                        1 for s in job["node_status"].values()
+                        if s in ("SUCCESS", "WARNING", "SKIPPED", "REUSED")
+                    )
                 if job.get("current_node") == event.get("node_id"):
                     job["current_node"] = None
             elif etype == "edge_traversed":
@@ -304,6 +307,14 @@ class PipelineJobManager:
                     self.jobs[job_id]["result"] = result
                     self.jobs[job_id]["logs"] = list(result.logs)
                     self.jobs[job_id]["current_node"] = None
+                    ns = self.jobs[job_id]["node_status"]
+                    for nid, st in list(ns.items()):
+                        if st == "PENDING":
+                            ns[nid] = "SKIPPED"
+                    self.jobs[job_id]["progress"]["completed"] = sum(
+                        1 for s in ns.values()
+                        if s in ("SUCCESS", "WARNING", "SKIPPED", "REUSED")
+                    )
         except Exception as e:
             duration_ms = round((time.time() - start_t) * 1000.0, 2)
             logger.error(f"Job {job_id} failed: {str(e)}")

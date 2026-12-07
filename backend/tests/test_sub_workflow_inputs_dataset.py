@@ -42,11 +42,11 @@ def test_parent_table_wins_over_the_chosen_dataset():
     assert empty["dataframe"].empty                     # an empty parent table never becomes other data
 
 
-def test_no_dataset_gives_demo_rows_and_old_input_columns_are_ignored():
+def test_no_dataset_returns_empty_table_and_old_input_columns_are_ignored():
     old = [{"name": "SalePrice", "type": "integer"}]
     res = WorkflowStartRecipe().execute({}, {"input_columns": old, "mock_record_count": 3}, context={})
-    assert res["output_summary"]["status"] == "SAMPLE_DATA"
-    assert "customer_id" in res["dataframe"].columns and len(res["dataframe"]) == 3
+    assert res["output_summary"]["status"] == "NO_DATASET"
+    assert res["dataframe"].empty
 
 
 def _graph(dataset_id=None, start_cfg=None):

@@ -54,7 +54,7 @@ def test_registered_as_an_ingestion_node_with_one_output_and_no_input():
     m = metas[0]
     assert (m.group, m.subgroup, m.category, m.media_type) == ("Ingestion & Orchestration", "File & Web Ingestion", "ingestion", "audio")
     assert m.inputs == [] and [p.id for p in m.outputs] == ["output"]
-    assert set(m.parameters_schema["properties"]) == {"mode", "audio_files"}
+    assert set(m.parameters_schema["properties"]) == {"mode", "audio_files", "description"}   # description: every recipe
 
 
 def test_validation():

@@ -92,12 +92,59 @@ class MSTeamsNotifierRecipe(BaseRecipe):
                     "input_type": "toggle",
                     "default": True,
                     "description": "Automatically attaches row counts and evaluation metrics as summary facts."
+                },
+                "reply_to_sender": {
+                    "type": "boolean",
+                    "title": "Reply to the Sender (Teams chatbot)",
+                    "input_type": "toggle",
+                    "default": True,
+                    "description": "When the workflow was started by a Microsoft Teams Trigger, answer the person who "
+                                   "wrote, in their chat, instead of posting a card to the channel."
+                },
+                "message_column": {
+                    "type": "string",
+                    "title": "Reply Text Column",
+                    "input_type": "column_select",
+                    "default": "",
+                    "description": "Column holding the reply text (e.g. assistant_reply). Empty: assistant_reply if "
+                                   "present, else the Notification Message."
                 }
             },
             "required": ["message"]
         }
 
+    def _reply_text(self, df: Any, config: Dict[str, Any]) -> str:
+        col = str(config.get("message_column") or "").strip()
+        if pd is not None and isinstance(df, pd.DataFrame) and len(df):
+            if col and col not in df.columns:
+                raise ValueError(f"Microsoft Teams: column '{col}' is not in the incoming data (columns: {list(df.columns)}).")
+            for c in ([col] if col else ["assistant_reply", "agent_answer"]):
+                if c in df.columns and str(df.iloc[0][c] or "").strip():
+                    return str(df.iloc[0][c])
+        return str(config.get("message", "") or "").strip()
+
+    def _reply_to_sender(self, df: Any, config: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        """Started by a Teams Trigger: hand the reply to the Teams chatbot runner (teams_router),
+        which sends it into the user's conversation with the trigger's credentials."""
+        text = self._reply_text(df, config)
+        conv = context.setdefault("conversation", {})
+        conv["teams_reply"] = text
+        result = {
+            "output_summary": {"title": "Microsoft Teams Reply", "status": "REPLY_QUEUED",
+                               "message": f"Reply handed to the Teams chatbot for "
+                                          f"{(context.get('teams_conversation') or {}).get('user_name') or 'the sender'}."},
+            "metrics": {"delivery_status": "REPLY_QUEUED", "notification_type": "ms_teams_reply", "reply_chars": len(text)},
+        }
+        if df is not None:
+            result["dataframe"] = df
+        return result
+
     def execute(self, inputs: Dict[str, Any], config: Dict[str, Any], context: Optional[Any] = None) -> Dict[str, Any]:
+        if isinstance(context, dict) and "teams_conversation" in context and config.get("reply_to_sender", True):
+            df_in = inputs.get("dataframe")
+            if df_in is None:
+                df_in = inputs.get("input")
+            return self._reply_to_sender(df_in, config, context)
         credential_id = str(config.get("credential_id", "")).strip()
         webhook_url = str(config.get("webhook_url", "")).strip()
         title = str(config.get("title", "📢 Pipeline Execution Alert")).strip()
@@ -204,8 +251,10 @@ class MSTeamsNotifierRecipe(BaseRecipe):
                 delivery_status = "FAILED"
                 status_msg = f"Teams webhook delivery error: {str(e)}"
         elif credential_id:
-            delivery_status = "SENT"
-            status_msg = f"Teams message dispatched via connected account: {connected_account or credential_id}"
+            # The connected account gave no webhook URL, so nothing could be posted.
+            delivery_status = "FAILED"
+            status_msg = (f"Teams message not sent: the connected account '{connected_account or credential_id}' has no "
+                          "webhook URL. Add the channel's Incoming Webhook URL to the node or the credential.")
 
         result = {
             "output_summary": {

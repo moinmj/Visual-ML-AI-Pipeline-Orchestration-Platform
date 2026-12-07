@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Body, Query, Response, Request, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.concurrency import run_in_threadpool
 import asyncio
 import time
@@ -10,12 +10,18 @@ from backend.app.workflows.sub_workflows import (
     list_sub_workflow_versions,
     preload_sub_workflows,
     record_sub_workflow_version,
+    keep_updated_at,
+    run_definition_fields,
+    logic_fingerprint,
+    RAN_SAVED_KEY,
+    RUN_FINGERPRINT_KEY,
 )
 from backend.app.core.crypto import (
     encrypt_node_config_secrets,
     decrypt_node_config_secrets,
     is_encrypted_token,
     is_masked_value,
+    is_secret_config_key,
     mask_node_config_secrets,
     merge_masked_secrets,
 )
@@ -50,6 +56,10 @@ from backend.app.workflows.schemas import (
     AssociatedDatasetItem,
     WorkflowInferSchemaRequest,
     WorkflowInferSchemaResponse,
+    SubWorkflowSchemaRequest,
+    SubWorkflowSchemaResponse,
+    SubWorkflowInputColumns,
+    NodeColumnInfo,
     NodeTestStepRequest,
     NodeTestStepResponse,
     SessionClearResponse,
@@ -75,6 +85,7 @@ from backend.app.core.tenant_context import (
     get_current_tenant_id,
     tenant_cache_dir,
     set_current_tenant_id,
+    set_current_user_id,
     set_current_workflow_id,
     set_current_execution_id,
     get_current_session_id,
@@ -89,10 +100,17 @@ from backend.app.workflows.endpoint_router import endpoint_router  # noqa: F401
 # (infrastructure/database/tenant_guard.py). Another tenant's workflow therefore
 # behaves exactly like a non-existent one (404). Jobs, live models and temp
 # caches are separated per tenant as well.
+async def _bind_tenant_context(user: TokenData = Depends(get_current_user)) -> TokenData:
+    """Keep ContextVar tenant/user aligned with the resolved caller (including test overrides)."""
+    set_current_tenant_id(getattr(user, "tenant_id", None))
+    set_current_user_id(getattr(user, "sub", None))
+    return user
+
+
 router = APIRouter(
     prefix="/workflows",
     tags=["Workflows & DAG Execution"],
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(_bind_tenant_context)],
 )
 
 # WebSocket routes live on their own router: the HTTP login dependency above (HTTPBearer) cannot run
@@ -192,6 +210,107 @@ VAULTED_SENSITIVE_KEYS = (
 )
 
 
+def _stored_config_maps(wf: Optional[Any]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """A saved workflow's configs by node id: (node_configs, configs kept on the nodes, recipe ids)."""
+    configs = (getattr(wf, "node_configs", None) or {}) if wf is not None else {}
+    if not isinstance(configs, dict):
+        configs = {}
+    node_cfgs: Dict[str, Any] = {}
+    recipes: Dict[str, Any] = {}
+    for en in ((getattr(wf, "nodes", None) or []) if wf is not None else []):
+        if not isinstance(en, dict):
+            continue
+        nid = en.get("id")
+        recipes[nid] = en.get("recipe_id") or (en.get("data") or {}).get("recipe_id")
+        if isinstance(en.get("data"), dict) and isinstance(en["data"].get("config"), dict):
+            node_cfgs[nid] = en["data"]["config"]
+        elif isinstance(en.get("config"), dict):
+            node_cfgs[nid] = en["config"]
+    return configs, node_cfgs, recipes
+
+
+def restore_stored_secrets(cfg: Dict[str, Any], old_cfg: Any) -> Dict[str, Any]:
+    """
+    Puts the stored (encrypted) secret back wherever the incoming config shows it masked
+    ('••••••••'), empty, or leaves it out. The browser only ever sees masks, so whatever it
+    sends back for a secret is never the real value. Uses the same rule as encryption and
+    masking (is_secret_config_key), so every secret that was encrypted can come back.
+    """
+    if not isinstance(old_cfg, dict) or not old_cfg:
+        return dict(cfg or {})
+    merged = merge_masked_secrets(dict(cfg or {}), old_cfg)    # nested masks
+    for k, old_v in old_cfg.items():
+        if not is_secret_config_key(k) or not isinstance(old_v, str) or not old_v.strip() or is_masked_value(old_v):
+            continue
+        cur = merged.get(k)
+        if cur is None or is_masked_value(cur) or (isinstance(cur, str) and not cur.strip()):
+            merged[k] = old_v
+    return merged
+
+
+def restore_run_secrets(workflow: Any, saved_wf: Optional[Any]) -> int:
+    """
+    Before a run: fills masked or missing secrets in the graph from the saved workflow, so a
+    workflow opened in the browser (secrets shown as '••••••••') runs with its real credentials.
+    Nodes linked to a vaulted credential (credential_id) are left to preload_workflow_credentials.
+    Returns how many nodes were changed.
+    """
+    if saved_wf is None or workflow is None:
+        return 0
+    configs, node_cfgs, recipes = _stored_config_maps(saved_wf)
+    changed = 0
+    for node in getattr(workflow, "nodes", None) or []:
+        cfg = node.config or {}
+        if cfg.get("credential_id"):
+            continue
+        saved_recipe = recipes.get(node.id)
+        if saved_recipe and node.recipe_id and saved_recipe != node.recipe_id:
+            continue    # a different step now uses this id; its secrets don't belong here
+        old = {**(configs.get(node.id) or {}), **(node_cfgs.get(node.id) or {})}
+        restored = restore_stored_secrets(cfg, old)
+        if restored != cfg:
+            node.config = restored
+            changed += 1
+    return changed
+
+
+async def _load_saved_workflow(db: AsyncSession, workflow_id: Optional[Any]) -> Optional[Workflow]:
+    """The saved workflow with this id for the current tenant (tenant guard), or None."""
+    if not workflow_id:
+        return None
+    try:
+        res = await db.execute(select(Workflow).where(Workflow.id == str(workflow_id)))
+        return res.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"Could not load workflow {workflow_id} to restore its secrets: {e}")
+        return None
+
+
+async def _find_workflow_id_by_name(db: AsyncSession, name: Optional[str]) -> Optional[str]:
+    """
+    The saved workflow a run belongs to, by its name. Runs are often named '<name> (Run #3)',
+    so the name without that label is tried too.
+    """
+    if not name or name in ("Untitled Pipeline", "Workflow Pipeline"):
+        return None
+    candidates = [name]
+    cleaned = clean_workbook_name(name)
+    if cleaned and cleaned != name:
+        candidates.append(cleaned)
+    for candidate in candidates:
+        try:
+            res = await db.execute(
+                select(Workflow.id).where(Workflow.name == candidate, Workflow.is_active == True)
+                .order_by(Workflow.updated_at.desc())
+            )
+            found = res.scalars().first()
+        except Exception:
+            found = None
+        if found:
+            return found
+    return None
+
+
 def sanitize_vaulted_node_configs(
     nodes: Optional[List[Dict[str, Any]]],
     node_configs: Optional[Dict[str, Any]],
@@ -207,32 +326,15 @@ def sanitize_vaulted_node_configs(
     clean_configs = dict(node_configs) if isinstance(node_configs, dict) else None
     clean_nodes = list(nodes) if isinstance(nodes, list) else None
 
-    existing_configs = (getattr(existing_wf, "node_configs", None) or {}) if existing_wf else {}
-    if not isinstance(existing_configs, dict):
-        existing_configs = {}
-    existing_node_cfgs: Dict[str, Any] = {}
-    for en in ((getattr(existing_wf, "nodes", None) or []) if existing_wf else []):
-        if not isinstance(en, dict):
-            continue
-        if isinstance(en.get("data"), dict) and isinstance(en["data"].get("config"), dict):
-            existing_node_cfgs[en.get("id")] = en["data"]["config"]
-        elif isinstance(en.get("config"), dict):
-            existing_node_cfgs[en.get("id")] = en["config"]
+    existing_configs, existing_node_cfgs, _ = _stored_config_maps(existing_wf)
 
     def _restore_masked(nid: Any, cfg: Dict[str, Any], prefer_node: bool = False) -> Dict[str, Any]:
-        """Swap masked placeholders ('********' / '••••••••') for the stored ciphertext."""
+        """Swap masked or missing secrets for the stored ciphertext."""
         if prefer_node:
             old_cfg = existing_node_cfgs.get(nid) or existing_configs.get(nid) or {}
         else:
             old_cfg = existing_configs.get(nid) or existing_node_cfgs.get(nid) or {}
-        # Nested placeholders (the frontend masks nested secrets too) get their stored value back
-        merged = merge_masked_secrets(cfg, old_cfg if isinstance(old_cfg, dict) else {})
-        for k, v in list(merged.items()):
-            k_lower = str(k).lower().strip()
-            if any(s in k_lower for s in VAULTED_SENSITIVE_KEYS) and isinstance(old_cfg, dict) and k in old_cfg:
-                if is_masked_value(v) or (isinstance(v, str) and not v.strip()):
-                    merged[k] = old_cfg[k]
-        return merged
+        return restore_stored_secrets(cfg, old_cfg)
 
     # Check each node_config
     if clean_configs:
@@ -319,6 +421,103 @@ def mask_workflow_configs_for_frontend(
             masked_nodes.append(n)
 
     return masked_nodes, masked_configs
+
+
+_LAYOUT_X0, _LAYOUT_Y0, _LAYOUT_DX, _LAYOUT_DY = 100, 150, 300, 160
+
+
+def _default_positions(node_ids: List[Any], edges: Optional[List[Any]]) -> Dict[Any, Dict[str, float]]:
+    """
+    Left-to-right layout for nodes saved without a position: each step one column right of the
+    steps feeding it, steps in the same column stacked. Loops (agent hubs) can't push a step
+    further right than the number of steps.
+    """
+    ids = [i for i in node_ids if i is not None]
+    known = set(ids)
+    parents: Dict[Any, List[Any]] = {i: [] for i in ids}
+    for e in edges or []:
+        src = e.get("source") if isinstance(e, dict) else getattr(e, "source", None)
+        tgt = e.get("target") if isinstance(e, dict) else getattr(e, "target", None)
+        if src in known and tgt in known and src != tgt:
+            parents[tgt].append(src)
+    depth = {i: 0 for i in ids}
+    for _ in range(len(ids)):                 # bounded relaxation: terminates even with cycles
+        changed = False
+        for i in ids:
+            d = max((depth[p] + 1 for p in parents[i]), default=0)
+            d = min(d, len(ids) - 1)
+            if d > depth[i]:
+                depth[i], changed = d, True
+        if not changed:
+            break
+    rows: Dict[int, int] = {}
+    out: Dict[Any, Dict[str, float]] = {}
+    for i in ids:
+        col = depth[i]
+        row = rows.get(col, 0)
+        rows[col] = row + 1
+        out[i] = {"x": _LAYOUT_X0 + col * _LAYOUT_DX, "y": _LAYOUT_Y0 + row * _LAYOUT_DY}
+    return out
+
+
+def _recipe_category(recipe_id: Optional[str]) -> Optional[str]:
+    if not recipe_id:
+        return None
+    try:
+        from backend.app.recipes.base.registry import recipe_registry
+        return recipe_registry.get_metadata(str(recipe_id)).category
+    except Exception:
+        return None
+
+
+def shape_nodes_for_frontend(
+    nodes: Optional[List[Dict[str, Any]]],
+    node_configs: Optional[Dict[str, Any]],
+    edges: Optional[List[Any]] = None,
+    saved_nodes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Nodes as the canvas expects them in GET /workflows/{id}:
+    - every node has 'category' and 'position' ({x, y}). Runs saved by the Telegram trigger or the
+      scheduler store neither: they come from the node itself, else the saved workflow's node with
+      the same id, else the recipe catalog (category) / a left-to-right layout (position);
+    - settings live only in node_configs: a node's own 'config' (and data.config) is moved there
+      (node_configs wins on a clash) and removed from the node.
+    Call after masking, so only masked settings are moved.
+    """
+    configs: Dict[str, Any] = dict(node_configs) if isinstance(node_configs, dict) else {}
+    saved_by_id = {n.get("id"): n for n in (saved_nodes or []) if isinstance(n, dict)}
+    node_list = [n for n in (nodes or []) if isinstance(n, dict)]
+    missing_pos = [n.get("id") for n in node_list
+                   if not isinstance(n.get("position"), dict)
+                   and not isinstance((saved_by_id.get(n.get("id")) or {}).get("position"), dict)]
+    layout = _default_positions(missing_pos, edges) if missing_pos else {}
+
+    shaped: List[Dict[str, Any]] = []
+    for n in node_list:
+        nid = n.get("id")
+        saved = saved_by_id.get(nid) or {}
+        out = dict(n)
+        own_cfg: Dict[str, Any] = {}
+        if isinstance(out.get("config"), dict):
+            own_cfg.update(out["config"])
+        out.pop("config", None)
+        if isinstance(out.get("data"), dict) and "config" in out["data"]:
+            data = dict(out["data"])
+            if isinstance(data.get("config"), dict):
+                own_cfg = {**data["config"], **own_cfg}
+            data.pop("config", None)
+            out["data"] = data
+        if nid is not None and (own_cfg or nid not in configs):
+            listed = configs.get(nid) if isinstance(configs.get(nid), dict) else {}
+            configs[nid] = {**own_cfg, **listed}
+
+        recipe_id = out.get("recipe_id") or saved.get("recipe_id")
+        out["category"] = out.get("category") or saved.get("category") or _recipe_category(recipe_id)
+        pos = out.get("position") if isinstance(out.get("position"), dict) else saved.get("position")
+        out["position"] = dict(pos) if isinstance(pos, dict) else layout.get(nid, {"x": _LAYOUT_X0, "y": _LAYOUT_Y0})
+        shaped.append(out)
+    return shaped, configs
 
 
 def sanitize_node_configs_credentials(obj: Any) -> Any:
@@ -1014,7 +1213,7 @@ async def save_workflow(
         if clean_node_configs is not None:
             wf.node_configs = clean_node_configs
         if resolved_last_exec is not None:
-            wf.last_execution = resolved_last_exec
+            wf.last_execution = _keep_run_fingerprint(resolved_last_exec, wf.last_execution)
         wf.is_active = True
         wf.deleted_at = None
         wf.updated_at = datetime.now(timezone.utc)
@@ -1325,7 +1524,7 @@ async def list_workflows(
     include_deleted: bool = False,
     sub_workflow_eligible: bool = Query(
         False,
-        description="If True, only returns workflows containing both a Workflow Inputs and a Workflow Output step and a SUCCESS execution status"
+        description="If True, only returns workflows that can be used through Add Workflow: they have both a Workflow Inputs and a Workflow Output step"
     ),
     limit: int = Query(10, ge=1, le=200, description="Max workbooks to retrieve per page"),
     skip: int = Query(0, ge=0, description="Number of records to skip (offset)"),
@@ -1365,10 +1564,10 @@ async def list_workflows(
     # last_execution->>'status' on PostgreSQL, JSON_EXTRACT(...) on SQLite (json_extract() alone is SQLite-only)
     last_status = Workflow.last_execution["status"].as_string()
     if sub_workflow_eligible:
-        # Eligible sub-workflows: Workflow Inputs + Workflow Output steps (flag set on save) and a successful last run.
-        # Filtered and paged in SQL.
+        # Every workflow with Workflow Inputs + Workflow Output steps (flag set on save) can be used through
+        # Add Workflow, in any number of parents, whatever its last run ('last_execution_status' in each item lets the picker show
+        # one whose last run failed or that never ran).
         conditions.append(Workflow.is_sub_workflow.is_(True))
-        conditions.append(func.lower(last_status) == 'success')
     else:
         status_raw = filters.value if isinstance(filters, WorkflowStatusFilter) else (filters or status or filter)
         if status_raw and str(status_raw).strip():
@@ -1470,7 +1669,7 @@ async def list_workflows(
                 edges_count=len(wf.edges or []),
                 is_sub_workflow=bool(getattr(wf, "is_sub_workflow", None)),
                 latest_version=latest_versions.get(wf.id),
-                workflow_inputs=_input_names_of(wf),
+                workflow_inputs=_input_steps_of(wf),
             )
         )
 
@@ -1593,16 +1792,47 @@ async def list_workflow_sub_versions(workflow_id: str, db: AsyncSession = Depend
     }
 
 
-def _input_names_of(wf: Any) -> List[str]:
-    """Input Names of a sub-workflow's Workflow Inputs steps ([] for other workflows)."""
+def _input_steps_of(wf: Any) -> List[Dict[str, Any]]:
+    """
+    A sub-workflow's Workflow Inputs steps for the workflow list, in canvas order:
+    [{"id", "recipe_id", "label", "category"}] (plus "name" when input_name is configured; [] for others).
+    """
     if not getattr(wf, "is_sub_workflow", None):
         return []
-    from backend.app.workflows.sub_workflows import workflow_inputs
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS, _effective_config
+    out: List[Dict[str, Any]] = []
+    saved_configs = getattr(wf, "node_configs", None)
+    saved_configs = saved_configs if isinstance(saved_configs, dict) else {}
+    generic_labels = {"", "workflow inputs", "workflow input", "start anchor"}
     try:
-        return [i["name"] for i in workflow_inputs(db_workflow_to_graph(wf))]
+        for n in getattr(wf, "nodes", None) or []:
+            if not isinstance(n, dict):
+                continue
+            data = n.get("data") if isinstance(n.get("data"), dict) else {}
+            recipe_id = n.get("recipe_id") or data.get("recipe_id")
+            if str(recipe_id or "").strip().lower() not in START_ANCHOR_IDS:
+                continue
+            nid = n.get("id")
+            cfg = _effective_config(n, saved_configs.get(str(nid or "")))
+            input_name = str(cfg.get("input_name") or "").strip()
+            raw_label = n.get("label") or data.get("label") or n.get("content")
+            if input_name and str(raw_label or "").strip().lower() in generic_labels:
+                label = input_name
+            else:
+                label = raw_label or "Workflow Inputs"
+            entry: Dict[str, Any] = {
+                "id": nid,
+                "recipe_id": recipe_id,
+                "label": label,
+                "category": n.get("category") or data.get("category") or _recipe_category(recipe_id),
+            }
+            if input_name:
+                entry["name"] = input_name
+            out.append(entry)
     except Exception as e:
         logger.debug(f"Could not read the inputs of workflow '{getattr(wf, 'id', '')}': {e}")
         return []
+    return out
 
 
 async def _sub_workflow_inputs_detail(db: AsyncSession, wf: Any, source: Any = None) -> List[Dict[str, Any]]:
@@ -1664,6 +1894,22 @@ async def list_workflow_sub_inputs(
     }
 
 
+def _is_unrun_placeholder(execution_id: Any) -> bool:
+    """True for the placeholder run id of a workflow that has never run ("unrun", "unrun_<id>")."""
+    text = str(execution_id or "").strip()
+    return text == "unrun" or text.startswith("unrun_")
+
+
+def _unrun_topology(wf: Any) -> tuple:
+    """Nodes, edges and configs to show for a workflow that has never run: the saved workflow,
+    falling back to the last-run record only for parts the saved workflow does not have."""
+    last = wf.last_execution if isinstance(wf.last_execution, dict) else {}
+    nodes = wf.nodes or last.get("snapshot_nodes") or last.get("nodes") or []
+    edges = wf.edges or last.get("snapshot_edges") or last.get("edges") or []
+    configs = wf.node_configs or last.get("snapshot_node_configs") or last.get("node_configs") or {}
+    return nodes, edges, configs
+
+
 @router.get("/{workflow_id}", response_model=WorkflowResponse)
 async def get_workflow(
     workflow_id: str,
@@ -1722,6 +1968,12 @@ async def get_workflow(
                 or qp.get("v")
                 or qp.get("run")
             )
+
+    # "unrun" / "unrun_<id>" is the placeholder run id the history list gives a workflow that has
+    # never run. There is no run snapshot to load, so return the saved workflow itself instead of
+    # a 404 (which made the canvas open an empty pipeline).
+    if resolved_exec_id and _is_unrun_placeholder(resolved_exec_id):
+        resolved_exec_id = None
 
     parsed_version: Optional[int] = None
     if resolved_version is not None:
@@ -1802,6 +2054,9 @@ async def get_workflow(
         safe_snapshot_nodes, safe_snapshot_configs = mask_workflow_configs_for_frontend(
             exec_rec.snapshot_nodes or [], exec_rec.snapshot_node_configs or {}
         )
+        safe_snapshot_nodes, safe_snapshot_configs = shape_nodes_for_frontend(
+            safe_snapshot_nodes, safe_snapshot_configs, exec_rec.snapshot_edges or [], wf.nodes or []
+        )
         return WorkflowResponse(
             id=wf.id,
             workflow_id=wf.id,
@@ -1834,6 +2089,7 @@ async def get_workflow(
     if wf in db:
         db.expunge(wf)   # detach so the masked values below can never be flushed back to the DB
     wf.nodes, wf.node_configs = mask_workflow_configs_for_frontend(wf.nodes, wf.node_configs)
+    wf.nodes, wf.node_configs = shape_nodes_for_frontend(wf.nodes, wf.node_configs, wf.edges or [])
     return wf
 
 
@@ -1984,7 +2240,7 @@ async def upsert_workflow(
         if clean_node_configs is not None:
             wf.node_configs = clean_node_configs
         if resolved_last_exec is not None:
-            wf.last_execution = resolved_last_exec
+            wf.last_execution = _keep_run_fingerprint(resolved_last_exec, wf.last_execution)
         wf.is_active = True
         wf.deleted_at = None
         wf.updated_at = datetime.now(timezone.utc)
@@ -2206,6 +2462,22 @@ async def restore_workflow(
 # -------------------------------------------------------------
 # DAG VALIDATION & EXECUTION ENDPOINTS
 # -------------------------------------------------------------
+
+def _keep_run_fingerprint(incoming: Any, current: Any) -> Any:
+    """
+    The last execution a save stores, with the fingerprint of what that run used (only the server
+    writes it, see sub_workflows.run_definition_fields): kept from the stored run when it is the same
+    run, else taken from the run kept in memory. Whether it matches the saved steps is set right after
+    the save (refresh_ran_saved_definition).
+    """
+    if not isinstance(incoming, dict) or RUN_FINGERPRINT_KEY in incoming:
+        return incoming
+    if isinstance(current, dict) and incoming.get("execution_id") == current.get("execution_id"):
+        kept = {k: current[k] for k in (RUN_FINGERPRINT_KEY, RAN_SAVED_KEY) if k in current}
+        return {**incoming, **kept} if kept else incoming
+    fp = _RUN_FINGERPRINTS.get(str(incoming.get("execution_id") or ""))
+    return {**incoming, RUN_FINGERPRINT_KEY: fp} if fp else incoming
+
 
 async def _after_workflow_saved(db: AsyncSession, wf: Workflow) -> None:
     """
@@ -2538,15 +2810,65 @@ async def _autosave_workflow(
     return target_id
 
 
+# execution_id -> fingerprint of what that run used, so a later Save can tell whether the run it
+# stores used the steps being saved (see _keep_run_fingerprint). Kept in memory like the run results.
+_RUN_FINGERPRINTS: Dict[str, str] = {}
+_MAX_RUN_FINGERPRINTS = 500
+
+
+def _remember_run(execution_id: Any, fingerprint: Optional[str]) -> None:
+    if not execution_id or not fingerprint:
+        return
+    _RUN_FINGERPRINTS[str(execution_id)] = fingerprint
+    while len(_RUN_FINGERPRINTS) > _MAX_RUN_FINGERPRINTS:
+        _RUN_FINGERPRINTS.pop(next(iter(_RUN_FINGERPRINTS)), None)
+
+
+def _run_fingerprint(workflow: WorkflowGraph) -> str:
+    """What a run uses (see sub_workflows.logic_fingerprint). Call it before the preload_* steps."""
+    return logic_fingerprint(*workflow_graph_to_db_payload(workflow))
+
+
+UNSAVED_RUN_NOTE = (
+    "Not saved to the run history: the workflow has unsaved changes. Save it to keep its runs."
+)
+NOT_STORED_RUN_NOTE = "Not in the run history yet: save the workflow to keep this run."
+
+
+def _note_not_stored(result: Any) -> Any:
+    """The response with a note that the run isn't stored yet. A copy: the result kept in memory
+    (stored by the next save) must not carry the note."""
+    logs = getattr(result, "logs", None)
+    if not isinstance(logs, list) or NOT_STORED_RUN_NOTE in logs or not hasattr(result, "model_copy"):
+        return result
+    return result.model_copy(update={"logs": logs + [NOT_STORED_RUN_NOTE]})
+
+
+def _skip_unsaved_run(result: Any, fields: Dict[str, Any], workflow_id: Any) -> bool:
+    """
+    A run of a canvas with unsaved changes is shown but not stored: no history entry, and the
+    workflow's last execution stays the last run of the saved workflow. Returns True to skip.
+    """
+    if fields.get(RAN_SAVED_KEY) is not False:
+        return False
+    logger.info(f"Run {getattr(result, 'execution_id', '?')} of workflow {workflow_id} not stored: unsaved changes")
+    logs = getattr(result, "logs", None)
+    if isinstance(logs, list) and UNSAVED_RUN_NOTE not in logs:
+        logs.append(UNSAVED_RUN_NOTE)
+    return True
+
+
 async def _persist_execution(
     db: AsyncSession,
     workflow: WorkflowGraph,
     result: Any,
     target_id: Optional[str],
+    run_fingerprint: Optional[str] = None,
 ) -> bool:
     """
     After a run of a saved workflow: stores it as the workflow's last execution and records
     an immutable history entry. Shared by /execute and /async-execute. Returns True if saved.
+    run_fingerprint: _run_fingerprint(workflow) taken before preloading.
     """
     if not target_id:
         return False
@@ -2554,6 +2876,9 @@ async def _persist_execution(
         res_wf = await db.execute(select(Workflow).where(Workflow.id == target_id))
         wf_rec = res_wf.scalar_one_or_none()
         if wf_rec:
+            run_fields = run_definition_fields(run_fingerprint or _run_fingerprint(workflow), wf_rec)
+            if _skip_unsaved_run(result, run_fields, target_id):
+                return False
             exec_nodes_payload, exec_edges_payload, exec_node_configs = (
                 workflow_graph_to_db_payload(workflow)
             )
@@ -2579,7 +2904,9 @@ async def _persist_execution(
                 "snapshot_nodes": exec_nodes_payload,
                 "snapshot_edges": exec_edges_payload,
                 "snapshot_node_configs": exec_node_configs,
+                **run_fields,
             })
+            keep_updated_at(wf_rec)            # a run is not an edit
             await db.commit()
 
             # Record immutable history snapshot
@@ -2617,21 +2944,59 @@ async def _persist_execution(
 _PERSIST_TASKS: set = set()
 
 _RECENT_EXECUTION_RESULTS: Dict[str, Any] = {}
+_RECENT_EXECUTION_TENANTS: Dict[str, Optional[int]] = {}
 _MAX_RECENT_RESULTS = 100
+_TENANT_UNSET = object()
 
 
-def _cache_recent_execution_result(execution_id: str, result: Any) -> None:
+def _normalize_tenant_id(tid: Any) -> Optional[int]:
+    if tid is None:
+        return None
+    try:
+        return int(tid)
+    except (ValueError, TypeError):
+        return None
+
+
+def _cache_recent_execution_result(execution_id: str, result: Any, tenant_id: Any = _TENANT_UNSET) -> None:
     try:
         if execution_id and result:
+            owner_tid = _normalize_tenant_id(get_current_tenant_id() if tenant_id is _TENANT_UNSET else tenant_id)
+            if execution_id in _RECENT_EXECUTION_TENANTS and _RECENT_EXECUTION_TENANTS[execution_id] != owner_tid:
+                logger.warning(f"Refusing to overwrite recent execution cache '{execution_id}' of another tenant")
+                return
             _RECENT_EXECUTION_RESULTS[execution_id] = result
+            _RECENT_EXECUTION_TENANTS[execution_id] = owner_tid
             if len(_RECENT_EXECUTION_RESULTS) > _MAX_RECENT_RESULTS:
                 oldest = next(iter(_RECENT_EXECUTION_RESULTS))
                 _RECENT_EXECUTION_RESULTS.pop(oldest, None)
+                _RECENT_EXECUTION_TENANTS.pop(oldest, None)
     except Exception:
         pass
 
 
-def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str) -> None:
+def _get_recent_execution_result(execution_id: str) -> Any:
+    """Return cached execution result only when it belongs to the current tenant."""
+    if not execution_id:
+        return None
+    cur_tid = _normalize_tenant_id(get_current_tenant_id())
+    if execution_id in _RECENT_EXECUTION_TENANTS:
+        if _RECENT_EXECUTION_TENANTS[execution_id] != cur_tid:
+            return None
+        return _RECENT_EXECUTION_RESULTS.get(execution_id)
+    res = _RECENT_EXECUTION_RESULTS.get(execution_id)
+    if res is None:
+        return None
+    owner_tid = _normalize_tenant_id(
+        getattr(res, "tenant_id", None) if not isinstance(res, dict) else res.get("tenant_id")
+    )
+    if owner_tid != cur_tid:
+        return None
+    return res
+
+
+def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
+                           run_fingerprint: Optional[str] = None) -> None:
     """
     Runs on the server's event loop (inside the caller's tenant context): waits for the
     background job to finish, then saves it exactly like /execute does (last execution
@@ -2639,6 +3004,7 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str)
     """
     from backend.app.infrastructure.database.session import AsyncSessionLocal
     future = job_manager.job_futures.get(job_id)
+    owner_tid = get_current_tenant_id()
 
     async def _finalize():
         saved = False
@@ -2648,9 +3014,9 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str)
             job = job_manager.get_job(job_id)
             result = job.get("result") if job else None
             if result is not None:
-                _cache_recent_execution_result(job_id, result)
+                _cache_recent_execution_result(job_id, result, tenant_id=owner_tid)
                 async with AsyncSessionLocal() as session:
-                    saved = await _persist_execution(session, workflow, result, target_id)
+                    saved = await _persist_execution(session, workflow, result, target_id, run_fingerprint)
         except Exception as e:
             logger.warning(f"Could not save async run {job_id} of workflow {target_id}: {e}")
         finally:
@@ -2688,14 +3054,8 @@ async def execute_workflow(
     )
     if not target_id:
         target_id = extract_workflow_id_from_context(request)
-    if not target_id and workflow.name and workflow.name not in ("Untitled Pipeline", "Workflow Pipeline"):
-        try:
-            wf_match = await db.execute(
-                select(Workflow.id).where(Workflow.name == workflow.name, Workflow.is_active == True).order_by(Workflow.updated_at.desc())
-            )
-            target_id = wf_match.scalars().first()
-        except Exception:
-            pass
+    if not target_id:
+        target_id = await _find_workflow_id_by_name(db, workflow.name)
     if auto_save:
         target_id = await _autosave_workflow(db, workflow, target_id, workflow_name)
 
@@ -2705,6 +3065,14 @@ async def execute_workflow(
         set_current_workflow_id(str(target_id))
     set_current_execution_id(str(execution_id))
     tid = get_current_tenant_id()
+    restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
+    run_fp = _run_fingerprint(workflow)
+    hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
+    if hydrate_errors:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="; ".join(hydrate_errors),
+        )
     await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
     await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
@@ -2730,7 +3098,13 @@ async def execute_workflow(
     except Exception:
         pass
 
-    await _persist_execution(db, workflow, result, target_id)
+    _remember_run(result.execution_id, run_fp)
+    # A run is not a save: the result is kept in memory and stored when the workflow is saved
+    # (POST/PUT /workflows picks it up). auto_save=true saved the workflow first, so it is stored now.
+    if auto_save:
+        await _persist_execution(db, workflow, result, target_id, run_fp)
+    elif target_id:
+        result = _note_not_stored(result)
     return result
 
 
@@ -2761,8 +3135,10 @@ async def execute_workflow_by_id(
         )
 
     if workflow is not None:
+        restore_run_secrets(workflow, wf)     # the browser sends secrets masked or leaves them out
         if auto_save:
             nodes_payload, edges_payload, node_configs = workflow_graph_to_db_payload(workflow)
+            nodes_payload, node_configs = sanitize_vaulted_node_configs(nodes_payload, node_configs, existing_wf=wf)
             ds_id, ds_name = await resolve_workflow_dataset(
                 db=db,
                 dataset_id=workflow.dataset_id,
@@ -2781,6 +3157,7 @@ async def execute_workflow_by_id(
             wf.deleted_at = None
             wf.updated_at = datetime.now(timezone.utc)
             await db.commit()
+            await _after_workflow_saved(db, wf)
         graph_to_execute = workflow
     else:
         graph_to_execute = db_workflow_to_graph(wf)
@@ -2788,6 +3165,7 @@ async def execute_workflow_by_id(
     _require_resumable(resume_from)
     execution_id = str(uuid.uuid4())
     tid = get_current_tenant_id()
+    run_fp = _run_fingerprint(graph_to_execute)
     await preload_workflow_datasets(workflow=graph_to_execute, db=db, tenant_id=tid)
     await preload_workflow_credentials(workflow=graph_to_execute, db=db, tenant_id=tid)
     await preload_sub_workflows(graph_to_execute, db=db, tenant_id=tid, call_stack=[str(workflow_id)])
@@ -2806,7 +3184,14 @@ async def execute_workflow_by_id(
     except Exception:
         pass
 
-    # Always persist execution run to history and update wf.last_execution
+    # A canvas sent without auto_save is a run, not a save: kept in memory and stored when the
+    # workflow is saved. No body (the saved workflow, e.g. from an API caller) or auto_save: stored now.
+    _remember_run(exec_result.execution_id, run_fp)
+    if workflow is not None and not auto_save:
+        return _note_not_stored(exec_result)
+    run_fields = run_definition_fields(run_fp, wf)
+    if _skip_unsaved_run(exec_result, run_fields, workflow_id):
+        return exec_result
     try:
         exec_nodes_payload, exec_edges_payload, exec_node_configs = (
             workflow_graph_to_db_payload(graph_to_execute)
@@ -2830,7 +3215,9 @@ async def execute_workflow_by_id(
             "snapshot_nodes": exec_nodes_payload,
             "snapshot_edges": exec_edges_payload,
             "snapshot_node_configs": exec_node_configs,
+            **run_fields,
         })
+        keep_updated_at(wf)                    # a run is not an edit
         await db.commit()
 
         # Record immutable history snapshot
@@ -2887,7 +3274,8 @@ async def submit_async_workflow(
 
     wait=true (default): the call returns when the run is finished, with exactly the
     same response body as /execute (final_metrics, forecasting_summary, node_results,
-    step_snapshots, logs, ...). The run is saved to last execution / history like /execute.
+    step_snapshots, logs, ...). Like /execute, the run is only stored (last execution / history) when the
+    workflow is saved afterwards, or right away with auto_save=true.
 
     wait=false: starts the run in the background and returns immediately with a job_id.
     Takes the same options as /execute (auto_save, workflow_id, workflow_name, resume_from).
@@ -2895,7 +3283,7 @@ async def submit_async_workflow(
     Follow the job with GET /jobs/{job_id}/logs (polling) or /jobs/{job_id}/stream (SSE):
     live logs and node status while it runs; when "done" is true the same response also
     contains "result" (exactly what /execute returns) and, if it failed, "resume_info".
-    A run linked to a workflow is saved to its last execution and history like /execute.
+    A run is stored when the workflow is saved (or with auto_save=true); the job reports saved_to_history.
     """
     # target_id = (
     #     workflow_id
@@ -2943,18 +3331,22 @@ async def submit_async_workflow(
         )
         if not target_id:
             target_id = extract_workflow_id_from_context(request)
-        if not target_id and workflow.name and workflow.name not in ("Untitled Pipeline", "Workflow Pipeline"):
-            try:
-                wf_match = await db.execute(
-                    select(Workflow.id).where(Workflow.name == workflow.name, Workflow.is_active == True).order_by(Workflow.updated_at.desc())
-                )
-                target_id = wf_match.scalars().first()
-            except Exception:
-                pass
+        if not target_id:
+            target_id = await _find_workflow_id_by_name(db, workflow.name)
         if auto_save:
             target_id = await _autosave_workflow(db, workflow, target_id, workflow_name)
 
         _require_resumable(resume_from)
+        restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
+        run_fp = _run_fingerprint(workflow)
+        hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
+        if hydrate_errors:
+            if reserved_here:
+                job_manager.release_reservation(execution_id)
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "; ".join(hydrate_errors), "errors": hydrate_errors},
+            )
         await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=get_current_tenant_id())
         await preload_sub_workflows(
@@ -2977,8 +3369,11 @@ async def submit_async_workflow(
             job_manager.release_reservation(execution_id)
         raise
 
-    if target_id:
-        _persist_when_finished(job_id, workflow, target_id)
+    _remember_run(job_id, run_fp)
+    if target_id and auto_save:
+        _persist_when_finished(job_id, workflow, target_id, run_fp)
+    elif target_id:
+        job_manager.mark_persisted(job_id, False)   # not stored until the workflow is saved
 
     if wait:
         # Wait for the worker thread without blocking the server's event loop
@@ -2998,6 +3393,8 @@ async def submit_async_workflow(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=job.get("error") or "Workflow execution failed before producing a result.",
             )
+        if target_id and not auto_save:
+            result = _note_not_stored(result)
         return result
 
     return {
@@ -3194,17 +3591,21 @@ async def _get_execution_node_dataframe(
         if not isinstance(snapshots, dict) or node_id not in snapshots:
             return None
         snap = snapshots[node_id]
-        if isinstance(snap, dict) and snap.get("preview_rows"):
-            rows = snap["preview_rows"]
-            if isinstance(rows, list) and len(rows) > 0:
-                try:
-                    df = pd.DataFrame(rows)
-                    cols = snap.get("columns")
-                    if cols and isinstance(cols, list) and all(c in df.columns for c in cols):
-                        df = df[cols]
-                    return df
-                except Exception:
-                    pass
+        if not isinstance(snap, dict):
+            return None
+        rows = snap.get("preview_rows")
+        if isinstance(rows, list) and len(rows) > 0:
+            try:
+                df = pd.DataFrame(rows)
+                cols = snap.get("columns")
+                if cols and isinstance(cols, list) and all(c in df.columns for c in cols):
+                    df = df[cols]
+                return df
+            except Exception:
+                pass
+        cols = snap.get("columns")
+        if rows == [] and snap.get("row_count") == 0 and isinstance(cols, list) and len(cols) > 0:
+            return pd.DataFrame(columns=cols)
         return None
 
     # Snapshots only hold a short preview (a few rows). They are kept as a last resort and
@@ -3212,7 +3613,7 @@ async def _get_execution_node_dataframe(
     snapshot_fallback: Optional[pd.DataFrame] = None
 
     # 0. Early failure check: if node failed in this execution, never return stale/fallback data
-    recent_res = _RECENT_EXECUTION_RESULTS.get(execution_id)
+    recent_res = _get_recent_execution_result(execution_id)
     if recent_res:
         n_res = getattr(recent_res, "node_results", []) if not isinstance(recent_res, dict) else recent_res.get("node_results", [])
         for nr in n_res:
@@ -3250,17 +3651,19 @@ async def _get_execution_node_dataframe(
             if snapshot_fallback is None:
                 snapshot_fallback = _extract_from_snapshots(snaps)
 
-    # 3. Parquet files on disk (check active tenant folder, cross-tenant fallbacks, and test_sessions)
+    # 3. Parquet files on disk (active tenant folder; legacy root fallbacks only when un-tenanted)
+    t_dir = tenant_cache_dir()
     candidates = [
-        f"{tenant_cache_dir()}/executions/{execution_id}/{node_id}.parquet",
-        f"t_none/executions/{execution_id}/{node_id}.parquet",
-        f"executions/{execution_id}/{node_id}.parquet",
-        f"{tenant_cache_dir()}/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
-        f"t_none/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
-        f"{tenant_cache_dir()}/test_sessions/{execution_id}/node_{node_id}_df.parquet",
-        f"t_none/test_sessions/{execution_id}/node_{node_id}_df.parquet",
-        f"test_sessions/{execution_id}/node_{node_id}_df.parquet",
+        f"{t_dir}/executions/{execution_id}/{node_id}.parquet",
+        f"{t_dir}/executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
+        f"{t_dir}/test_sessions/{execution_id}/node_{node_id}_df.parquet",
     ]
+    if get_current_tenant_id() is None:
+        candidates.extend([
+            f"executions/{execution_id}/{node_id}.parquet",
+            f"executions/{execution_id}/artifacts/{node_id}/dataframe.parquet",
+            f"test_sessions/{execution_id}/node_{node_id}_df.parquet",
+        ])
     for p_rel in candidates:
         p_abs = storage_manager.get_absolute_path(p_rel)
         if p_abs.exists():
@@ -3543,6 +3946,343 @@ async def infer_workflow_schema(
     )
 
 
+def _columns_of(schema: Any, port: Optional[str]) -> List[NodeColumnInfo]:
+    """Columns leaving a step (from its output port 'port' when it has one with that name)."""
+    if schema is None:
+        return []
+    src = (schema.ports or {}).get(str(port)) if port else None
+    src = src or schema
+    return list(src.column_details) or [NodeColumnInfo(name=c) for c in src.columns]
+
+
+def _column_infos_from_dataframe(df: pd.DataFrame) -> List[NodeColumnInfo]:
+    """Build NodeColumnInfo items with semantic types from a cached execution DataFrame."""
+    out: List[NodeColumnInfo] = []
+    for col in df.columns:
+        dtype = df[col].dtype
+        raw = str(dtype)
+        if pd.api.types.is_bool_dtype(dtype):
+            ctype = "boolean"
+        elif pd.api.types.is_numeric_dtype(dtype):
+            ctype = "numeric"
+        elif pd.api.types.is_datetime64_any_dtype(dtype):
+            ctype = "datetime"
+        else:
+            ctype = "string"
+        out.append(NodeColumnInfo(name=str(col), type=ctype, raw_dtype=raw))
+    return out
+
+
+def _extract_port_df(outputs: Any, port: Optional[str]) -> Optional[pd.DataFrame]:
+    if not isinstance(outputs, dict) or not port:
+        return None
+    val = outputs.get(str(port).strip())
+    return val if isinstance(val, pd.DataFrame) else None
+
+
+async def _resolve_parent_execution_node_df(
+    db: Optional[AsyncSession],
+    execution_id: Optional[str],
+    node_id: Optional[str],
+    source_handle: Optional[str] = None,
+) -> Optional[pd.DataFrame]:
+    """Look up a parent node's cached output DataFrame from the same store used by /{execution_id}/nodes/{node_id}/data."""
+    exec_id = str(execution_id or "").strip()
+    src_id = str(node_id or "").strip()
+    if not exec_id or not src_id:
+        return None
+    port = str(source_handle or "").strip()
+    if port and port.lower() not in ("output", "dataframe", "default"):
+        recent = _get_recent_execution_result(exec_id)
+        if recent:
+            outs = getattr(recent, "node_outputs", {}) if not isinstance(recent, dict) else recent.get("node_outputs", {})
+            df_port = _extract_port_df((outs or {}).get(src_id), port)
+            if df_port is not None:
+                return df_port
+        job = job_manager.get_job(exec_id)
+        if job:
+            res = job.get("results") or job.get("result")
+            if res:
+                outs = getattr(res, "node_outputs", {}) if not isinstance(res, dict) else res.get("node_outputs", {})
+                df_port = _extract_port_df((outs or {}).get(src_id), port)
+                if df_port is not None:
+                    return df_port
+        try:
+            from backend.app.engine.execution.step_executor import NodeStepExecutor
+            sess_outs = NodeStepExecutor.load_node_output(session_id=exec_id, node_id=src_id)
+            df_port = _extract_port_df(sess_outs, port)
+            if df_port is not None:
+                return df_port
+        except Exception:
+            pass
+    return await _get_execution_node_dataframe(db=db, execution_id=exec_id, node_id=src_id)
+
+
+async def _resolve_parent_connections_data(
+    db: Optional[AsyncSession],
+    start_nodes: List[Any],
+    connections: Optional[List[Dict[str, Any]]],
+    default_execution_id: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """
+    Validate parent->sub-workflow connections and load each connected source node's persisted DataFrame.
+    Returns (bound_by_start_node_id, errors).
+    """
+    start_ids = [
+        str((n.get("id") if isinstance(n, dict) else getattr(n, "id", "")) or "").strip()
+        for n in start_nodes
+    ]
+    start_set = {nid for nid in start_ids if nid}
+    bound: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+
+    for conn in connections or []:
+        if not isinstance(conn, dict):
+            continue
+        src_id = str(conn.get("source_node_id") or conn.get("source") or "").strip()
+        th = str(conn.get("target_handle") or conn.get("targetHandle") or "").strip()
+        sh = str(conn.get("source_handle") or conn.get("sourceHandle") or "").strip() or None
+        conn_exec_id = str(conn.get("execution_id") or default_execution_id or "").strip()
+
+        target_id = th
+        if not target_id:
+            if len(start_ids) == 1:
+                target_id = start_ids[0]
+            else:
+                errors.append(f"Target handle '{th}' does not match any workflow_start node in the sub-workflow.")
+                continue
+        elif target_id not in start_set:
+            errors.append(f"Target handle '{th}' does not match any workflow_start node in the sub-workflow.")
+            continue
+
+        if not src_id:
+            errors.append("Parent connection is missing 'source_node_id'.")
+            continue
+
+        df = await _resolve_parent_execution_node_df(db=db, execution_id=conn_exec_id, node_id=src_id, source_handle=sh)
+        if df is None:
+            errors.append(f"Source node '{src_id}' has not been executed yet.")
+            continue
+
+        if target_id in bound and bound[target_id]["source_node_id"] != src_id:
+            errors.append(
+                f"Target handle '{target_id}' has multiple connections ('{bound[target_id]['source_node_id']}' and '{src_id}')."
+            )
+            continue
+
+        bound[target_id] = {"source_node_id": src_id, "df": df, "execution_id": conn_exec_id}
+
+    return bound, errors
+
+
+async def hydrate_sub_workflow_inputs_from_parent(
+    workflow: WorkflowGraph,
+    db: Optional[AsyncSession],
+) -> List[str]:
+    """Hydrate inner workflow_start nodes from persisted parent execution outputs before executing a sub-workflow."""
+    conns = getattr(workflow, "parent_connections", None)
+    if not conns:
+        return []
+    from backend.app.workflows.sub_workflows import START_ANCHOR_IDS, _recipe_of
+    start_nodes = [n for n in workflow.nodes if _recipe_of(n) in START_ANCHOR_IDS]
+    bound, errors = await _resolve_parent_connections_data(
+        db=db,
+        start_nodes=start_nodes,
+        connections=conns,
+        default_execution_id=getattr(workflow, "parent_execution_id", None),
+    )
+    if errors:
+        return errors
+    for node in workflow.nodes:
+        nid = str(getattr(node, "id", "") or "")
+        if nid in bound:
+            cfg = dict(node.config or {})
+            cfg["dataframe"] = bound[nid]["df"].copy()
+            cfg["__hydrated_from_parent"] = True
+            node.config = cfg
+    return []
+
+
+@router.post(
+    "/sub-workflow-schema",
+    response_model=SubWorkflowSchemaResponse,
+    dependencies=[Depends(require_role("Tenant Admin", "Data Scientist", "ML Engineer", "Business User"))]
+)
+async def infer_sub_workflow_schema(payload: SubWorkflowSchemaRequest, db: AsyncSession = Depends(get_db)):
+    """
+    Columns of every step inside a sub-workflow opened from a parent's Add Workflow step.
+    Supports both:
+    - execution-backed parent connections: workflow_id (sub-workflow ID), execution_id, connections
+      [{source_node_id, target_handle, execution_id?}], plus optional sub_workflow_graph;
+    - legacy parent canvas payload: nodes, edges, node_configs, and add_workflow_node_id.
+    Nothing is saved: the sub-workflow keeps its own settings.
+    """
+    from backend.app.workflows.schema_inference import WorkflowSchemaInferencer
+    from backend.app.workflows.sub_workflows import (
+        START_ANCHOR_IDS, _config_of, _effective_config, _recipe_of, input_specs, mapping_from_wires, parse_version,
+    )
+
+    nodes = payload.nodes or []
+    edges = payload.edges or []
+    node_configs = payload.node_configs or {}
+
+    use_connections_mode = (
+        payload.connections is not None
+        or (not nodes and bool(payload.sub_workflow_id or payload.workflow_id or payload.sub_workflow_graph))
+    )
+
+    if use_connections_mode:
+        sub_id = str(payload.sub_workflow_id or payload.workflow_id or "").strip()
+        try:
+            pinned = parse_version(payload.version)
+        except ValueError as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+        sub = None
+        source: Any = None
+        if sub_id:
+            sub = (await db.execute(select(Workflow).where(
+                Workflow.id == sub_id, Workflow.is_active.is_(True), Workflow.deleted_at.is_(None)))).scalar_one_or_none()
+            source = sub
+            if pinned is not None and sub is not None:
+                source = (await db.execute(select(WorkflowVersion).where(
+                    WorkflowVersion.workflow_id == sub_id, WorkflowVersion.version_number == pinned))).scalar_one_or_none()
+                if source is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                        detail=f"Version {pinned} of sub-workflow '{sub_id}' not found.")
+
+        raw_override = payload.sub_workflow_graph if isinstance(payload.sub_workflow_graph, dict) else None
+        if raw_override is not None:
+            raw_child_nodes = [n for n in (raw_override.get("nodes") or []) if isinstance(n, dict)]
+            child_edges = [e for e in (raw_override.get("edges") or []) if isinstance(e, dict)]
+            child_saved = raw_override.get("node_configs") if isinstance(raw_override.get("node_configs"), dict) else {}
+            wf_ds_id = raw_override.get("dataset_id") or (sub.dataset_id if sub is not None else None)
+        else:
+            if not sub_id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="Sub-workflow ID ('workflow_id') or 'sub_workflow_graph' is required.")
+            if sub is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sub-workflow '{sub_id}' not found.")
+            raw_child_nodes = [n for n in (source.nodes or []) if isinstance(n, dict)]
+            child_edges = list(source.edges or [])
+            child_saved = source.node_configs or {}
+            wf_ds_id = sub.dataset_id
+
+        child_nodes = [
+            {**n, "recipe_id": n.get("recipe_id") or _recipe_of(n)}
+            for n in raw_child_nodes
+        ]
+        child_cfgs = {str(n.get("id")): _effective_config(n, child_saved.get(str(n.get("id")))) for n in child_nodes}
+        starts = [n for n in child_nodes if _recipe_of(n) in START_ANCHOR_IDS]
+        specs = input_specs([{**n, "config": child_cfgs[str(n.get("id"))]} for n in starts])
+
+        conn_dicts = [c.model_dump() for c in (payload.connections or [])]
+        bound, problems = await _resolve_parent_connections_data(
+            db=db,
+            start_nodes=starts,
+            connections=conn_dicts,
+            default_execution_id=payload.execution_id,
+        )
+
+        inputs: List[SubWorkflowInputColumns] = []
+        for s in specs:
+            nid = s["node_id"]
+            info = bound.get(nid)
+            src = info["source_node_id"] if info else None
+            cols = _column_infos_from_dataframe(info["df"]) if info else []
+            inputs.append(SubWorkflowInputColumns(node_id=nid, name=s["name"], from_step=src, columns=cols))
+            if cols:
+                child_cfgs[nid] = {**child_cfgs[nid], "parent_columns": [c.model_dump() for c in cols]}
+
+        child = await WorkflowSchemaInferencer.infer_schema(
+            nodes=child_nodes, edges=child_edges, node_configs=child_cfgs,
+            session_id=payload.session_id, db=db, workflow_dataset_id=wf_ds_id)
+        all_errors = problems + list(child.errors)
+        return SubWorkflowSchemaResponse(
+            success=not all_errors, node_schemas=child.node_schemas,
+            errors=all_errors, sub_workflow_id=sub_id or "unsaved",
+            version=pinned if pinned is not None else "latest", inputs=inputs)
+
+    if not payload.add_workflow_node_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="'add_workflow_node_id' is required when sending a parent canvas.")
+    add_id = str(payload.add_workflow_node_id)
+    add_node = next((n for n in nodes if str(n.get("id")) == add_id), None)
+    if add_node is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Step '{add_id}' is not on the canvas that was sent.")
+    saved_cfg = node_configs.get(add_id) if isinstance(node_configs.get(add_id), dict) else {}
+    add_cfg = {**_config_of(add_node), **(saved_cfg.get("config") if isinstance(saved_cfg.get("config"), dict)
+                                          else saved_cfg)}
+    sub_id = str(payload.sub_workflow_id or add_cfg.get("workflow_id") or "").strip()
+    if not sub_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="No sub-workflow is selected in this Add Workflow step.")
+    try:
+        pinned = parse_version(payload.version if payload.version is not None else add_cfg.get("workflow_version"))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    sub = (await db.execute(select(Workflow).where(
+        Workflow.id == sub_id, Workflow.is_active.is_(True), Workflow.deleted_at.is_(None)))).scalar_one_or_none()
+    if sub is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Sub-workflow '{sub_id}' not found.")
+    source: Any = sub
+    if pinned is not None:
+        source = (await db.execute(select(WorkflowVersion).where(
+            WorkflowVersion.workflow_id == sub_id, WorkflowVersion.version_number == pinned))).scalar_one_or_none()
+        if source is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Version {pinned} of sub-workflow '{sub_id}' not found.")
+
+    # 1. Columns of the parent's steps
+    parent = await WorkflowSchemaInferencer.infer_schema(
+        nodes=nodes, edges=edges, node_configs=node_configs, session_id=payload.session_id, db=db,
+        workflow_dataset_id=payload.dataset_id)
+
+    # 2. Which parent step feeds which Workflow Inputs
+    child_nodes = [n for n in (source.nodes or []) if isinstance(n, dict)]
+    child_saved = source.node_configs or {}
+    child_cfgs = {str(n.get("id")): _effective_config(n, child_saved.get(str(n.get("id")))) for n in child_nodes}
+    starts = [n for n in child_nodes if _recipe_of(n) in START_ANCHOR_IDS]
+    specs = input_specs([{**n, "config": child_cfgs[str(n.get("id"))]} for n in starts])
+    wires = [e for e in edges if str(e.get("target")) == add_id]
+    mapping, problems = mapping_from_wires(specs, wires, add_cfg.get("input_mapping"))
+    if len(specs) == 1 and not mapping and len({str(w.get("source")) for w in wires}) == 1:
+        mapping[specs[0]["name"]] = str(wires[0].get("source"))
+
+    # 3. The sub-workflow's steps, with those columns in its Workflow Inputs (only for this answer)
+    def _wire_for_input(spec: Dict[str, Any], src_id: str) -> Dict[str, Any]:
+        target_id = str(spec["node_id"])
+        target_name = str(spec["name"]).lower()
+        for w in wires:
+            if str(w.get("source")) != src_id:
+                continue
+            th = str(w.get("target_handle") or w.get("targetHandle") or "").strip()
+            if th == target_id or th.lower() == target_name:
+                return w
+        return next((w for w in wires if str(w.get("source")) == src_id), {})
+
+    inputs: List[SubWorkflowInputColumns] = []
+    for s in specs:
+        src = mapping.get(s["name"])
+        wire = _wire_for_input(s, src) if src else {}
+        cols = _columns_of(parent.node_schemas.get(src), wire.get("source_handle") or wire.get("sourceHandle")) \
+            if src else []
+        inputs.append(SubWorkflowInputColumns(node_id=s["node_id"], name=s["name"], from_step=src, columns=cols))
+        if cols:
+            child_cfgs[s["node_id"]] = {**child_cfgs[s["node_id"]],
+                                        "parent_columns": [c.model_dump() for c in cols]}
+    child = await WorkflowSchemaInferencer.infer_schema(
+        nodes=child_nodes, edges=list(source.edges or []), node_configs=child_cfgs,
+        session_id=payload.session_id, db=db, workflow_dataset_id=sub.dataset_id)
+
+    return SubWorkflowSchemaResponse(
+        success=not (problems or child.errors), node_schemas=child.node_schemas,
+        errors=problems + list(child.errors), sub_workflow_id=sub_id,
+        version=pinned if pinned is not None else "latest", inputs=inputs)
+
+
 @router.post(
     "/nodes/{node_id}/test-step",
     response_model=NodeTestStepResponse,
@@ -3583,6 +4323,12 @@ async def test_workflow_node_step(
             edges = wf.edges or []
             if not node_configs and wf.node_configs:
                 node_configs = wf.node_configs
+    elif wf_id:
+        saved_wf = await _load_saved_workflow(db, wf_id)
+        if saved_wf is not None:
+            # Secrets come back from the browser masked or left out: use the stored ones
+            nodes, node_configs = sanitize_vaulted_node_configs(nodes, node_configs, existing_wf=saved_wf)
+            nodes, node_configs = nodes or [], node_configs or {}
 
     session_id = payload.session_id or wf_id or f"draft_{uuid.uuid4().hex[:12]}"
     if wf_id:
@@ -3640,7 +4386,7 @@ async def get_test_step_table_preview(
             detail=f"Node '{node_id}' execution failed: {err_msg}."
         )
 
-    rec_res = _RECENT_EXECUTION_RESULTS.get(session_id)
+    rec_res = _get_recent_execution_result(session_id)
     if rec_res:
         node_results = getattr(rec_res, "node_results", []) if not isinstance(rec_res, dict) else rec_res.get("node_results", [])
         for nr in node_results:
@@ -3694,12 +4440,17 @@ async def get_test_step_table_preview(
             if art_file.exists():
                 df = pd.read_parquet(art_file)
             else:
-                for subpath in [
-                    f"{tenant_cache_dir()}/executions/{session_id}/{node_id}.parquet",
-                    f"executions/{session_id}/{node_id}.parquet",
-                    f"{tenant_cache_dir()}/executions/{session_id}/node_{node_id}.parquet",
-                    f"executions/{session_id}/node_{node_id}.parquet",
-                ]:
+                t_dir = tenant_cache_dir()
+                subpaths = [
+                    f"{t_dir}/executions/{session_id}/{node_id}.parquet",
+                    f"{t_dir}/executions/{session_id}/node_{node_id}.parquet",
+                ]
+                if get_current_tenant_id() is None:
+                    subpaths.extend([
+                        f"executions/{session_id}/{node_id}.parquet",
+                        f"executions/{session_id}/node_{node_id}.parquet",
+                    ])
+                for subpath in subpaths:
                     p_abs = storage_manager.get_absolute_path(subpath)
                     if p_abs.exists():
                         df = pd.read_parquet(p_abs)
@@ -4414,25 +5165,13 @@ async def get_workflow_execution_detail(
     res = await db.execute(stmt)
     ex = res.scalar_one_or_none()
     if not ex:
-        if execution_id.startswith("unrun_") or execution_id == "unrun":
+        if _is_unrun_placeholder(execution_id):
             wf_res = await db.execute(select(Workflow).where(Workflow.id == workflow_id))
             wf = wf_res.scalar_one_or_none()
             if wf:
-                unrun_nodes = (
-                    (wf.last_execution.get("snapshot_nodes") or wf.last_execution.get("nodes"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.nodes
-                ) or []
-                unrun_edges = (
-                    (wf.last_execution.get("snapshot_edges") or wf.last_execution.get("edges"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.edges
-                ) or []
-                unrun_configs = (
-                    (wf.last_execution.get("snapshot_node_configs") or wf.last_execution.get("node_configs"))
-                    if isinstance(wf.last_execution, dict)
-                    else wf.node_configs
-                ) or {}
+                # The saved workflow is the truth for a workflow that never ran; an old last-run
+                # record (or one without a node list) must not hide or replace its nodes.
+                unrun_nodes, unrun_edges, unrun_configs = _unrun_topology(wf)
                 return WorkflowExecutionDetailResponse(
                     id=execution_id,
                     workflow_id=workflow_id,

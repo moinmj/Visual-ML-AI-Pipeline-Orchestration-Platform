@@ -572,6 +572,12 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "color": "#4285F4",
         "label": "Google Ads",
     },
+    "dataforseo_connector": {
+        "icon": "search",
+        "svg": "search.svg",
+        "color": "#2563EB",
+        "label": "DataForSEO",
+    },
     "google_calendar_connector": {
         "icon": "google-calendar",
         "svg": "google-calendar.svg",
@@ -1417,6 +1423,18 @@ OFFICIAL_RECIPE_ICONS: Dict[str, Dict[str, Any]] = {
         "svg": "web-scraper.svg",
         "color": "#0284C7",
         "label": "Web Scraper",
+    },
+    "teams_trigger": {
+        "icon": "ms-teams",
+        "svg": "ms-teams.svg",
+        "color": "#6264A7",
+        "label": "Microsoft Teams Trigger",
+    },
+    "telegram_trigger": {
+        "icon": "telegram",
+        "svg": "telegram.svg",
+        "color": "#229ED9",
+        "label": "Telegram Trigger",
     },
     "webhook_trigger": {
         "icon": "webhook",

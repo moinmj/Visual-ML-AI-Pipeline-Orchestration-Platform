@@ -72,8 +72,9 @@ def has_both_anchors(nodes: Any) -> bool:
 
 # ── Several Workflow Inputs ────────────────────────────────────────────────
 # A sub-process can have several Workflow Inputs steps, each with its own 'Input Name' (for example
-# 'sales' and 'customers'). The name is only a label. The parent's Add Workflow step decides which
-# connected table goes into which input with its 'input_mapping' setting: {input name: parent step id}.
+# 'sales' and 'customers'). The name is only a label. Each wire into the parent's Add Workflow step names
+# the Workflow Inputs step it feeds in its target_handle (see mapping_from_wires); the older
+# 'input_mapping' setting {input name: parent step id} still works for inputs no wire names.
 # A step with no Input Name is called 'input', so sub-processes with one input work as before.
 
 DEFAULT_INPUT_NAME = "input"
@@ -165,6 +166,73 @@ def match_inputs(
     return tables, used, problems
 
 
+LEGACY_INPUT_HANDLES = {"", "input", "in", "dataframe", "target", "default"}
+
+
+def _y_of(node: Any) -> float:
+    pos = node.get("position") if isinstance(node, dict) else getattr(node, "position", None)
+    y = pos.get("y") if isinstance(pos, dict) else getattr(pos, "y", None)
+    try:
+        return float(y)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def input_specs(start_nodes: Sequence[Any]) -> List[Dict[str, Any]]:
+    """The Workflow Inputs steps of a sub-process: [{node_id, name, y}] in the order given."""
+    return [{"node_id": str((n.get("id") if isinstance(n, dict) else getattr(n, "id", "")) or ""),
+             "name": input_name_of(_config_of(n)), "y": _y_of(n)} for n in start_nodes]
+
+
+def mapping_from_wires(
+    specs: Sequence[Dict[str, Any]],
+    wires: Any,
+    input_mapping: Any = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    """
+    Which parent step feeds each Workflow Inputs, from the wires into Add Workflow:
+      1. a wire whose target_handle is a Workflow Inputs step id (or its Input Name) feeds that input;
+      2. 'input_mapping' {input name: parent step id} fills the inputs no wire names;
+      3. a wire with the old single handle ('input') feeds the top-most input still empty.
+    Returns ({input name: parent step id}, problems). Two wires into one input is a problem.
+    """
+    by_id = {s["node_id"]: s["name"] for s in specs}
+    by_name = {s["name"].lower(): s["name"] for s in specs}
+    mapping: Dict[str, str] = {}
+    problems: List[str] = []
+    legacy: List[str] = []
+    for w in wires or []:
+        src = str((w.get("source") if isinstance(w, dict) else getattr(w, "source", "")) or "").strip()
+        th = (w.get("target_handle") or w.get("targetHandle")) if isinstance(w, dict) else \
+            (getattr(w, "target_handle", None) or getattr(w, "targetHandle", None))
+        th = str(th or "").strip()
+        if not src:
+            continue
+        name = by_id.get(th) or by_name.get(th.lower())
+        if name is None:
+            legacy.append(src)
+        elif name in mapping and mapping[name] != src:
+            problems.append(f"input '{name}' has two steps connected to it ('{mapping[name]}' and '{src}'); "
+                            "connect only one")
+        else:
+            mapping[name] = src
+    if isinstance(input_mapping, dict):
+        for k, v in input_mapping.items():
+            name = by_name.get(str(k).strip().lower())
+            if name and name not in mapping and v is not None and str(v).strip():
+                mapping[name] = str(v).strip()
+    if len(specs) > 1:
+        taken = set(mapping.values())
+        for src in legacy:
+            if src in taken:
+                continue
+            free = sorted((s for s in specs if s["name"] not in mapping), key=lambda s: s["y"])
+            if free:
+                mapping[free[0]["name"]] = src
+                taken.add(src)
+    return mapping, problems
+
+
 def missing_columns(expected: Any, table: Any) -> List[str]:
     """Columns of an input's test dataset that the table from the parent doesn't have."""
     cols = getattr(table, "columns", None)
@@ -172,6 +240,93 @@ def missing_columns(expected: Any, table: Any) -> List[str]:
         return []
     have = {str(c) for c in cols}
     return [str(c) for c in expected if str(c) not in have]
+
+
+# ── Did the last run use the saved workflow? ───────────────────────────────
+# A run can use the canvas with unsaved changes. The workflow list only offers a sub-process in
+# Add Workflow when its last successful run used the steps as saved now, so each run stores a
+# fingerprint of what it ran, compared with the saved workflow on every run and every save.
+RUN_FINGERPRINT_KEY = "definition_fingerprint"
+RAN_SAVED_KEY = "ran_saved_definition"
+_IGNORED_SETTINGS = {"description"}          # notes only; never change what a step does
+
+
+def _node_field(node: Any, key: str) -> Any:
+    if isinstance(node, dict):
+        data = node.get("data") if isinstance(node.get("data"), dict) else {}
+        return node.get(key) if node.get(key) is not None else data.get(key)
+    return getattr(node, key, None)
+
+
+def _effective_config(node: Any, saved: Any) -> Dict[str, Any]:
+    """The settings a step runs with, read like db_workflow_to_graph does: the node's own config, else
+    node_configs[id]["config"], else the flat node_configs[id] (runs store the nested form, saves either)."""
+    own = _config_of(node)
+    if own:
+        return dict(own)
+    if isinstance(saved, dict):
+        if isinstance(saved.get("config"), dict) and saved["config"]:
+            return dict(saved["config"])
+        return {k: v for k, v in saved.items() if k not in ("recipe_id", "label", "category", "position", "config")}
+    return {}
+
+
+def logic_fingerprint(nodes: Any, edges: Any, node_configs: Any) -> str:
+    """
+    What a workflow does: its steps, connections and settings. Leaves out what doesn't change a run:
+    canvas positions, labels, run status, notes ('description'), runtime '__' keys and secrets
+    (stored encrypted or sent masked, so the same secret can look different).
+    """
+    from backend.app.core.crypto import is_secret_config_key
+
+    node_configs = node_configs if isinstance(node_configs, dict) else {}
+    steps = []
+    for n in nodes or []:
+        nid = str(_node_field(n, "id") or "")
+        cfg = _effective_config(n, node_configs.get(nid))
+        settings = {
+            str(k): v for k, v in cfg.items()
+            if not str(k).startswith("__") and str(k) not in _IGNORED_SETTINGS
+            and not is_secret_config_key(k) and v not in (None, "", [], {})
+        }
+        saved = node_configs.get(nid) if isinstance(node_configs.get(nid), dict) else {}
+        recipe = _node_field(n, "recipe_id") or saved.get("recipe_id") or ""
+        steps.append([nid, str(recipe).strip().lower(), settings])
+    links = []
+    for e in edges or []:
+        get = (lambda k, e=e: e.get(k)) if isinstance(e, dict) else (lambda k, e=e: getattr(e, k, None))
+        links.append([str(get("source") or ""), str(get("target") or ""),
+                      str(get("sourceHandle") or get("source_handle") or ""),
+                      str(get("targetHandle") or get("target_handle") or "")])
+    payload = json.dumps({"steps": sorted(steps, key=lambda s: s[0]), "links": sorted(links)},
+                         sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def run_definition_fields(run_fingerprint: str, saved_wf: Any) -> Dict[str, Any]:
+    """
+    Fields stored in last_execution: the fingerprint of what the run used and whether it equals the
+    saved workflow. Take the run's fingerprint before preloading: preloading copies a saved
+    credential's fields (host, user, ...) into the step settings.
+    """
+    saved = logic_fingerprint(getattr(saved_wf, "nodes", None), getattr(saved_wf, "edges", None),
+                              getattr(saved_wf, "node_configs", None))
+    return {RUN_FINGERPRINT_KEY: run_fingerprint, RAN_SAVED_KEY: run_fingerprint == saved}
+
+
+def refresh_ran_saved_definition(wf: Any) -> None:
+    """After a save: does the last run still match the saved workflow? (Runs from before this existed: unchanged.)"""
+    last = getattr(wf, "last_execution", None)
+    if not isinstance(last, dict) or not last.get(RUN_FINGERPRINT_KEY):
+        return
+    matches = last[RUN_FINGERPRINT_KEY] == logic_fingerprint(wf.nodes, wf.edges, wf.node_configs)
+    if last.get(RAN_SAVED_KEY) is not matches:
+        wf.last_execution = {**last, RAN_SAVED_KEY: matches}
+
+
+def keep_updated_at(wf: Any) -> None:
+    """Storing a run result is not an edit: keeps 'updated_at' as it is in this UPDATE (SET updated_at = updated_at)."""
+    wf.updated_at = type(wf).__table__.c.updated_at
 
 
 def definition_hash(nodes: Any, edges: Any, node_configs: Any) -> str:
@@ -200,6 +355,7 @@ async def record_sub_workflow_version(db: AsyncSession, wf: Any) -> Optional[int
 
     is_sub = has_both_anchors(wf.nodes)
     wf.is_sub_workflow = is_sub
+    refresh_ran_saved_definition(wf)
     latest: Optional[int] = None
     if is_sub:
         digest = definition_hash(wf.nodes, wf.edges, wf.node_configs)

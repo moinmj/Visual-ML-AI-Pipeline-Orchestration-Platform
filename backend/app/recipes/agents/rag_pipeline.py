@@ -246,8 +246,14 @@ class RagPipelineRecipe(BaseRecipe):
             context_dict["vector_stores"][store_id] = store
 
         # 4. Resolve Queries to Answer
+        from backend.app.recipes.agents import agent_routing as ar
+        hub_instr = ar.hub_instruction(context)
+
         query_list: List[str] = []
-        if static_query:
+        if hub_instr:
+            # Called by a hub in a cyclic workflow: answer the hub's question.
+            query_list = [hub_instr]
+        elif static_query:
             query_list = [static_query]
         elif query_col in df.columns:
             query_list = [str(q).strip() for q in df[query_col] if str(q).strip()]
@@ -310,9 +316,11 @@ class RagPipelineRecipe(BaseRecipe):
         out_df = pd.DataFrame(out_rows)
         duration_ms = round((time.time() - start_time) * 1000, 2)
 
-        return {
+        first_answer = out_rows[0]["generated_answer"] if out_rows else ""
+        result = {
             "dataframe": out_df,
             "queries_processed": len(out_df),
+            "answer": first_answer,
             "summary": {
                 "queries_processed": len(out_df),
                 "top_k": top_k,
@@ -322,3 +330,17 @@ class RagPipelineRecipe(BaseRecipe):
                 "duration_ms": duration_ms
             }
         }
+
+        # At the hub of a cyclic workflow (agentic RAG): decide whether a connected agent
+        # should fetch more before the answer is final.
+        if ar.can_route(context):
+            nxt, instr, src = ar.decide_route(
+                context,
+                goal=query_list[0] if query_list else "",
+                own_result=first_answer,
+                role="retrieval-augmented answering agent",
+                provider=llm_provider,
+                model=llm_model,
+            )
+            ar.attach_route(result, nxt, instr, source=src)
+        return result
