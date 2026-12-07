@@ -30,7 +30,10 @@ from backend.app.recommendation.agent_service import (
     build_dataset_context,
     build_dataset_context_from_profile,
     create_agent_plan,
+    public_detection,
 )
+from backend.app.recommendation.pipeline_families import describe_families
+from backend.app.recommendation.problem_detector import detect_problem
 
 
 router = APIRouter(
@@ -41,15 +44,56 @@ router = APIRouter(
 CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 
 
+ProblemType = Literal[
+    "classification",
+    "regression",
+    "time_series_forecasting",
+    "clustering",
+    "anomaly_detection",
+    "survival_analysis",
+    "recommendation",
+    "market_basket",
+    "graph_analysis",
+    "dimensionality_reduction",
+]
+
+_COLUMN_ROLES_DESCRIPTION = (
+    "Optional overrides for detected column roles, e.g. {\"date\": \"order_date\", "
+    "\"user\": \"customer_id\", \"item\": \"sku\", \"duration\": \"tenure\", \"event\": \"churned\"}. "
+    "Roles: date, group, duration, event, strata, user, item, rating, transaction, item_list, "
+    "source_node, target_node, weight."
+)
+
+
 class AgentPlanRequest(BaseModel):
     dataset_id: str = Field(..., min_length=1)
     request: str = Field(..., min_length=3, max_length=4000)
     target_column: Optional[str] = None
-    task_type: Optional[Literal["classification", "regression"]] = None
+    task_type: Optional[ProblemType] = Field(
+        None,
+        description="Problem type. Leave empty to let the agent detect it from the dataset.",
+    )
+    problem_type: Optional[ProblemType] = Field(None, description="Alias of task_type.")
+    column_roles: Optional[Dict[str, Any]] = Field(None, description=_COLUMN_ROLES_DESCRIPTION)
+
+    def resolved_problem_type(self) -> Optional[str]:
+        return self.task_type or self.problem_type
 
 
 class AgentRunRequest(AgentPlanRequest):
     max_attempts: int = Field(5, ge=1, le=5)
+    explore_all_attempts: bool = Field(
+        False,
+        description="Run every attempt (no early stop) so all iterations can be compared.",
+    )
+
+
+class AgentDetectRequest(BaseModel):
+    dataset_id: str = Field(..., min_length=1)
+    request: str = Field("", max_length=4000)
+    target_column: Optional[str] = None
+    task_type: Optional[ProblemType] = None
+    column_roles: Optional[Dict[str, Any]] = Field(None, description=_COLUMN_ROLES_DESCRIPTION)
 
 
 class AgentReplayRequest(BaseModel):
@@ -146,6 +190,35 @@ async def _load_dataset_context(dataset_id: str, db: AsyncSession, tenant_id: in
     return dataset_context
 
 
+@router.get("/problem-types", response_model=List[Dict[str, Any]])
+async def list_problem_types():
+    """Every problem family the agent can plan for, with the recipes it may use for each."""
+    return await run_in_threadpool(describe_families)
+
+
+@router.post("/detect", response_model=Dict[str, Any])
+async def detect_problem_type(
+    payload: AgentDetectRequest,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Detect the problem type, target, column roles and dataset traits. No LLM call."""
+    dataframe = await _load_agent_dataset(payload.dataset_id, db, user.tenant_id)
+    try:
+        detection = await run_in_threadpool(
+            lambda: detect_problem(
+                dataframe=dataframe,
+                user_request=payload.request,
+                requested_target=payload.target_column,
+                requested_problem_type=payload.task_type,
+                column_role_overrides=payload.column_roles,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return detection
+
+
 @router.post("/plan", response_model=Dict[str, Any])
 async def plan_pipeline_with_agent(
     payload: AgentPlanRequest,
@@ -159,9 +232,11 @@ async def plan_pipeline_with_agent(
         query=payload.request,
         dataset_id=payload.dataset_id,
         target_column=payload.target_column,
-        task_type=payload.task_type,
+        task_type=payload.resolved_problem_type(),
     )
     dataset_context = await _load_dataset_context(payload.dataset_id, db, user.tenant_id)
+    # The problem detector reads the data itself (aggregates only leave the server).
+    dataframe = await _load_agent_dataset(payload.dataset_id, db, user.tenant_id)
     if payload.target_column and payload.target_column not in dataset_context["columns"]:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -174,7 +249,9 @@ async def plan_pipeline_with_agent(
             dataset_context=dataset_context,
             user_request=payload.request,
             requested_target=payload.target_column,
-            requested_task_type=payload.task_type,
+            requested_task_type=payload.resolved_problem_type(),
+            dataframe=dataframe,
+            column_roles=payload.column_roles,
         )
     except AgentPlanningError as exc:
         code = _http_code_for(exc)
@@ -230,9 +307,11 @@ async def run_pipeline_with_agent(
             user_request=payload.request,
             max_attempts=payload.max_attempts,
             requested_target=payload.target_column,
-            requested_task_type=payload.task_type,
+            requested_task_type=payload.resolved_problem_type(),
             tenant_id=user.tenant_id,
             user_id=user.sub,
+            column_roles=payload.column_roles,
+            explore_all_attempts=payload.explore_all_attempts,
         )
     except AgentQueueFullError as exc:
         audit("run_rejected", reason="queue_full", query=payload.request, dataset_id=payload.dataset_id)
@@ -249,7 +328,8 @@ async def run_pipeline_with_agent(
         dataset_id=payload.dataset_id,
         max_attempts=payload.max_attempts,
         target_column=payload.target_column,
-        task_type=payload.task_type,
+        task_type=payload.resolved_problem_type(),
+        explore_all_attempts=payload.explore_all_attempts,
     )
     return {
         "job_id": job_id,

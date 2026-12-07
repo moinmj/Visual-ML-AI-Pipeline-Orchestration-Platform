@@ -202,7 +202,14 @@ class WorkflowGraph(BaseModel):
             parents = parent_map[node.id]
 
             # Model Trainer Check: Trainer requires Train/Test Split or train data
-            if recipe.category == "training" and node.recipe_id not in ["model_calibration", "ensemble_stacker"]:
+            # Only recipes that consume split partitions need a splitter upstream. Training-category
+            # recipes that take a plain dataframe (survival, recommendation, next-best-offer,
+            # graph analysis) are fitted on the whole table and must not be blocked here.
+            if (
+                recipe.category == "training"
+                and node.recipe_id not in ["model_calibration", "ensemble_stacker"]
+                and "train_data" in (getattr(recipe, "input_types", None) or ["train_data"])
+            ):
                 has_split_parent = any("split" in p or "train" in p for p in parents)
                 if not has_split_parent and parents:
                     parent_recipes = [node_dict[p].recipe_id for p in parents if p in node_dict]
