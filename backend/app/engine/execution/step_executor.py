@@ -560,7 +560,11 @@ class NodeStepExecutor:
                         p_df = p_out.get("right_unmatched_dataframe")
                         if p_df is None:
                             p_df = p_out.get("dataframe")
-                    elif sh in ["joined", "matched", "matched_dataframe"]:
+                    elif sh == "joined":
+                        p_df = p_out.get("dataframe")
+                        if p_df is None:
+                            p_df = p_out.get("matched_dataframe")
+                    elif sh in ["matched", "matched_dataframe"]:
                         p_df = p_out.get("matched_dataframe")
                         if p_df is None:
                             p_df = p_out.get("dataframe")

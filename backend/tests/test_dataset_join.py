@@ -969,6 +969,226 @@ def test_schema_inference_with_indicator_aliases_and_string_conditions():
     assert "offer_id" in joined_port.columns
 
 
+def test_sql_step_preserves_null_group_keys_and_aggregates():
+    """Custom SQL Step must preserve groups with NULLs in GROUP BY columns and aggregate columns."""
+    from backend.app.recipes.preprocessing.sql_step import SQLStepRecipe
+
+    df_in = pd.DataFrame({
+        "Region": ["North", "North", None, None],
+        "Occupation": ["Pro", "Pro", None, "Skilled"],
+        "OrderNumber": ["SO1", "SO2", "SO3", "SO4"],
+        "OrderQuantity": [2, 3, 5, None],
+        "ProductPrice": [10.0, 10.0, 20.0, 15.0],
+        "ProductCost": [4.0, 4.0, 8.0, 5.0],
+        "total_returns": [None, 2.0, None, None],
+    })
+    query = """
+    SELECT
+      Region,
+      Occupation,
+      COUNT(DISTINCT OrderNumber) AS total_orders,
+      SUM(OrderQuantity) AS units_sold,
+      ROUND(SUM(OrderQuantity * ProductPrice), 2) AS total_revenue,
+      ROUND(SUM(OrderQuantity * (ProductPrice - ProductCost)), 2) AS total_profit,
+      COALESCE(MAX(total_returns), 0) AS total_returns
+    FROM df
+    GROUP BY Region, Occupation
+    """
+    res = SQLStepRecipe().execute({"dataframe": df_in}, {"query": query})
+    out = res["dataframe"]
+
+    assert len(out) == 3
+    assert int(out["total_orders"].sum()) == 4
+    assert float(out["units_sold"].sum()) == 10.0
+    assert out["total_returns"].tolist().count(0) == 2
+
+    north_pro = out[out["Region"] == "North"].iloc[0]
+    assert int(north_pro["total_orders"]) == 2
+    assert float(north_pro["units_sold"]) == 5.0
+    assert float(north_pro["total_revenue"]) == 50.0
+    assert float(north_pro["total_profit"]) == 30.0
+    assert float(north_pro["total_returns"]) == 2.0
+
+    null_both = out[out["Region"].isna() & out["Occupation"].isna()].iloc[0]
+    assert int(null_both["total_orders"]) == 1
+    assert float(null_both["units_sold"]) == 5.0
+    assert float(null_both["total_returns"]) == 0.0
+
+    null_region_skilled = out[out["Region"].isna() & (out["Occupation"] == "Skilled")].iloc[0]
+    assert int(null_region_skilled["total_orders"]) == 1
+    assert pd.isna(null_region_skilled["units_sold"])
+    assert float(null_region_skilled["total_returns"]) == 0.0
+
+
+def test_dag_executor_left_join_joined_port_preserves_unmatched_nulls():
+    """
+    Left join connected via source_handle='joined' to Custom SQL Step must pass all
+    left-joined rows (including unmatched NULLs), while split join / matched handle still
+    pass matched rows only.
+    """
+    from backend.app.engine.execution.step_executor import NodeStepExecutor
+
+    df_sales = pd.DataFrame({
+        "ProductKey": [101, 102, 103],
+        "TerritoryKey": [1, 1, 2],
+        "OrderNumber": ["SO1", "SO2", "SO3"],
+        "OrderQuantity": [2, 3, 4],
+        "ProductPrice": [10.0, 20.0, 30.0],
+        "ProductCost": [5.0, 10.0, 15.0],
+        "Region": ["West", "East", None],
+    })
+    df_returns = pd.DataFrame({
+        "ProductKey": [101],
+        "TerritoryKey": [1],
+        "total_returns": [1.0],
+    })
+    sql_query = """
+    SELECT
+      Region,
+      COUNT(DISTINCT OrderNumber) AS total_orders,
+      SUM(OrderQuantity) AS units_sold,
+      ROUND(SUM(OrderQuantity * ProductPrice), 2) AS total_revenue,
+      ROUND(SUM(OrderQuantity * (ProductPrice - ProductCost)), 2) AS total_profit,
+      COALESCE(MAX(total_returns), 0) AS total_returns
+    FROM df
+    GROUP BY Region
+    """
+
+    nodes = [
+        WorkflowNode(id="sales", recipe_id="csv_loader", config={"dataframe": df_sales}),
+        WorkflowNode(id="returns", recipe_id="csv_loader", config={"dataframe": df_returns}),
+        WorkflowNode(
+            id="join_left",
+            recipe_id="dataset_join",
+            config={
+                "join_type": "left",
+                "conditions": [
+                    {"left": "ProductKey", "right": "ProductKey"},
+                    {"left": "TerritoryKey", "right": "TerritoryKey"},
+                ],
+            },
+        ),
+        WorkflowNode(id="sql_from_joined", recipe_id="sql_step", config={"query": sql_query}),
+        WorkflowNode(id="sql_from_matched", recipe_id="sql_step", config={"query": sql_query}),
+        WorkflowNode(
+            id="join_split",
+            recipe_id="dataset_join",
+            config={"join_type": "split", "on": "ProductKey"},
+        ),
+        WorkflowNode(id="sql_from_split_joined", recipe_id="sql_step", config={"query": sql_query}),
+    ]
+    edges = [
+        WorkflowEdge(source="sales", target="join_left", source_handle="output", target_handle="left"),
+        WorkflowEdge(source="returns", target="join_left", source_handle="output", target_handle="right"),
+        WorkflowEdge(source="join_left", target="sql_from_joined", source_handle="joined", target_handle="input"),
+        WorkflowEdge(source="join_left", target="sql_from_matched", source_handle="matched", target_handle="input"),
+        WorkflowEdge(source="sales", target="join_split", source_handle="output", target_handle="left"),
+        WorkflowEdge(source="returns", target="join_split", source_handle="output", target_handle="right"),
+        WorkflowEdge(source="join_split", target="sql_from_split_joined", source_handle="joined", target_handle="input"),
+    ]
+
+    exec_id = "test_dag_joined_left_and_split"
+    res = DAGExecutor.execute_workflow(execution_id=exec_id, workflow=WorkflowGraph(nodes=nodes, edges=edges))
+    assert res.status == "SUCCESS"
+
+    # source_handle='joined' on left join receives all 3 rows (including 2 unmatched NULL total_returns)
+    sql_joined_df = NodeStepExecutor.load_node_output(exec_id, "sql_from_joined")["dataframe"]
+    assert len(sql_joined_df) == 3
+    assert int(sql_joined_df["total_orders"].sum()) == 3
+    assert float(sql_joined_df["units_sold"].sum()) == 9.0
+    assert float(sql_joined_df["total_revenue"].sum()) == 200.0
+    assert float(sql_joined_df["total_profit"].sum()) == 100.0
+    assert int((sql_joined_df["total_returns"] == 0).sum()) == 2
+
+    # source_handle='matched' on left join still yields matched rows only (1 row)
+    sql_matched_df = NodeStepExecutor.load_node_output(exec_id, "sql_from_matched")["dataframe"]
+    assert len(sql_matched_df) == 1
+    assert float(sql_matched_df["units_sold"].sum()) == 2.0
+
+    # source_handle='joined' on split join yields matched rows only (1 row)
+    sql_split_df = NodeStepExecutor.load_node_output(exec_id, "sql_from_split_joined")["dataframe"]
+    assert len(sql_split_df) == 1
+    assert float(sql_split_df["units_sold"].sum()) == 2.0
+
+
+@pytest.mark.asyncio
+async def test_step_executor_left_join_joined_port_preserves_unmatched_nulls():
+    """
+    NodeStepExecutor.execute_node_step must pass the full left-joined DataFrame (not
+    matched_dataframe) across source_handle='joined' into a downstream Custom SQL Step.
+    """
+    import uuid
+    import shutil
+    from backend.app.engine.execution.step_executor import NodeStepExecutor
+    from backend.app.infrastructure.storage.storage_manager import storage_manager
+
+    session_id = f"test_left_join_sql_{uuid.uuid4().hex[:8]}"
+    try:
+        df_sales = pd.DataFrame({
+            "ProductKey": [101, 102, 103],
+            "OrderNumber": ["SO1", "SO2", "SO3"],
+            "OrderQuantity": [2, 3, 4],
+            "ProductPrice": [10.0, 20.0, 30.0],
+            "Region": ["West", "East", None],
+        })
+        df_returns = pd.DataFrame({
+            "ProductKey": [101],
+            "total_returns": [1.0],
+        })
+
+        NodeStepExecutor.save_node_output(session_id, "n_sales", "csv_loader", {"dataframe": df_sales})
+        NodeStepExecutor.save_node_output(session_id, "n_ret", "csv_loader", {"dataframe": df_returns})
+
+        nodes = [
+            {"id": "n_sales", "recipe_id": "csv_loader"},
+            {"id": "n_ret", "recipe_id": "csv_loader"},
+            {"id": "n_join", "recipe_id": "dataset_join"},
+            {"id": "n_sql", "recipe_id": "sql_step"},
+        ]
+        edges = [
+            {"source": "n_sales", "target": "n_join", "source_handle": "output", "target_handle": "left"},
+            {"source": "n_ret", "target": "n_join", "source_handle": "output", "target_handle": "right"},
+            {"source": "n_join", "target": "n_sql", "source_handle": "joined", "target_handle": "input"},
+        ]
+        node_configs = {
+            "n_join": {
+                "join_type": "left",
+                "conditions": [{"left": "ProductKey", "right": "ProductKey"}],
+            },
+            "n_sql": {
+                "query": """
+                    SELECT
+                      Region,
+                      COUNT(DISTINCT OrderNumber) AS total_orders,
+                      SUM(OrderQuantity) AS units_sold,
+                      COALESCE(MAX(total_returns), 0) AS total_returns
+                    FROM df
+                    GROUP BY Region
+                """
+            },
+        }
+
+        resp = await NodeStepExecutor.execute_node_step(
+            target_node_id="n_sql",
+            nodes=nodes,
+            edges=edges,
+            node_configs=node_configs,
+            session_id=session_id,
+        )
+        assert resp.success is True, f"Failed: {resp.error_message}"
+        assert resp.row_count == 3
+
+        sql_df = NodeStepExecutor.load_node_output(session_id, "n_sql")["dataframe"]
+        assert float(sql_df["units_sold"].sum()) == 9.0
+        assert int(sql_df["total_orders"].sum()) == 3
+        assert int((sql_df["total_returns"] == 0).sum()) == 2
+    finally:
+        sdir = storage_manager.get_absolute_path("test_sessions") / session_id
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+
+
+
 
 
 
