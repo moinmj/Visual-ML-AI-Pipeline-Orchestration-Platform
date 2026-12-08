@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.app.core.logging import logger
 from backend.app.recipes.base.registry import recipe_registry
-from backend.app.recommendation.workflow_builder import clarify, planner
+from backend.app.recommendation.workflow_builder import clarify, planner, spec
 from backend.app.recommendation.workflow_builder.checker import (_HINT_WORDS, CheckResult, _model_step,
                                                                  check_settings, column_errors, created_columns)
 from backend.app.recommendation.workflow_builder.context import (MAX_COLUMNS_IN_PROMPT, _declared_columns,
@@ -222,8 +222,36 @@ CONFIGURE_FORMAT = (
     '"config": {<ONLY the settings to change, with their new values>}, '
     '"explanation": "1-3 sentences: what the new settings do and why", '
     '"needs_setup": [{"field": "...", "why": "..."}], '
-    '"asks_for_new_steps": true|false, "new_steps": "what the request wants after this node, or null"}'
+    '"asks_for_new_steps": true|false, "new_steps": "what the request wants after this node, or null", '
+    '"understood": [{"does": "one thing the request asks of this node", "fields": ["the settings you changed for it"]}], '
+    '"ambiguities": [{"question": "...", "reason": "...", "options": ["..."], "blocking": true|false, "default": "..."}]}'
 )
+
+
+def configure_coverage(reply: Dict[str, Any], accepted: Dict[str, Any], setup_fields: Set[str]
+                       ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Every thing the request asks of the node ('understood') must be done by a changed setting,
+    be waiting in needs_setup, or be a later step. (status per item, problems for the LLM)."""
+    later = reply.get("asks_for_new_steps") is True
+    status, problems = [], []
+    for item in reply.get("understood") or []:
+        if not isinstance(item, dict) or not str(item.get("does") or "").strip():
+            continue
+        does = str(item["does"]).strip()[:200]
+        fields = [str(f) for f in item.get("fields") or [] if str(f).strip()]
+        if any(f in accepted for f in fields):
+            state = "changed"
+        elif any(f in setup_fields for f in fields):
+            state = "needs_setup"
+        elif not fields and later:
+            state = "later_step"
+        else:
+            state = "not_done"
+            problems.append(f"'{does}' changed no setting"
+                            + (f" ({', '.join(fields)} were not accepted)" if fields else "")
+                            + ". Set the setting(s) that do it, or mark it as a later step (asks_for_new_steps).")
+        status.append({"does": does, "fields": fields, "status": state})
+    return status, problems
 
 
 def _param_lines(props: Dict[str, Any], required: Set[str]) -> str:
@@ -256,7 +284,10 @@ def configure_prompt(query: str, ctx: Dict[str, Any], input_cols: List[Dict[str,
         "secret already set: never output it.\n"
         "4. If the request asks for things AFTER this node (sending, reporting, another model, explaining), set "
         "asks_for_new_steps=true and describe them in new_steps; do not try to do them with this node.\n"
-        "5. Set clear=false with 1-3 questions only when the request is gibberish or cannot apply to this node."
+        "5. Set clear=false with 1-3 questions only when the request is gibberish or cannot apply to this node.\n"
+        "6. In understood, list every thing the request asks of this node, each with the settings you changed for it. "
+        "In ambiguities list only open choices that change the result (blocking=true) with the default you would "
+        "pick; never ask what you can decide from the parameters and the data."
     )
     user = (
         f"Request: {query}\n\n"
@@ -336,23 +367,31 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
         qs = clarify.llm_questions({"source": "llm", "clear": False, "questions": reply.get("questions")})
         return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
                        message="A detail decides how this node is set up.")
+    understood = spec.normalize_spec({"ambiguities": reply.get("ambiguities")})
+    qs = spec.resolve_spec(understood, None, answers)
+    if qs:
+        return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
+                       message="A detail decides how this node is set up.")
 
     in_set = set(in_names) if columns_known and in_names else None
     new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
     repairs = 0
-    while not r.ok and repairs < MAX_REPAIRS:
+    items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
+    while (not r.ok or gaps) and repairs < MAX_REPAIRS:
         repairs += 1
         fix = (user + "\n\nYour previous reply:\n" + json.dumps(reply, default=str)[:3000]
-               + "\n\nIt has these problems; return the corrected JSON in the same format:\n- " + "\n- ".join(r.all_errors()[:15]))
+               + "\n\nIt has these problems; return the corrected JSON in the same format:\n- "
+               + "\n- ".join((r.all_errors() + gaps)[:15]))
         res2 = planner._llm(system, fix, 1500)
         again = planner._parse(res2.get("content"))
         if again is None:
             break
         reply, res = again, res2
         new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
+        items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
 
     status = "ok"
-    warnings = list(r.warnings)
+    warnings = list(understood.get("assumptions") or []) + list(r.warnings)
     if not r.ok:
         status = "partial"
         for nid, field, col in r.column_errors:
@@ -371,10 +410,16 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
     extra = clarify.before_you_run(steps, [])
     if extra:
         explanation = f"{explanation}\n\n{extra}" if explanation else extra
+    items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
+    if gaps:
+        status = "partial"
+        warnings.extend(f"Not done: {i['does']}." for i in items if i["status"] == "not_done")
     out = _status(status, mode, node_id=node["id"], recipe_id=node["recipe_id"], config=new_cfg, changes=changes,
                   explanation=explanation, needs_setup=r.needs_setup, setup_steps=steps, warnings=warnings,
                   repairs=repairs, input_columns=in_names, columns_known=columns_known,
-                  llm_generated=True, provider_used=res.get("provider_used"))
+                  llm_generated=True, provider_used=res.get("provider_used"),
+                  understanding={"goal": str(query).split("\n\nClarifications")[0][:300], "changes": items,
+                                 "assumptions": list(understood.get("assumptions") or [])})
     if reply.get("asks_for_new_steps") is True:
         out["suggest_mode"] = "extend_from_node"
         out["suggest_message"] = ("This request also asks for new steps after this node"

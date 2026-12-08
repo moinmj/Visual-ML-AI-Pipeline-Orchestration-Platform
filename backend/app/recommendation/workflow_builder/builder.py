@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.app.core.logging import logger
 from backend.app.recommendation.workflow_builder import catalog as cat
-from backend.app.recommendation.workflow_builder import clarify, planner
+from backend.app.recommendation.workflow_builder import clarify, planner, spec
 from backend.app.recommendation.workflow_builder.checker import check_plan
 from backend.app.recommendation.workflow_builder.context import check_source, read_source
 from backend.app.recommendation.workflow_builder.layout import finish_edges, layout
@@ -102,11 +102,17 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
     query, hints = clarify.apply_answers(str(query), answers, dict(hints or {}))
 
     # ── 2. understand ──
-    intent = planner.understand_request(query, infos)
+    intent = spec.normalize_spec(planner.understand_request(query, infos))
     for k in ("target_column", "task_type", "time_column"):
         if (hints or {}).get(k):
             intent[k] = hints[k]
+    known = clarify._known_columns(infos)
+    spec_questions = spec.resolve_spec(intent, [str(c["name"]) for c in known] if known else None, answers)
     questions = clarify.gate(intent, infos, answers, query)
+    if not any(q.get("field") == "ml_anyway" for q in questions):
+        seen = {q["question"].lower() for q in questions}
+        questions += [q for q in spec_questions if q["question"].lower() not in seen]
+    questions = questions[:4]
     if questions:
         return _status("needs_clarification", questions=questions, pattern=intent.get("pattern"),
                        message="A few details decide how this pipeline is built.")
@@ -131,14 +137,18 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
     def _check(p: Dict[str, Any]):
         if prefill is not None:
             prefill(p)
-        return check_plan(p, sources, infos, query, reserved_ids=set(reserved_ids),
-                          new_source_recipes=set(new_source_recipes), targets_ok=targets_ok)
+        r = check_plan(p, sources, infos, query, reserved_ids=set(reserved_ids),
+                       new_source_recipes=set(new_source_recipes), targets_ok=targets_ok)
+        # Every step of the understood request must be built (or declared unsupported).
+        r.step_status, r.coverage_problems = spec.coverage(intent["steps"], p, {n["id"] for n in r.nodes})
+        return r
 
     checked = _check(plan)
     repairs = 0
-    while not checked.ok and repairs < MAX_REPAIRS:
+    while (not checked.ok or checked.coverage_problems) and repairs < MAX_REPAIRS:
         repairs += 1
-        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors(), max_tokens)
+        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors() + checked.coverage_problems,
+                                           max_tokens)
         if fixed is None:
             break
         plan = fixed
@@ -166,6 +176,10 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
                            warnings=warnings)
 
     unsupported = [str(u)[:200] for u in plan.get("unsupported") or [] if str(u).strip()]
+    step_status, _ = spec.coverage(intent["steps"], plan, {n["id"] for n in checked.nodes})
+    for s in step_status:
+        if s["status"] == "missing":    # still not built after the repairs: say so, never drop it silently
+            unsupported.append(f"{s['id']}: {s['does']} (not built; add it on the canvas)"[:200])
     if unsupported:
         status = "partial"
     source_ids = [s["node_id"] for s in sources]
@@ -203,6 +217,7 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
         setup_steps=steps,
         unsupported=unsupported,
         merges=merges,
+        understanding=spec.understanding(intent, step_status),
         warnings=warnings,
         repairs=repairs,
         sources=[{"node_id": i["node_id"], "recipe_id": i["recipe_id"], "label": i.get("label"),
