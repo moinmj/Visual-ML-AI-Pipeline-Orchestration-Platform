@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.app.core.logging import logger
 from backend.app.recommendation.workflow_builder import catalog as cat
-from backend.app.recommendation.workflow_builder import clarify, planner, spec
+from backend.app.recommendation.workflow_builder import clarify, dryrun, planner, spec
 from backend.app.recommendation.workflow_builder.checker import check_plan
 from backend.app.recommendation.workflow_builder.context import check_source, read_source
 from backend.app.recommendation.workflow_builder.layout import finish_edges, layout
@@ -68,17 +68,18 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
     from backend.app.core.tenant_context import with_tenant_config
     problems: List[Dict[str, str]] = []
     infos: List[Dict[str, Any]] = []
+    frames: Dict[str, Any] = {}          # row samples for the dry run; never sent to the LLM
     for s in sources:
         recipe, found = check_source(s)
         problems.extend(found)
         if recipe is None or found:
             continue
         run_cfg = decrypt_node_config_secrets(with_tenant_config(s["config"]))
-        infos.append(read_source(s, recipe, run_cfg))
+        infos.append(read_source(s, recipe, run_cfg, frames=frames))
     if problems:
         return _status("needs_source_config", missing_fields=problems,
                        message="Some sources are not fully configured.")
-    built = run_stages(query, sources, infos, hints, answers)
+    built = run_stages(query, sources, infos, hints, answers, frames=frames)
     if as_sub_workflow and built.get("recommended_dag"):
         from backend.app.recommendation.workflow_builder.subflow import split_into_sub_workflow
         built = split_into_sub_workflow(built, sources, query, sub_workflow_name)
@@ -88,11 +89,13 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
 def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, Any]],
                hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
                reserved_ids: Any = frozenset(), canvas_note: str = "",
-               new_source_recipes: Any = frozenset(), prefill: Optional[Any] = None) -> Dict[str, Any]:
+               new_source_recipes: Any = frozenset(), prefill: Optional[Any] = None,
+               frames: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Stages 2-6 onto ready sources (infos = their summaries). extend_from_node passes the node
     it continues from as the one source, the other canvas ids as reserved_ids, a note on the
     pipeline already in front of it, the source recipes the request asks to add
-    (new_source_recipes) and prefill(plan), which fills those new sources before each check."""
+    (new_source_recipes) and prefill(plan), which fills those new sources before each check.
+    frames: row samples of the start nodes; a plan that passes the checks is dry-run on them."""
     answers = clarify.clean_answers(answers)
     if not answers:
         questions = clarify.precheck(query)
@@ -143,19 +146,31 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
         r.step_status, r.coverage_problems = spec.coverage(intent["steps"], p, {n["id"] for n in r.nodes})
         return r
 
+    def _try(r) -> Optional[Dict[str, Any]]:
+        """Stage 5b: a plan that passes the checks is run on the sample data."""
+        if not frames or not r.ok or r.coverage_problems:
+            return None
+        return dryrun.dry_run(r.nodes, r.edges, frames, [s["node_id"] for s in sources])
+
     checked = _check(plan)
+    tried = _try(checked)
     repairs = 0
-    while (not checked.ok or checked.coverage_problems) and repairs < MAX_REPAIRS:
+    while (not checked.ok or checked.coverage_problems or (tried or {}).get("problems")) and repairs < MAX_REPAIRS:
         repairs += 1
-        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors() + checked.coverage_problems,
-                                           max_tokens)
+        problems = checked.all_errors() + checked.coverage_problems + list((tried or {}).get("problems") or [])
+        fixed, _ = planner.repair_pipeline(system, user, plan, problems, max_tokens)
         if fixed is None:
             break
         plan = fixed
         checked = _check(plan)
+        tried = _try(checked)
 
     status = "ok"
     warnings = list(intent.get("assumptions") or []) + list(checked.warnings)
+    if tried and tried.get("problems"):
+        status = "partial"           # still fails on the sample after the repairs: show it, flagged
+        warnings.extend(tried["problems"])
+    warnings.extend((tried or {}).get("warnings") or [])
     if not checked.ok:
         status = "partial"
         # Columns still unknown after repair: clear them and ask the user, instead of failing.
@@ -218,6 +233,10 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
         unsupported=unsupported,
         merges=merges,
         understanding=spec.understanding(intent, step_status),
+        dry_run=dryrun.summary_for_user(tried) if tried else {
+            "status": "skipped",
+            "reason": "No sample data: the sources are triggers, outside services or could not be read." if not frames
+            else "The draft did not pass the checks, so it was not tried."},
         warnings=warnings,
         repairs=repairs,
         sources=[{"node_id": i["node_id"], "recipe_id": i["recipe_id"], "label": i.get("label"),

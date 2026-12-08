@@ -257,9 +257,11 @@ def _declared_columns(node_id: str, rid: str, config: Dict[str, Any]) -> List[st
         return []
 
 
-def read_source(source: Dict[str, Any], recipe: Any, run_config: Dict[str, Any]) -> Dict[str, Any]:
+def read_source(source: Dict[str, Any], recipe: Any, run_config: Dict[str, Any],
+                frames: Optional[Dict[str, pd.DataFrame]] = None) -> Dict[str, Any]:
     """Columns and summary for one ready source. run_config is the config with the tenant and
-    decrypted credentials, used only to run the source; it is never shown to the LLM."""
+    decrypted credentials, used only to run the source; it is never shown to the LLM.
+    frames: when given, gets a sample of the rows read (for the dry run; never put in a prompt)."""
     node_id = str(source["node_id"])
     meta = recipe_registry.get_metadata(recipe.recipe_id)
     info: Dict[str, Any] = {
@@ -269,6 +271,9 @@ def read_source(source: Dict[str, Any], recipe: Any, run_config: Dict[str, Any])
     if _runnable(meta):
         try:
             df = _run_source(recipe, run_config)
+            if frames is not None:
+                from backend.app.recommendation.workflow_builder.dryrun import sample
+                frames[node_id] = sample(df)
             info.update(summarize_dataframe(df))
             info["column_source"] = "data"
             return info
@@ -279,6 +284,9 @@ def read_source(source: Dict[str, Any], recipe: Any, run_config: Dict[str, Any])
     if recipe.recipe_id == "manual_data_entry":
         rows = (source.get("config") or {}).get("data")
         if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            if frames is not None:
+                from backend.app.recommendation.workflow_builder.dryrun import sample
+                frames[node_id] = sample(pd.DataFrame(rows))
             info.update(summarize_dataframe(pd.DataFrame(rows)))
             info["column_source"] = "data"
             return info
