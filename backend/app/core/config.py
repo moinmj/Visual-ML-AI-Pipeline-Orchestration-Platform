@@ -146,6 +146,9 @@ class Settings(BaseSettings):
     AGENT_MAX_WORKERS: int = Field(default=2, ge=1)
     AGENT_MAX_QUEUED: int = Field(default=16, ge=0)
     AGENT_MAX_GROQ_CONCURRENT: int = Field(default=8, ge=1)
+    # Most attempts one agent run may use when a target score was set and is not reached
+    # within the caller's own max_attempts (the search is extended up to this many).
+    AGENT_HARD_MAX_ATTEMPTS: int = Field(default=5, ge=1)
 
 
 

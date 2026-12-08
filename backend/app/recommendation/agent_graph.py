@@ -56,9 +56,13 @@ from backend.app.recommendation.agent_telemetry import telemetry_run, timed, tra
 from backend.app.recommendation.pipeline_families import (
     FAMILIES,
     SUPERVISED_TASK_TYPES,
+    default_target_metric,
     metric_direction,
+    normalize_target_score,
     rank_key,
     score_attempt,
+    target_direction,
+    valid_target_metrics,
 )
 
 _MAX_TRACE_METRICS = 12
@@ -114,6 +118,55 @@ def _llm_steps(workflow: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
 
 def _pipeline_text(workflow: Dict[str, Any]) -> str:
     return " -> ".join(node["recipe_id"] for node in workflow.get("nodes", []))
+
+
+def _meets(value: float, target: float, direction: str) -> bool:
+    """True when ``value`` reaches the user's target (>= for 'max' metrics, <= for 'min')."""
+    return value >= target if direction == "max" else value <= target
+
+
+def _target_gap(value: Optional[float], target: float, direction: str) -> Optional[float]:
+    """How far short of the target (0 when reached, None when the metric was not reported)."""
+    if value is None:
+        return None
+    short = (target - value) if direction == "max" else (value - target)
+    return round(max(0.0, short), 6)
+
+
+def _resolve_target(state: Dict[str, Any], task_type: str) -> Dict[str, Any]:
+    """Turn the caller's raw target score into the metric, direction and attempt cap to use.
+
+    Runs after planning because the default metric depends on the detected problem type.
+    """
+    raw = state.get("target_score_requested")
+    if raw is None:
+        return {"target_score": None}
+    allowed = valid_target_metrics(task_type)
+    metric = state.get("target_metric_requested") or default_target_metric(task_type)
+    if not allowed or metric is None:
+        label = FAMILIES[task_type].label if task_type in FAMILIES else task_type
+        return {
+            "target_score": None,
+            "target_note": f"{label} has no comparable metric, so the target score was ignored.",
+        }
+    if metric not in allowed:
+        raise AgentPlanningError(
+            f"Target metric '{metric}' is not reported for {task_type} problems. "
+            f"Choose one of: {', '.join(allowed)}."
+        )
+    try:
+        score = normalize_target_score(metric, float(raw))
+    except ValueError as exc:
+        raise AgentPlanningError(str(exc)) from exc
+    hard_max = max(
+        int(state["max_attempts"]), int(getattr(settings, "AGENT_HARD_MAX_ATTEMPTS", 5))
+    )
+    return {
+        "target_score": score,
+        "target_metric": metric,
+        "target_direction": target_direction(task_type, metric),
+        "hard_max_attempts": hard_max,
+    }
 
 
 def _diff_pipelines(
@@ -246,6 +299,7 @@ async def _review_attempt(
     explore_all_attempts: bool = False,
     repeat_feedback: Optional[str] = None,
     priority_recipes: Optional[List[str]] = None,
+    target: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     final_attempt = attempt_number >= max_attempts
     tools, recipe_tools = _review_tools(
@@ -270,6 +324,21 @@ async def _review_attempt(
         )
     else:
         phase = "This is not the final attempt: revise the pipeline when results are not good. You may only accept early, not reject early."
+    target_text = ""
+    if target:
+        target_text = (
+            f" The user set a target: {target['metric']} must be "
+            f"{'at least' if target['direction'] == 'max' else 'at most'} {target['score']}. "
+            f"Best so far: {target.get('best_value')} (still short by {target.get('gap')}). "
+            "Propose a pipeline likely to close that gap: build on what the history shows worked "
+            "and avoid what did not."
+        )
+        if target.get("extended"):
+            target_text += (
+                f" The user's own budget of {target['requested_max_attempts']} attempts is used up "
+                f"without reaching the target, so the search was extended; the absolute limit is "
+                f"{max_attempts} attempts."
+            )
     system_message = (
         f"You are the evaluation and revision controller for a {family_label} pipeline "
         f"(problem type '{task_type}'). Judge the latest and best candidates using the user's "
@@ -284,6 +353,7 @@ async def _review_attempt(
         "parameters are bound by the server. Call ask_user only if the objective cannot be "
         "judged safely. "
         + phase
+        + target_text
     )
     payload: Dict[str, Any] = {
         "request": user_request,
@@ -295,6 +365,8 @@ async def _review_attempt(
     }
     if repeat_feedback:
         payload["rejected_proposal"] = repeat_feedback
+    if target:
+        payload["user_target"] = target
     messages = [
         {"role": "system", "content": system_message},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=True, default=str)},
@@ -518,6 +590,15 @@ class PipelineAgentState(TypedDict, total=False):
     repeat_feedback: Optional[str]
     repeat_retries: int
     rejected_proposals: List[Dict[str, Any]]
+    # user-set target score
+    target_score_requested: Optional[float]
+    target_metric_requested: Optional[str]
+    target_score: Optional[float]
+    target_metric: Optional[str]
+    target_direction: str
+    hard_max_attempts: int
+    target_note: Optional[str]
+    target_met: bool
 
 
 def _review_context_for(
@@ -576,6 +657,7 @@ async def _plan_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     workflow = WorkflowGraph(**plan["workflow"])
     target_column = plan.get("target_column")
     task_type = plan.get("task_type", "classification")
+    target_state = _resolve_target(state, task_type)
     reasons = {
         item["recipe_id"]: item["reason"]
         for item in plan.get("recipe_reasons") or []
@@ -602,6 +684,8 @@ async def _plan_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
         "repeat_feedback": None,
         "repeat_retries": 0,
         "rejected_proposals": [],
+        "target_met": False,
+        **target_state,
     }
 
 
@@ -638,6 +722,29 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     ]
     attempt_number = state["attempt_number"] + 1
     score, score_metric, score_value, metric_rank = score_attempt(metrics, task_type)
+    # With a user target, attempts are compared on that metric, so "best so far" and the
+    # stop check mean the same thing.
+    target_score = state.get("target_score")
+    target_metric = state.get("target_metric")
+    target_dir = state.get("target_direction") or "max"
+    target_check = None
+    if target_score is not None and target_metric:
+        value = metrics.get(target_metric)
+        if value is not None:
+            score = value if target_dir == "max" else -value
+            score_metric, score_value, metric_rank = target_metric, value, 0
+        target_check = {
+            "metric": target_metric,
+            "target": target_score,
+            "value": value,
+            "direction": target_dir,
+            "met": bool(
+                value is not None
+                and result.status == "SUCCESS"
+                and _meets(value, target_score, target_dir)
+            ),
+            "gap": _target_gap(value, target_score, target_dir),
+        }
     workflow_dump = workflow.model_dump()
     llm_steps = _llm_steps(workflow_dump)
 
@@ -651,6 +758,7 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
         "latency_ms": exec_ms,
         "score_metric": score_metric,
         "score_value": score_value,
+        "target_check": target_check,
         "node_latency_ms": [
             {
                 "node_id": node.node_id,
@@ -672,6 +780,8 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     }
     if failure_messages:
         history_entry["errors"] = failure_messages
+    if target_check:
+        history_entry["target_check"] = target_check
 
     best = state.get("best_candidate")
     became_best = False
@@ -706,7 +816,10 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
     trace = list(state.get("iteration_trace") or [])
     previous_workflow = trace[-1]["workflow"] if trace else None
     reasons = state.get("pending_reasons") or {}
-    direction = metric_direction(task_type, score_metric)
+    if target_check and score_metric == target_metric:
+        direction = target_dir
+    else:
+        direction = metric_direction(task_type, score_metric)
     trace.append(
         {
             "iteration": attempt_number,
@@ -741,6 +854,7 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
                 else None
             ),
             "best_so_far": became_best,
+            "target_check": target_check,
             "review": None,
             "workflow": workflow_dump,
         }
@@ -754,7 +868,45 @@ async def _execute_pipeline(state: PipelineAgentState) -> Dict[str, Any]:
         "iteration_trace": trace,
         "repeat_retries": 0,
         "repeat_feedback": None,
+        "target_met": bool(target_check and target_check["met"]),
     }
+
+
+@timed
+async def _accept_on_target(state: PipelineAgentState) -> Dict[str, Any]:
+    """The latest attempt reached the user's target: finish without calling the reviewer."""
+    trace = [dict(item) for item in state.get("iteration_trace") or []]
+    check = trace[-1]["target_check"]
+    reason = (
+        f"Target reached at attempt {state['attempt_number']}: {check['metric']} = "
+        f"{_fmt(check['value'])} meets the required {_fmt(check['target'])}. "
+        "The search stopped without using the remaining attempts."
+    )
+    trace[-1]["review"] = {
+        "decision": "finish",
+        "critique": None,
+        "hypothesis": None,
+        "expected_effect": None,
+        "finish_reason": reason,
+        "accepted": True,
+        "reviewer_best_attempt": state["attempt_number"],
+        "proposed_next": [],
+        "decided_by": "target_check",
+    }
+    return {
+        "review": {
+            "action": "finish",
+            "accepted": True,
+            "reason": reason,
+            "best_attempt": state["attempt_number"],
+            "reflection": {},
+        },
+        "iteration_trace": trace,
+    }
+
+
+def _route_after_execution(state: PipelineAgentState) -> str:
+    return "accept_on_target" if state.get("target_met") else "evaluator_reviser_agent"
 
 
 @timed
@@ -766,6 +918,25 @@ async def _evaluate_candidate(state: PipelineAgentState) -> Dict[str, Any]:
     ]
     priority = trait_priority_recipes((state.get("review_context") or {}).get("dataset_traits"))
     priority += [recipe_id for recipe_id in used if recipe_id not in priority]
+    target_score = state.get("target_score")
+    target_metric = state.get("target_metric")
+    effective_max = state["max_attempts"]
+    target_info = None
+    if target_score is not None and target_metric:
+        # Target unmet (otherwise the run would already have stopped): the caller's budget is a
+        # starting point, and the search may extend up to the hard cap, keeping all the history.
+        direction = state.get("target_direction") or "max"
+        effective_max = max(effective_max, state.get("hard_max_attempts") or effective_max)
+        best_value = ((state.get("best_candidate") or {}).get("metrics") or {}).get(target_metric)
+        target_info = {
+            "metric": target_metric,
+            "score": target_score,
+            "direction": direction,
+            "best_value": None if best_value is None else round(best_value, 6),
+            "gap": _target_gap(best_value, target_score, direction),
+            "requested_max_attempts": state["max_attempts"],
+            "extended": state["attempt_number"] >= state["max_attempts"],
+        }
     kwargs = dict(
         dataset_context=state["review_context"],
         user_request=state["user_request"],
@@ -773,14 +944,16 @@ async def _evaluate_candidate(state: PipelineAgentState) -> Dict[str, Any]:
         task_type=state.get("task_type", "classification"),
         history=state["history"],
         attempt_number=state["attempt_number"],
-        max_attempts=state["max_attempts"],
+        max_attempts=effective_max,
     )
     # Only pass the newer arguments when they are set and the reviewer accepts them, so simple
     # review stubs (tests, custom reviewers) keep working.
     optional = {
-        "explore_all_attempts": bool(state.get("explore_all_attempts")),
+        # With a target the reviewer may not stop early: only reaching the target stops the run.
+        "explore_all_attempts": bool(state.get("explore_all_attempts")) or target_info is not None,
         "repeat_feedback": state.get("repeat_feedback"),
         "priority_recipes": priority,
+        "target": target_info,
     }
     parameters = inspect.signature(_review_attempt).parameters
     accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
@@ -907,11 +1080,19 @@ def build_selection_explanation(
     best: Optional[Dict[str, Any]],
     review: Dict[str, Any],
     selected_by: str,
+    target_metric: Optional[str] = None,
+    target_dir: str = "max",
 ) -> Dict[str, Any]:
     """Deterministic account of why the final pipeline was chosen over the other iterations."""
     family = FAMILIES.get(task_type)
     metrics = family.score_metrics if family else ()
-    if metrics:
+    if target_metric:
+        rule = (
+            f"The user set a target for {target_metric}, so successful iterations are ranked by "
+            f"{target_metric} ({'higher' if target_dir == 'max' else 'lower'} is better); "
+            "ties go to the earlier iteration."
+        )
+    elif metrics:
         rule = "Rank successful iterations by " + ", then ".join(
             f"{name} ({'higher' if direction == 'max' else 'lower'} is better)"
             for name, direction in metrics
@@ -1088,7 +1269,55 @@ async def _finalize_run(state: PipelineAgentState) -> Dict[str, Any]:
     elif best is not None and best.get("score") is None:
         selected_by = "as the latest successful iteration (no comparable metric)"
 
-    explanation = build_selection_explanation(task_type, trace, best, review, selected_by)
+    target_score = state.get("target_score")
+    target_metric = state.get("target_metric")
+    target_dir = state.get("target_direction") or "max"
+    if target_score is not None and target_metric:
+        best_value = ((best or {}).get("metrics") or {}).get(target_metric)
+        met = best_value is not None and _meets(best_value, target_score, target_dir)
+        attempts_used = len(state["attempts"])
+        requested_max = state["max_attempts"]
+        shared["target"] = {
+            "metric": target_metric,
+            "score": target_score,
+            "direction": target_dir,
+            "met": bool(met),
+            "best_attempt": (best or {}).get("attempt"),
+            "best_value": best_value,
+            "closest_gap": _target_gap(best_value, target_score, target_dir),
+            "requested_max_attempts": requested_max,
+            "hard_max_attempts": state.get("hard_max_attempts"),
+            "attempts_used": attempts_used,
+            "extended_beyond_requested": attempts_used > requested_max,
+        }
+        if not met:
+            # Deterministic verdict: the reviewer's own text cannot claim success.
+            reviewer_reason = decision.get("reason")
+            decision = {
+                "accepted": False,
+                "reason": (
+                    f"Target not reached: {target_metric} should be "
+                    f"{'at least' if target_dir == 'max' else 'at most'} {_fmt(target_score)} but the "
+                    f"closest of {attempts_used} attempt(s) was "
+                    + (
+                        f"attempt {(best or {}).get('attempt')} with {_fmt(best_value)} "
+                        f"(short by {_fmt(shared['target']['closest_gap'])})."
+                        if best_value is not None
+                        else "not measurable (the metric was never reported)."
+                    )
+                    + (f" Reviewer's note: {reviewer_reason}" if reviewer_reason else "")
+                ),
+            }
+
+    explanation = build_selection_explanation(
+        task_type,
+        trace,
+        best,
+        review,
+        selected_by,
+        target_metric=target_metric if target_score is not None else None,
+        target_dir=target_dir,
+    )
     shared["selection_explanation"] = explanation
 
     if best is None:
@@ -1133,6 +1362,13 @@ async def _finalize_run(state: PipelineAgentState) -> Dict[str, Any]:
         )
     if not saves_model:
         notes.append(f"{family.label} produces results tables rather than a reusable model; nothing is registered in MLflow.")
+    if state.get("target_note"):
+        notes.append(state["target_note"])
+    if state.get("target_score") is not None and shared.get("target", {}).get("best_value") is None:
+        notes.append(
+            f"The metric '{state.get('target_metric')}' was not reported by any successful attempt, "
+            "so the target could not be checked."
+        )
     validation_rows = None
     if best is not None and task_type in SUPERVISED_TASK_TYPES:
         validation_rows = (best.get("metrics") or {}).get("sample_size")
@@ -1192,6 +1428,7 @@ def build_pipeline_agent_graph():
     graph = StateGraph(PipelineAgentState)
     graph.add_node("planner_agent", _plan_pipeline)
     graph.add_node("execute_pipeline", _execute_pipeline)
+    graph.add_node("accept_on_target", _accept_on_target)
     graph.add_node("evaluator_reviser_agent", _evaluate_candidate)
     graph.add_node("revise_pipeline", _revise_pipeline)
     graph.add_node("finalize", _finalize_run)
@@ -1202,7 +1439,15 @@ def build_pipeline_agent_graph():
         _route_after_planning,
         {END: END, "execute_pipeline": "execute_pipeline"},
     )
-    graph.add_edge("execute_pipeline", "evaluator_reviser_agent")
+    graph.add_conditional_edges(
+        "execute_pipeline",
+        _route_after_execution,
+        {
+            "accept_on_target": "accept_on_target",
+            "evaluator_reviser_agent": "evaluator_reviser_agent",
+        },
+    )
+    graph.add_edge("accept_on_target", "finalize")
     graph.add_conditional_edges(
         "evaluator_reviser_agent",
         _route_after_evaluation,
@@ -1232,8 +1477,14 @@ async def run_pipeline_agent(
     requested_task_type: Optional[str] = None,
     column_roles: Optional[Dict[str, Any]] = None,
     explore_all_attempts: bool = False,
+    target_score: Optional[float] = None,
+    target_metric: Optional[str] = None,
 ) -> Dict[str, Any]:
     graph = build_pipeline_agent_graph()
+    attempt_cap = max_attempts
+    if target_score is not None:
+        # The run may extend past max_attempts, up to the hard cap, while the target is unmet.
+        attempt_cap = max(max_attempts, int(getattr(settings, "AGENT_HARD_MAX_ATTEMPTS", 5)))
     with telemetry_run() as telemetry:
         result = await graph.ainvoke(
             {
@@ -1246,8 +1497,10 @@ async def run_pipeline_agent(
                 "column_roles_override": column_roles,
                 "explore_all_attempts": explore_all_attempts,
                 "max_attempts": max_attempts,
+                "target_score_requested": target_score,
+                "target_metric_requested": target_metric,
             },
-            config={"recursion_limit": max_attempts * 6 + 12},
+            config={"recursion_limit": attempt_cap * 6 + 12},
         )
         final_result = result.get("final_result")
         if final_result is None:
