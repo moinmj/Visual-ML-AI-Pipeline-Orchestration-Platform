@@ -42,9 +42,9 @@ class AddWorkflowRecipe(BaseRecipe):
     recipe_id = "add_workflow"
     name = "Add Workflow"
     version = "1.0.0"
-    category = "flow_control"
-    group = "Ingestion & Orchestration"
-    subgroup = "Control Flow & Reliability"
+    category = "sub_workflow"
+    group = "Sub-Workflows"
+    subgroup = "Sub-Workflows"
     description = (
         "Runs another workflow (a sub-process with Workflow Inputs and Workflow Output steps) "
         "as a single step, between the step before it and the step after it."

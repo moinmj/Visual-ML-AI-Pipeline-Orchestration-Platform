@@ -22,9 +22,9 @@ class WorkflowStartRecipe(BaseRecipe):
     recipe_id = "workflow_start"
     name = "Workflow Inputs"
     version = "1.2.0"
-    category = "flow_control"
-    group = "Ingestion & Orchestration"
-    subgroup = "Control Flow & Reliability"
+    category = "sub_workflow"
+    group = "Sub-Workflows"
+    subgroup = "Sub-Workflows"
     description = (
         "First step of a sub-process: receives a table from the parent workflow. "
         "Give each Workflow Inputs step a name when the sub-process needs several tables. "

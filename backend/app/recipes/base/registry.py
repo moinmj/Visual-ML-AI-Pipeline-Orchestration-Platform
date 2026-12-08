@@ -190,9 +190,9 @@ _RECIPE_GROUPS: Dict[str, Tuple[str, str]] = {
     "retry_error_handler": ("Ingestion & Orchestration", "Control Flow & Reliability"),
     "batch_scheduler": ("Ingestion & Orchestration", "Control Flow & Reliability"),
     "dead_letter_queue": ("Ingestion & Orchestration", "Control Flow & Reliability"),
-    "workflow_start": ("Ingestion & Orchestration", "Control Flow & Reliability"),
-    "workflow_end": ("Ingestion & Orchestration", "Control Flow & Reliability"),
-    "add_workflow": ("Ingestion & Orchestration", "Control Flow & Reliability"),
+    "workflow_start": ("Sub-Workflows", "Sub-Workflows"),
+    "workflow_end": ("Sub-Workflows", "Sub-Workflows"),
+    "add_workflow": ("Sub-Workflows", "Sub-Workflows"),
 
     # Unsupervised & Dimensionality Reduction
     "clustering": ("Modeling", "Unsupervised & Dimensionality Reduction"),

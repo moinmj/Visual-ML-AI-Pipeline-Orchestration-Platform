@@ -128,8 +128,8 @@ def test_list_workflow_inputs_are_steps_with_id_recipe_label_category():
     assert steps[0] == {"id": "start_anchor_1", "recipe_id": "workflow_start",
                         "label": "Workflow Input 2 to sort", "category": "flow_control"}
     assert steps[1] == {"id": "start_anchor_2", "recipe_id": "workflow_start", "label": "From canvas",
-                        "category": "flow_control"}
-    assert steps[2]["id"] == "old" and steps[2]["label"] == "Workflow Inputs" and steps[2]["category"]
+                        "category": "sub_workflow"}
+    assert steps[2]["id"] == "old" and steps[2]["label"] == "Workflow Inputs" and steps[2]["category"] == "sub_workflow"
     assert len(steps) == 3
     assert _input_steps_of(SimpleNamespace(is_sub_workflow=False, nodes=wf.nodes)) == []
     assert WorkflowListItem.model_fields["workflow_inputs"].annotation.__args__[0].__origin__ is dict
@@ -141,4 +141,4 @@ def test_list_workflow_inputs_are_steps_with_id_recipe_label_category():
     )
     named_steps = _input_steps_of(named_wf)
     assert named_steps == [{"id": "s1", "recipe_id": "workflow_start",
-                            "label": "sales", "category": "flow_control", "name": "sales"}]
+                            "label": "sales", "category": "sub_workflow", "name": "sales"}]
