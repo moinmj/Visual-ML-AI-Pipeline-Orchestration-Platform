@@ -143,8 +143,43 @@ def column_errors(nid: str, config: Dict[str, Any], allowed: Set[str], keys: Opt
     return out
 
 
+def sql_output_columns(sql: Any) -> Set[str]:
+    """Column names a SELECT produces: its 'AS' names and plainly selected columns (a.b -> b).
+    '*' and expressions without a name add nothing. Best effort; never raises."""
+    text = str(sql or "")
+    m = re.search(r"\bselect\b(.*?)\bfrom\b", text, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return set()
+    items, depth, cur = [], 0, ""
+    for ch in m.group(1):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            items.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    items.append(cur)
+    out: Set[str] = set()
+    for item in items:
+        item = re.sub(r"^\s*distinct\s+", "", item.strip(), flags=re.IGNORECASE)
+        alias = re.search(r"\bas\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_ ]*?)[\"`\]]?\s*$", item, re.IGNORECASE)
+        if alias:
+            out.add(alias.group(1).strip())
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?", item):
+            out.add(item.split(".")[-1])
+    return out
+
+
 def created_columns(config: Dict[str, Any]) -> Set[str]:
-    return {v.strip() for k, v in config.items() if _CREATES_COLUMN_RE.search(k) and isinstance(v, str)}
+    """Columns a step's settings say it creates, including what its SQL query selects."""
+    out = {v.strip() for k, v in config.items() if _CREATES_COLUMN_RE.search(k) and isinstance(v, str)}
+    for key in ("query", "sql", "sql_query"):
+        if isinstance(config.get(key), str):
+            out |= sql_output_columns(config[key])
+    return out
 
 
 def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info: List[Dict[str, Any]],

@@ -141,7 +141,14 @@ def column_hint(name: str, dtype: Optional[str], distinct: Any, rows: int, avg_l
 def summarize_dataframe(df: pd.DataFrame) -> Dict[str, Any]:
     """Column summaries for the LLM, computed on the full table. No raw values leave here."""
     from backend.app.profiling.profiler import DataProfiler
-    profile = DataProfiler.profile_dataframe(df)
+    try:
+        profile = DataProfiler.profile_dataframe(df)
+    except Exception as e:   # one odd table must not fail the whole recommendation
+        logger.warning(f"Profiling failed ({e}); using basic column summaries.")
+        profile = {"row_count": len(df), "columns": {
+            str(c): {"inferred_type": "numeric" if pd.api.types.is_numeric_dtype(df[c]) else "categorical",
+                     "null_percentage": round(float(df[c].isna().mean() * 100), 1) if len(df) else 0.0,
+                     "unique_count": int(df[c].nunique())} for c in df.columns}}
     cols: List[Dict[str, Any]] = []
     for name, meta in list((profile.get("columns") or {}).items())[:MAX_COLUMNS_IN_PROMPT]:
         entry: Dict[str, Any] = {

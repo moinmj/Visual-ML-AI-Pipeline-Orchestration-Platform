@@ -32,7 +32,8 @@ _PATTERN_EXTRAS: Dict[str, Set[str]] = {
     "ml_forecast": {"prophet_forecaster", "arima_forecaster", "time_series_split", "parse_date", "aggregate",
                     "missing_value_imputer", "model_evaluator", "dataset_join"},
     "ml_unsupervised": {"isolation_forest", "feature_scaler", "missing_value_imputer", "categorical_encoder"},
-    "transform": {"dataset_join", "aggregate", "missing_value_imputer", "column_selector", "duplicate_remover"},
+    "transform": {"dataset_join", "aggregate", "missing_value_imputer", "column_selector", "duplicate_remover",
+                  "sql_step", "combine", "sort"},
     "agent_loop": {"multi_agent_orchestrator", "web_browsing_agent", "llm_agent", "structured_output_enforcer"},
     "trigger_reply": {"chatbot_endpoint", "document_qa_agent", "agent_guardrail", "structured_output_enforcer"},
 }

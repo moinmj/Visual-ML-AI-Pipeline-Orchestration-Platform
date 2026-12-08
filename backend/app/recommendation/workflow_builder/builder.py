@@ -48,7 +48,8 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
                    hints: Optional[Dict[str, Any]] = None,
                    answers: Optional[List[Dict[str, Any]]] = None,
                    canvas: Optional[Dict[str, Any]] = None, target_node_id: Optional[str] = None,
-                   session_id: Optional[str] = None) -> Dict[str, Any]:
+                   session_id: Optional[str] = None, as_sub_workflow: bool = False,
+                   sub_workflow_name: Optional[str] = None) -> Dict[str, Any]:
     mode = (mode or "build").strip()
     if mode not in MODES:
         return _status("error", message=f"Unknown mode '{mode}'. Use one of {list(MODES)}.")
@@ -77,7 +78,11 @@ def build_pipeline(query: str, sources: List[Dict[str, Any]], mode: str = "build
     if problems:
         return _status("needs_source_config", missing_fields=problems,
                        message="Some sources are not fully configured.")
-    return run_stages(query, sources, infos, hints, answers)
+    built = run_stages(query, sources, infos, hints, answers)
+    if as_sub_workflow and built.get("recommended_dag"):
+        from backend.app.recommendation.workflow_builder.subflow import split_into_sub_workflow
+        built = split_into_sub_workflow(built, sources, query, sub_workflow_name)
+    return built
 
 
 def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, Any]],
@@ -112,7 +117,8 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
     system, user = planner.plan_prompt(query, intent, infos, cat.catalog_text(metas), canvas_note=canvas_note)
 
     # ── 4. plan ──
-    plan, res = planner.plan_pipeline(system, user)
+    max_tokens = planner.plan_tokens(len(sources) + len(new_source_recipes))
+    plan, res = planner.plan_pipeline(system, user, max_tokens)
     if plan is None:
         if not res.get("content"):
             return _status("llm_unavailable", message="No AI provider answered. Check the LLM API keys and try again.",
@@ -132,7 +138,7 @@ def run_stages(query: str, sources: List[Dict[str, Any]], infos: List[Dict[str, 
     repairs = 0
     while not checked.ok and repairs < MAX_REPAIRS:
         repairs += 1
-        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors())
+        fixed, _ = planner.repair_pipeline(system, user, plan, checked.all_errors(), max_tokens)
         if fixed is None:
             break
         plan = fixed

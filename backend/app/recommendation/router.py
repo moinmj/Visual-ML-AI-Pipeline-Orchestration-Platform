@@ -55,6 +55,10 @@ class RecommendationRequest(BaseModel):
     target_node_id: Optional[str] = Field(None, description="Required for configure_node / extend_from_node: the selected node's id.")
     session_id: Optional[str] = Field(None, description="Optional: the canvas test session, so columns of steps already "
                                       "tested come from their real output.")
+    as_sub_workflow: bool = Field(False, description="build mode: return the logic as a sub-workflow (sub_workflow) "
+                                  "and a parent (recommended_dag) whose Add Workflow node runs it. Save the sub-workflow "
+                                  "first, then put its id into the Add Workflow node.")
+    sub_workflow_name: Optional[str] = Field(None, description="Name for the sub-workflow (as_sub_workflow).")
     answers: Optional[List[Dict[str, Any]]] = Field(None, description="Answers to a needs_clarification reply: "
                                                     "[{'question', 'answer', 'field'}] (echo each question's 'field').")
 
@@ -92,7 +96,8 @@ async def recommend_pipeline(
         hints = {"target_column": payload.target_column, "time_column": payload.time_column, "task_type": payload.task_type}
         built = await asyncio.to_thread(
             build_pipeline, payload.query or "", sources, payload.mode or "build", hints, payload.answers,
-            payload.canvas.model_dump() if payload.canvas else None, payload.target_node_id, payload.session_id)
+            payload.canvas.model_dump() if payload.canvas else None, payload.target_node_id, payload.session_id,
+            payload.as_sub_workflow, payload.sub_workflow_name)
         if not (legacy_request and built.get("status") == "llm_unavailable"):
             return await _with_workbook_identity(built, payload, request, db)
         # No AI provider answered: an old-style request still gets the previous recommendation.
