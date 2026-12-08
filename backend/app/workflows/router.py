@@ -5,7 +5,7 @@ from fastapi.concurrency import run_in_threadpool
 import asyncio
 import time
 import json as _json
-from typing import Dict, Any, List, Optional, Union, Tuple
+from typing import Annotated, Dict, Any, List, Optional, Union, Tuple
 from backend.app.workflows.sub_workflows import (
     list_sub_workflow_versions,
     preload_sub_workflows,
@@ -1534,12 +1534,21 @@ async def list_workflows(
     search: Optional[str] = Query(None, description="Search keyword to filter workflows by title or description"),
     status: Optional[str] = Query(None, include_in_schema=False, description="Alias for filters"),
     filter: Optional[str] = Query(None, include_in_schema=False, description="Alias for filters"),
+    category: Annotated[
+        Optional[str],
+        Query(description="Filter by workflow category: 'Workflows' (normal workflows), 'Subworkflows' (sub-workflows), or 'all'"),
+    ] = None,
+    is_sub_workflow: Annotated[
+        Optional[bool],
+        Query(description="Filter by sub-workflow flag: true = only sub-workflows, false = only normal workflows"),
+    ] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
     List all saved pipeline workbooks with pagination, execution status filtering ('success', 'failed', 'unrun'),
-    keyword search, and sub-workflow eligibility filtering (sub_workflow_eligible=true).
-    Returns: total_records, skip, limit, current_page, total_pages, and data array.
+    keyword search, category filtering ('Workflows' / 'Subworkflows' / 'all'), and sub-workflow eligibility filtering
+    (sub_workflow_eligible=true).
+    Returns: total_records, skip, limit, current_page, total_pages, category_counts, and data array.
     """
     actual_skip = skip
     if page is not None and skip == 0:
@@ -1563,27 +1572,57 @@ async def list_workflows(
     # 2. Execution status filter ('success', 'failed', 'unrun')
     # last_execution->>'status' on PostgreSQL, JSON_EXTRACT(...) on SQLite (json_extract() alone is SQLite-only)
     last_status = Workflow.last_execution["status"].as_string()
+    status_raw = filters.value if isinstance(filters, WorkflowStatusFilter) else (filters or status or filter)
+    if status_raw and str(status_raw).strip():
+        s = str(status_raw).strip().lower()
+        if s == "success":
+            conditions.append(func.lower(last_status) == 'success')
+        elif s == "failed":
+            conditions.append(func.lower(last_status).in_(('failed', 'error')))
+        elif s in ("unrun", "never_run", "draft", "not_run"):
+            conditions.append(
+                or_(
+                    Workflow.last_execution.is_(None),
+                    last_status.is_(None),
+                    last_status == ""
+                )
+            )
+
+    # Category counts across matching active/search/status filters (before category/eligibility filter)
+    sub_count_stmt = select(func.count(Workflow.id))
+    norm_count_stmt = select(func.count(Workflow.id))
+    for cond in conditions:
+        sub_count_stmt = sub_count_stmt.where(cond)
+        norm_count_stmt = norm_count_stmt.where(cond)
+    sub_count_stmt = sub_count_stmt.where(Workflow.is_sub_workflow.is_(True))
+    norm_count_stmt = norm_count_stmt.where(
+        or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None))
+    )
+    sub_count = (await db.execute(sub_count_stmt)).scalar() or 0
+    norm_count = (await db.execute(norm_count_stmt)).scalar() or 0
+    category_counts = {"Workflows": int(norm_count), "Subworkflows": int(sub_count)}
+
+    # 3. Workflow category / sub-workflow filter
     if sub_workflow_eligible:
         # Every workflow with Workflow Inputs + Workflow Output steps (flag set on save) can be used through
         # Add Workflow, in any number of parents, whatever its last run ('last_execution_status' in each item lets the picker show
         # one whose last run failed or that never ran).
         conditions.append(Workflow.is_sub_workflow.is_(True))
-    else:
-        status_raw = filters.value if isinstance(filters, WorkflowStatusFilter) else (filters or status or filter)
-        if status_raw and str(status_raw).strip():
-            s = str(status_raw).strip().lower()
-            if s == "success":
-                conditions.append(func.lower(last_status) == 'success')
-            elif s == "failed":
-                conditions.append(func.lower(last_status).in_(('failed', 'error')))
-            elif s in ("unrun", "never_run", "draft", "not_run"):
-                conditions.append(
-                    or_(
-                        Workflow.last_execution.is_(None),
-                        last_status.is_(None),
-                        last_status == ""
-                    )
-                )
+    elif is_sub_workflow is True:
+        conditions.append(Workflow.is_sub_workflow.is_(True))
+    elif is_sub_workflow is False:
+        conditions.append(or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None)))
+    elif category is not None:
+        cat_norm = str(category).strip().lower()
+        if cat_norm in ("subworkflows", "subworkflow", "sub_workflow", "sub_workflows", "sub-workflow", "sub-workflows"):
+            conditions.append(Workflow.is_sub_workflow.is_(True))
+        elif cat_norm in ("workflows", "workflow", "normal", "main", "regular"):
+            conditions.append(or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None)))
+        elif cat_norm not in ("", "all"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid workflow category '{category}'. Expected 'Workflows', 'Subworkflows', or 'all'."
+            )
 
     # Count total records matching filter conditions
     count_stmt = select(func.count(Workflow.id))
@@ -1667,6 +1706,7 @@ async def list_workflows(
                 last_execution_id=last_exec.get("execution_id"),
                 nodes_count=len(wf.nodes or []),
                 edges_count=len(wf.edges or []),
+                category="Subworkflows" if getattr(wf, "is_sub_workflow", None) else "Workflows",
                 is_sub_workflow=bool(getattr(wf, "is_sub_workflow", None)),
                 latest_version=latest_versions.get(wf.id),
                 workflow_inputs=_input_steps_of(wf),
@@ -1679,6 +1719,7 @@ async def list_workflows(
         limit=limit,
         current_page=current_page,
         total_pages=total_pages,
+        category_counts=category_counts,
         data=items
     )
 
@@ -2072,6 +2113,8 @@ async def get_workflow(
             created_at=exec_rec.created_at or wf.created_at,
             updated_at=exec_rec.created_at or wf.updated_at,
             is_active=wf.is_active,
+            category="Subworkflows" if wf.is_sub_workflow else "Workflows",
+            is_sub_workflow=bool(wf.is_sub_workflow),
             workflow_inputs=snapshot_inputs,
         )
 

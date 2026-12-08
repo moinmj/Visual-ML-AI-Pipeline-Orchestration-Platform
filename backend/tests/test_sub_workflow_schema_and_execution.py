@@ -289,3 +289,81 @@ async def test_async_execute_rejects_unexecuted_source_and_bad_target_handle(api
     )
     assert resp_bad_handle.status_code == 400
     assert any("no_such_start_anchor" in e for e in resp_bad_handle.json()["errors"])
+
+
+def test_sub_workflow_recipes_have_dedicated_category():
+    from backend.app.recipes.base.registry import recipe_registry
+
+    categories = recipe_registry.get_categories()
+    assert "sub_workflow" in categories
+    sub_ids = {m.recipe_id for m in recipe_registry.list_all(category="sub_workflow", enabled=True)}
+    assert sub_ids == {"workflow_start", "workflow_end", "add_workflow"}
+    for rid in sub_ids:
+        meta = recipe_registry.get_metadata(rid)
+        assert meta.category == "sub_workflow"
+        assert meta.group == "Sub-Workflows"
+        assert meta.subgroup == "Sub-Workflows"
+
+
+@pytest.mark.asyncio
+async def test_list_workflows_category_and_filter_param(api_and_child):
+    client, child_id, _ = api_and_child
+
+    # Create a normal (non-sub-workflow) pipeline alongside the sub-workflow fixture
+    normal_id = str(uuid.uuid4())
+    create_normal = await client.post("/api/v1/workflows/", json={
+        "id": normal_id,
+        "name": f"Normal WF {normal_id[:6]}",
+        "nodes": [{"id": "n1", "recipe_id": "csv_loader", "label": "Load", "position": {"x": 0, "y": 0}}],
+        "edges": [],
+        "node_configs": {"n1": {}},
+    })
+    assert create_normal.status_code in (200, 201), create_normal.text
+    assert create_normal.json()["is_sub_workflow"] is False
+    assert create_normal.json()["category"] == "Workflows"
+
+    # GET /{id} includes category and is_sub_workflow for both types
+    get_sub = await client.get(f"/api/v1/workflows/{child_id}")
+    assert get_sub.status_code == 200
+    assert get_sub.json()["is_sub_workflow"] is True
+    assert get_sub.json()["category"] == "Subworkflows"
+
+    get_norm = await client.get(f"/api/v1/workflows/{normal_id}")
+    assert get_norm.status_code == 200
+    assert get_norm.json()["is_sub_workflow"] is False
+    assert get_norm.json()["category"] == "Workflows"
+
+    # Unfiltered GET /api/v1/workflows/ returns both categories and category_counts
+    all_resp = await client.get("/api/v1/workflows/")
+    assert all_resp.status_code == 200, all_resp.text
+    all_body = all_resp.json()
+    assert all_body["total_records"] == 2
+    assert all_body["category_counts"] == {"Workflows": 1, "Subworkflows": 1}
+    by_id = {w["id"]: w for w in all_body["data"]}
+    assert by_id[child_id]["category"] == "Subworkflows"
+    assert by_id[child_id]["is_sub_workflow"] is True
+    assert by_id[normal_id]["category"] == "Workflows"
+    assert by_id[normal_id]["is_sub_workflow"] is False
+
+    # Filter by Subworkflows (and aliases)
+    for param in ("Subworkflows", "sub_workflow", "subworkflows"):
+        sub_only = (await client.get("/api/v1/workflows/", params={"category": param})).json()
+        assert sub_only["total_records"] == 1
+        assert [w["id"] for w in sub_only["data"]] == [child_id]
+        assert sub_only["category_counts"] == {"Workflows": 1, "Subworkflows": 1}
+
+    # Filter by Workflows / normal workflows (and aliases)
+    for param in ("Workflows", "workflow", "normal"):
+        norm_only = (await client.get("/api/v1/workflows/", params={"category": param})).json()
+        assert norm_only["total_records"] == 1
+        assert [w["id"] for w in norm_only["data"]] == [normal_id]
+
+    # Boolean is_sub_workflow filter
+    flag_false = (await client.get("/api/v1/workflows/", params={"is_sub_workflow": "false"})).json()
+    assert [w["id"] for w in flag_false["data"]] == [normal_id]
+    flag_true = (await client.get("/api/v1/workflows/", params={"is_sub_workflow": "true"})).json()
+    assert [w["id"] for w in flag_true["data"]] == [child_id]
+
+    # Invalid category returns 400
+    bad = await client.get("/api/v1/workflows/", params={"category": "invalid_cat"})
+    assert bad.status_code == 400

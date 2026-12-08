@@ -124,6 +124,14 @@ class WorkflowResponse(BaseModel):
     deleted_at: OptUTCDateTime = None
     created_at: UTCDateTime
     updated_at: UTCDateTime
+    category: str = Field(
+        "Workflows",
+        description="Workflow category: 'Workflows' for normal workflows or 'Subworkflows' for sub-workflows",
+    )
+    is_sub_workflow: bool = Field(
+        False,
+        description="True when this workflow is a sub-workflow (has Workflow Inputs and Workflow Output)",
+    )
     workflow_inputs: List[Dict[str, Any]] = Field(
         default_factory=list,
         description=(
@@ -137,6 +145,8 @@ class WorkflowResponse(BaseModel):
     def populate_workflow_id(self) -> "WorkflowResponse":
         if not self.workflow_id and self.id:
             self.workflow_id = self.id
+        self.is_sub_workflow = bool(self.is_sub_workflow)
+        self.category = "Subworkflows" if self.is_sub_workflow else "Workflows"
         return self
 
 
@@ -156,6 +166,10 @@ class WorkflowListItemResponse(BaseModel):
     last_execution_id: Optional[str] = Field(None, description="Execution ID of the latest run")
     nodes_count: int = Field(0, description="Total number of nodes in this pipeline")
     edges_count: int = Field(0, description="Total number of edge connections in this pipeline")
+    category: str = Field(
+        "Workflows",
+        description="Workflow category: 'Workflows' for normal workflows or 'Subworkflows' for sub-workflows",
+    )
     is_sub_workflow: bool = Field(False, description="Has a Workflow Inputs and a Workflow Output step, so it can be used through 'Add Workflow'")
     latest_version: Optional[int] = Field(None, description="Latest saved sub-workflow version (sub-workflows only)")
     workflow_inputs: List[Dict[str, Any]] = Field(
@@ -168,6 +182,8 @@ class WorkflowListItemResponse(BaseModel):
     def populate_workflow_id(self) -> "WorkflowListItemResponse":
         if not self.workflow_id and self.id:
             self.workflow_id = self.id
+        self.is_sub_workflow = bool(self.is_sub_workflow)
+        self.category = "Subworkflows" if self.is_sub_workflow else "Workflows"
         return self
 
 
@@ -180,6 +196,10 @@ class WorkflowListPaginatedResponse(BaseModel):
     limit: int = Field(10, description="Page limit")
     current_page: int = Field(1, description="1-indexed current page number")
     total_pages: int = Field(1, description="Total number of pages")
+    category_counts: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Matching counts per category ('Workflows' and 'Subworkflows') for the current search/status filters",
+    )
     data: List[WorkflowListItemResponse] = Field(default_factory=list, description="List of lightweight workflow summaries")
 
     model_config = {"from_attributes": True}
