@@ -53,6 +53,8 @@ class AgentJobManager:
         requested_task_type: Optional[str] = None,
         column_roles: Optional[Dict[str, Any]] = None,
         explore_all_attempts: bool = False,
+        target_score: Optional[float] = None,
+        target_metric: Optional[str] = None,
     ) -> str:
         if not self._capacity.acquire(blocking=False):
             raise AgentQueueFullError("Agent worker capacity is full; retry the request shortly.")
@@ -86,6 +88,8 @@ class AgentJobManager:
                 user_id,
                 column_roles,
                 explore_all_attempts,
+                target_score,
+                target_metric,
             )
         except RuntimeError as exc:
             with self._lock:
@@ -120,6 +124,8 @@ class AgentJobManager:
         user_id: Optional[str],
         column_roles: Optional[Dict[str, Any]] = None,
         explore_all_attempts: bool = False,
+        target_score: Optional[float] = None,
+        target_metric: Optional[str] = None,
     ) -> None:
         started = time.monotonic()
         # Worker threads do not inherit the request's context, so set the caller's
@@ -135,6 +141,8 @@ class AgentJobManager:
             target_column=requested_target,
             task_type=requested_task_type,
             explore_all_attempts=explore_all_attempts,
+            target_score=target_score,
+            target_metric=target_metric,
         )
         with self._lock:
             job = self._jobs.get(job_id)
@@ -157,6 +165,8 @@ class AgentJobManager:
                         job_id=job_id,
                         column_roles=column_roles,
                         explore_all_attempts=explore_all_attempts,
+                        target_score=target_score,
+                        target_metric=target_metric,
                     )
                 )
             with self._lock:
@@ -212,6 +222,8 @@ class AgentJobManager:
         job_id: Optional[str] = None,
         column_roles: Optional[Dict[str, Any]] = None,
         explore_all_attempts: bool = False,
+        target_score: Optional[float] = None,
+        target_metric: Optional[str] = None,
     ) -> Dict[str, Any]:
         from backend.app.infrastructure.storage.storage_manager import storage_manager
         from backend.app.recommendation.agent_graph import run_pipeline_agent
@@ -238,6 +250,8 @@ class AgentJobManager:
             requested_task_type=requested_task_type,
             column_roles=column_roles,
             explore_all_attempts=explore_all_attempts,
+            target_score=target_score,
+            target_metric=target_metric,
         )
         with_frontend_workflow(result)  # best candidate's workflow in the frontend's shape
         # Keep the run's query + summary in the database. A failed save returns None and
