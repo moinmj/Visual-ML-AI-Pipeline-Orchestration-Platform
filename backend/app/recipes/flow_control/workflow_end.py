@@ -17,9 +17,9 @@ class WorkflowEndRecipe(BaseRecipe):
     recipe_id = "workflow_end"
     name = "Workflow Output"
     version = "1.1.0"
-    category = "flow_control"
-    group = "Ingestion & Orchestration"
-    subgroup = "Control Flow & Reliability"
+    category = "sub_workflow"
+    group = "Sub-Workflows"
+    subgroup = "Sub-Workflows"
     description = (
         "Last step of a sub-process: returns its final table to the parent workflow."
     )

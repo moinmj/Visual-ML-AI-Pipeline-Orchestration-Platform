@@ -29,18 +29,21 @@ def test_sub_workflow_recipes_registered():
 
     assert start_r is not None
     assert start_r.name == "Workflow Inputs"
-    assert start_r.group == "Ingestion & Orchestration"
-    assert start_r.subgroup == "Control Flow & Reliability"
+    assert start_r.category == "sub_workflow"
+    assert start_r.group == "Sub-Workflows"
+    assert start_r.subgroup == "Sub-Workflows"
 
     assert end_r is not None
     assert end_r.name == "Workflow Output"
-    assert end_r.group == "Ingestion & Orchestration"
-    assert end_r.subgroup == "Control Flow & Reliability"
+    assert end_r.category == "sub_workflow"
+    assert end_r.group == "Sub-Workflows"
+    assert end_r.subgroup == "Sub-Workflows"
 
     assert add_r is not None
     assert add_r.name == "Add Workflow"
-    assert add_r.group == "Ingestion & Orchestration"
-    assert add_r.subgroup == "Control Flow & Reliability"
+    assert add_r.category == "sub_workflow"
+    assert add_r.group == "Sub-Workflows"
+    assert add_r.subgroup == "Sub-Workflows"
 
     # Verify aliases
     assert recipe_registry.get("start_anchor") is not None

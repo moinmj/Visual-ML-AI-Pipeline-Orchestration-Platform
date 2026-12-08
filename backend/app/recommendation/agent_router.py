@@ -4,7 +4,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.security import TokenData, get_current_user
@@ -32,7 +32,11 @@ from backend.app.recommendation.agent_service import (
     create_agent_plan,
     public_detection,
 )
-from backend.app.recommendation.pipeline_families import describe_families
+from backend.app.recommendation.pipeline_families import (
+    describe_families,
+    known_target_metrics,
+    normalize_target_score,
+)
 from backend.app.recommendation.problem_detector import detect_problem
 
 
@@ -86,6 +90,37 @@ class AgentRunRequest(AgentPlanRequest):
         False,
         description="Run every attempt (no early stop) so all iterations can be compared.",
     )
+    target_score: Optional[float] = Field(
+        None,
+        gt=0,
+        description=(
+            "Score the user wants, e.g. 0.80 (or 80 for a percentage). The run stops at the first "
+            "attempt that reaches it. If max_attempts is used up without reaching it, the search "
+            "continues up to the server's hard cap (default 5) and returns the closest attempt."
+        ),
+    )
+    target_metric: Optional[str] = Field(
+        None,
+        description=(
+            "Metric target_score applies to, e.g. accuracy, balanced_accuracy, f1_score, r2_score, "
+            "rmse. Empty: accuracy for classification, the main metric of the problem type otherwise."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_target(self):
+        if self.target_metric is not None:
+            self.target_metric = self.target_metric.strip().lower() or None
+        if self.target_metric and self.target_score is None:
+            raise ValueError("target_metric needs target_score.")
+        if self.target_metric and self.target_metric not in known_target_metrics():
+            raise ValueError(
+                f"Unknown target_metric '{self.target_metric}'. Use one of: "
+                + ", ".join(known_target_metrics())
+            )
+        if self.target_metric and self.target_score is not None:
+            normalize_target_score(self.target_metric, self.target_score)  # raises if out of range
+        return self
 
 
 class AgentDetectRequest(BaseModel):
@@ -312,6 +347,8 @@ async def run_pipeline_with_agent(
             user_id=user.sub,
             column_roles=payload.column_roles,
             explore_all_attempts=payload.explore_all_attempts,
+            target_score=payload.target_score,
+            target_metric=payload.target_metric,
         )
     except AgentQueueFullError as exc:
         audit("run_rejected", reason="queue_full", query=payload.request, dataset_id=payload.dataset_id)
@@ -330,6 +367,8 @@ async def run_pipeline_with_agent(
         target_column=payload.target_column,
         task_type=payload.resolved_problem_type(),
         explore_all_attempts=payload.explore_all_attempts,
+        target_score=payload.target_score,
+        target_metric=payload.target_metric,
     )
     return {
         "job_id": job_id,

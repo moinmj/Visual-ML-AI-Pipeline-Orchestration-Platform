@@ -1479,6 +1479,7 @@ CATEGORY_FALLBACK_ICONS: Dict[str, Tuple[str, str, str]] = {
     "ingestion": ("database", "database.svg", "#0284C7"),
     "triggers": ("zap", "webhook.svg", "#F43F5E"),
     "flow_control": ("sub-workflow", "sub-workflow.svg", "#6366F1"),
+    "sub_workflow": ("sub-workflow", "sub-workflow.svg", "#6366F1"),
     "preprocessing": ("sliders", "type-converter.svg", "#8B5CF6"),
     "feature_engineering": ("sparkles", "feature-selector.svg", "#EC4899"),
     "splitting": ("scissors", "scissors.svg", "#0D9488"),
