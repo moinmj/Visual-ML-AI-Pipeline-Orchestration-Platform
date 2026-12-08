@@ -152,23 +152,46 @@ def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]
         + (f"Existing pipeline in front of the node you continue from (do not repeat it):\n{canvas_note}\n\n"
            if canvas_note else "")
         + "Sources (column summaries; sample values are masked; settings have secrets removed):\n"
-        + json.dumps(sources, default=str)
+        + json.dumps(lean_sources(sources), default=str)
     )
     return system, user
 
 
-def plan_pipeline(system: str, user: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+LEAN_SOURCES = 5         # above this many sources, the plan prompt leaves out samples and stats
+LEAN_KEYS = ("name", "type", "hint", "distinct")
+
+
+def lean_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Many sources: keep each column's name, type, hint and distinct count only, so the prompt
+    stays inside free-tier limits."""
+    if len(sources) <= LEAN_SOURCES:
+        return sources
+    out = []
+    for s in sources:
+        s2 = {k: v for k, v in s.items() if k not in ("columns", "settings")}
+        s2["columns"] = [{k: c[k] for k in LEAN_KEYS if k in c} for c in s.get("columns") or []]
+        out.append(s2)
+    return out
+
+
+def plan_tokens(n_sources: int) -> int:
+    """Reply budget: bigger pipelines (more sources) need longer plans."""
+    return min(6000, 2500 + 300 * max(0, n_sources - 2))
+
+
+def plan_pipeline(system: str, user: str, max_tokens: int = 2500) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Stage 4. (plan or None, llm result)."""
-    res = _llm(system, user, 2500)
+    res = _llm(system, user, max_tokens)
     return _parse(res.get("content")), res
 
 
-def repair_pipeline(system: str, user: str, previous: Dict[str, Any], errors: List[str]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+def repair_pipeline(system: str, user: str, previous: Dict[str, Any], errors: List[str],
+                    max_tokens: int = 2500) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Stage 5 retry: the same prompt plus the previous plan and what is wrong with it."""
     fix = (
-        user + "\n\nYour previous pipeline:\n" + json.dumps(previous, default=str)[:6000]
+        user + "\n\nYour previous pipeline:\n" + json.dumps(previous, default=str)[:4 * max_tokens]
         + "\n\nIt has these problems; return the corrected pipeline in the same JSON format:\n- "
         + "\n- ".join(errors[:25])
     )
-    res = _llm(system, fix, 2500)
+    res = _llm(system, fix, max_tokens)
     return _parse(res.get("content")), res
