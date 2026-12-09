@@ -56,7 +56,8 @@ def gen_churn(n: int = 80, seed: int = 1) -> List[Dict[str, Any]]:
 
 def gen_leads(n: int = 40, seed: int = 2) -> List[Dict[str, Any]]:
     r = _rng(seed)
-    return [{"lead_name": f"Lead {i}", "phone": f"+9170000{i:05d}", "budget_k": r.randint(250, 900),
+    return [{"lead_name": f"Lead {i}", "email": f"lead{i}@example.com", "phone": f"+9170000{i:05d}",
+             "budget_k": r.randint(250, 900),
              "inquiry": f"Looking for a {r.randint(1, 4)}BR apartment in {r.choice(['Marina', 'Downtown', 'Hills'])} "
                         f"around ${r.randint(300, 900)}k, ready to view soon.",
              "status": r.choice(["hot", "warm", "cold"])} for i in range(n)]
@@ -280,6 +281,10 @@ def run_suite(cases: List[Dict[str, Any]], llm: Optional[Callable[..., Dict[str,
                 "rounds": len(run["replies"]), "repairs": final.get("repairs"), "llm_calls": run["llm_calls"],
                 "seconds": run["seconds"], "provider": final.get("provider_used"),
                 "dry_run": (final.get("dry_run") or {}).get("status"), "error": run["error"],
+                # what was asked and warned, for diagnosing a failure without re-running it
+                "questions": [q.get("question") for r in run["replies"] for q in r.get("questions") or []],
+                "warnings": [str(w)[:200] for w in (final.get("warnings") or [])[:8]],
+                "dry_run_reason": (final.get("dry_run") or {}).get("reason"),
             })
             if progress:
                 progress(f"{case['id']} #{i + 1}: {'PASS' if results[-1]['passed'] else 'FAIL'} "
@@ -316,10 +321,11 @@ def to_csv(results: List[Dict[str, Any]]) -> str:
     import io
     buf = io.StringIO()
     cols = ["id", "mode", "round", "passed", "final_status", "questions_asked", "rounds", "repairs", "llm_calls",
-            "seconds", "provider", "dry_run", "failed_checks", "error"]
+            "seconds", "provider", "dry_run", "failed_checks", "questions", "warnings", "error"]
     w = csv.DictWriter(buf, fieldnames=cols)
     w.writeheader()
     for r in results:
-        w.writerow({**{k: r.get(k) for k in cols if k != "failed_checks"},
+        w.writerow({**{k: r.get(k) for k in cols if k not in ("failed_checks", "questions", "warnings")},
+                    "questions": " | ".join(r.get("questions") or []), "warnings": " | ".join(r.get("warnings") or []),
                     "failed_checks": "; ".join(f"{c['check']} ({c['detail']})" for c in r["checks"] if not c["passed"])})
     return buf.getvalue()

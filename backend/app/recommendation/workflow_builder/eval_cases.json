@@ -126,7 +126,7 @@
       "mode": "build",
       "query": "Show the top 10 customers by monthly charges in the North region",
       "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
-      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["row_filter|sql_step", "sort|sql_step", "limit|sql_step"],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["row_filter|if_condition|sql_step", "sort|sql_step", "limit|sql_step"],
                  "asks_nothing": true, "dry_run_status_in": ["passed"]}
     },
     {

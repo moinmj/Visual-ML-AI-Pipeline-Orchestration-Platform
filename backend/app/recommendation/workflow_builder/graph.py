@@ -46,7 +46,9 @@ def _status(status: str, **extra: Any) -> Dict[str, Any]:
 def understand(S: Dict[str, Any]) -> None:
     S["answers"] = clarify.clean_answers(S.get("answers"))
     if not S["answers"] and not S.get("resumed_intent"):
-        questions = clarify.precheck(S["query"])
+        names = [str(c.get("name")) for i in S.get("infos") or [] for c in i.get("columns") or [] if c.get("name")]
+        names += [str(i.get("label")) for i in S.get("infos") or [] if i.get("label")]
+        questions = clarify.precheck(S["query"], names)
         if questions:   # nothing to build from: ask before spending any LLM call
             S["result"] = _status("needs_clarification", questions=questions,
                                   message="Tell me a bit more about what the pipeline should do.")
@@ -69,12 +71,13 @@ def understand(S: Dict[str, Any]) -> None:
 def resolve(S: Dict[str, Any]) -> None:
     intent, infos, answers = S["intent"], S["infos"], S["answers"]
     known = clarify._known_columns(infos)
-    spec_questions = spec.resolve_spec(intent, [str(c["name"]) for c in known] if known else None, answers)
+    labels = [str(i.get("label")) for i in infos if i.get("label")] + [str(s.get("label")) for s in S["sources"] if s.get("label")]
+    spec_questions = spec.resolve_spec(intent, [str(c["name"]) for c in known] if known else None, answers, labels)
     questions = clarify.gate(intent, infos, answers, S["query"])
     if not any(q.get("field") == "ml_anyway" for q in questions):
         seen = {q["question"].lower() for q in questions}
         questions += [q for q in spec_questions if q["question"].lower() not in seen]
-    questions = questions[:4]
+    questions = questions[:spec.MAX_QUESTIONS]
     if questions:
         extra: Dict[str, Any] = {}
         if S.get("session_sig"):

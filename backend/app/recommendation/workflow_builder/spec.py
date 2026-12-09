@@ -43,7 +43,8 @@ SPEC_RULES = (
 )
 
 _BUILDER_DECIDES_RE = re.compile(r"\b(join|merge|append|union|keys?|classification|regression|task type|algorithm|"
-                                 r"which model|model type|kind of model|type of (ml|model)|encod|scal|split)",
+                                 r"which model|model type|kind of model|type of (ml|model)|encod|scal|split|"
+                                 r"duplicat|dedup|imput|fill(ing)? (in )?(the )?(missing|null|gap|blank)|outlier)",
                                  re.IGNORECASE)
 _STEP_SPLIT_RE = re.compile(r"(?:\.\s+|;\s*|,?\s+(?:and\s+)?then\s+|,?\s+afterwards\s+|,?\s+after that\s+)",
                             re.IGNORECASE)
@@ -108,9 +109,19 @@ def _answer_for(question: Dict[str, Any], answers: List[Dict[str, str]]) -> Opti
     return None
 
 
-def resolve_spec(intent: Dict[str, Any], column_names: Optional[List[str]], answers: List[Dict[str, str]]
-                 ) -> List[Dict[str, Any]]:
-    """Fills intent["column_map"] and intent["assumptions"]; returns the questions still worth asking."""
+def _is_source_name(said: str, labels: List[str]) -> bool:
+    """'sales' when a source is called 'Sales 2021': the user named a table, not a column."""
+    from backend.app.recommendation.workflow_builder.clarify import _stems
+    words = {w for lab in labels for w in re.findall(r"[a-z0-9]+", str(lab).lower())} | \
+            {str(lab).strip().lower() for lab in labels}
+    said = said.strip().lower()
+    return any(s in words for s in _stems(said)) or any(s.rstrip("s") in words for s in _stems(said))
+
+
+def resolve_spec(intent: Dict[str, Any], column_names: Optional[List[str]], answers: List[Dict[str, str]],
+                 source_labels: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Fills intent["column_map"] and intent["assumptions"]; returns the questions still worth asking.
+    source_labels: names of the sources; a word that names a source is not asked about as a column."""
     from backend.app.recommendation.workflow_builder.clarify import resolve_column
     notes = intent.setdefault("assumptions", [])
     cmap: Dict[str, str] = dict(intent.get("column_map") or {})
@@ -129,6 +140,8 @@ def resolve_spec(intent: Dict[str, Any], column_names: Optional[List[str]], answ
                 continue
             col = ref.get("column") if ref.get("column") in names else None
             col = col or resolve_column(said, names) or (resolve_column(ref["column"], names) if ref.get("column") else None)
+            if not col and _is_source_name(said, source_labels or []):
+                continue           # a table name ('join sales with products'), not a column
             if col:
                 cmap[said] = col
                 if col.lower() not in (said.lower(), said.lower().replace(" ", "_")):

@@ -330,8 +330,8 @@ def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_
     new_cfg = check_settings(node["id"], node["recipe_id"], props, required, changes_in, haystack, r, base=node["config"])
     accepted = {k: v for k, v in new_cfg.items() if k in changes_in and node["config"].get(k) != v}
     if input_names is not None:
-        allowed = input_names | created_columns(new_cfg)
-        r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted)))
+        allowed = input_names | created_columns(new_cfg, node["recipe_id"])
+        r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted), recipe_id=node["recipe_id"]))
     target = accepted.get("target_column")
     hint = (ctx["summaries"].get(str(target)) or {}).get("hint") if isinstance(target, str) else None
     if hint in _HINT_WORDS and _model_step(node["recipe_id"]):
@@ -359,7 +359,8 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
         return err
     answers = clarify.clean_answers(answers)
     if not answers:
-        questions = clarify.precheck_node(query)
+        known = list(ctx["summaries"]) + [str(n.get("label")) for n in ctx["nodes"].values() if n.get("label")]
+        questions = clarify.precheck_node(query, known)
         if questions:
             return _status("needs_clarification", mode, node_id=ctx["target"], questions=questions,
                            message="Tell me what this node should do.")
@@ -374,6 +375,11 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
     types = {d.name: d.type for e in ctx["edges"] if e["target"] == ctx["target"] and ctx["schemas"].get(e["source"])
              for d in ctx["schemas"][e["source"]].column_details}
     input_cols = _column_summaries(in_names, types, ctx["summaries"])
+    if not answers and _model_step(node["recipe_id"]) and "target_column" in props:
+        questions = clarify.target_question(query, input_cols)
+        if questions:              # asked to predict an id, a name or free text: ask before any LLM call
+            return _status("needs_clarification", mode, node_id=ctx["target"], questions=questions,
+                           message="Choose the column the model should predict.")
     system, user = configure_prompt(query, ctx, input_cols, columns_known, props, required)
 
     res = planner._llm(system, user, 1500)
@@ -386,6 +392,11 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
         return _status("error", mode, node_id=ctx["target"], message="The AI did not return readable settings. Try rephrasing.")
     if reply.get("clear") is False and not answers:
         qs = clarify.llm_questions({"source": "llm", "clear": False, "questions": reply.get("questions")})
+        if _model_step(node["recipe_id"]):
+            for q in qs:           # "which column should it predict?" gets the field and real options
+                if not q.get("field") and re.search(r"\b(predict|target|label)\b", q["question"], re.IGNORECASE):
+                    q["field"] = "target_column"
+                    q["options"] = clarify._target_options(input_cols) if input_cols else q.get("options")
         return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
                        message="A detail decides how this node is set up.")
     understood = spec.normalize_spec({"ambiguities": reply.get("ambiguities")})

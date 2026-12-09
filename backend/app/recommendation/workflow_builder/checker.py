@@ -21,6 +21,14 @@ _COLUMN_KEY_RE = re.compile(
     r"text_column|feature_columns|left_on|right_on|on|key_column|value_column)$", re.IGNORECASE)
 _CREATES_COLUMN_RE = re.compile(r"(output_column|new_column|output_col|result_column|new_col|output_field|"
                                 r"rename_to|alias|output_prefix|prefix)$", re.IGNORECASE)
+# Settings with a column-like name that name the column a step writes, not one it reads
+# (formula_calculator's target_column is where the result goes, e.g. 'revenue').
+OUTPUT_COLUMN_SETTINGS: Dict[str, Set[str]] = {
+    "formula_calculator": {"target_column"},
+    "regex_replace_extract": {"target_column"},
+    "json_xml_flattener_nester": {"target_column"},
+    "cost_aware_model_router": {"routing_column"},
+}
 
 
 class CheckResult:
@@ -130,13 +138,15 @@ def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str]
     return cfg
 
 
-def column_errors(nid: str, config: Dict[str, Any], allowed: Set[str], keys: Optional[Set[str]] = None) -> List[Tuple[str, str, str]]:
+def column_errors(nid: str, config: Dict[str, Any], allowed: Set[str], keys: Optional[Set[str]] = None,
+                  recipe_id: str = "") -> List[Tuple[str, str, str]]:
     """(node, setting, column) for every column a setting names that is not in allowed."""
     out = []
+    writes = OUTPUT_COLUMN_SETTINGS.get(recipe_id, set())
     for key, value in config.items():
         if keys is not None and key not in keys:
             continue
-        if _COLUMN_KEY_RE.search(key) and not _CREATES_COLUMN_RE.search(key):
+        if _COLUMN_KEY_RE.search(key) and not _CREATES_COLUMN_RE.search(key) and key not in writes:
             for col in _column_names(value):
                 if col not in allowed and col != "*":
                     out.append((nid, key, col))
@@ -173,9 +183,14 @@ def sql_output_columns(sql: Any) -> Set[str]:
     return out
 
 
-def created_columns(config: Dict[str, Any]) -> Set[str]:
+def created_columns(config: Dict[str, Any], recipe_id: str = "") -> Set[str]:
     """Columns a step's settings say it creates, including what its SQL query selects."""
-    out = {v.strip() for k, v in config.items() if _CREATES_COLUMN_RE.search(k) and isinstance(v, str)}
+    writes = OUTPUT_COLUMN_SETTINGS.get(recipe_id, set())
+    out = {v.strip() for k, v in config.items()
+           if (_CREATES_COLUMN_RE.search(k) or k in writes) and isinstance(v, str) and v.strip()}
+    if "target_column" in writes and isinstance(config.get("formulas"), list):     # batch formulas
+        out |= {str(f["target_column"]).strip() for f in config["formulas"]
+                if isinstance(f, dict) and str(f.get("target_column") or "").strip()}
     for key in ("query", "sql", "sql_query"):
         if isinstance(config.get(key), str):
             out |= sql_output_columns(config[key])
@@ -261,10 +276,10 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
     if known_cols is not None:
         created: Set[str] = set()
         for n in r.nodes:
-            created |= created_columns(n["config"])
+            created |= created_columns(n["config"], n["recipe_id"])
         allowed = known_cols | created
         for n in r.nodes:
-            r.column_errors.extend(column_errors(n["id"], n["config"], allowed))
+            r.column_errors.extend(column_errors(n["id"], n["config"], allowed, recipe_id=n["recipe_id"]))
 
     # ── edges ──
     pairs: Set[Tuple[str, str]] = set()
