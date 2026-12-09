@@ -1,7 +1,11 @@
 import re
 import json
+import time
+import threading
 import urllib.request
 import urllib.parse
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
 from backend.app.recipes.base.recipe import BaseRecipe, RecipePort
@@ -537,9 +541,65 @@ def translate_text_offline(text: str, target_lang: str, source_lang: str = "auto
     return "".join(translated_tokens)
 
 
+_GOOGLE_TRANSLATE_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
+_GOOGLE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
+_MARKER_RE = re.compile(r"(?:^|\n)\s*@@\s*(\d+)\s*@@\s*")
+
+
+def _request_google_translate(
+    text: str,
+    target_code: str,
+    source_code: str,
+    timeout: float = 8.0,
+) -> Tuple[Optional[str], bool, Optional[str]]:
+    """
+    Sends a request to the public Google Translate endpoint (GET for standard payloads, POST for large ones).
+    Returns (translated_text_or_None, retryable_rate_limit_or_transient, error_detail).
+    """
+    try:
+        base_url = (
+            f"{_GOOGLE_TRANSLATE_ENDPOINT}?"
+            f"client=gtx&sl={urllib.parse.quote(source_code)}&tl={urllib.parse.quote(target_code)}&dt=t"
+        )
+        encoded_q = urllib.parse.quote(text)
+        if len(base_url) + len(encoded_q) + 3 <= 3800:
+            req = urllib.request.Request(
+                f"{base_url}&q={encoded_q}",
+                headers={"User-Agent": _GOOGLE_USER_AGENT},
+            )
+        else:
+            body = urllib.parse.urlencode({"q": text}).encode("utf-8")
+            req = urllib.request.Request(
+                base_url,
+                data=body,
+                headers={
+                    "User-Agent": _GOOGLE_USER_AGENT,
+                    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                },
+            )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            if response.status == 200:
+                raw = response.read().decode("utf-8")
+                data = json.loads(raw)
+                if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
+                    segments = [seg[0] for seg in data[0] if seg and len(seg) > 0 and seg[0]]
+                    if segments:
+                        return "".join(segments), False, None
+            return None, False, f"HTTP {response.status}: unexpected response payload"
+    except urllib.error.HTTPError as e:
+        retryable = e.code in (429, 500, 502, 503, 504)
+        detail = f"HTTP {e.code}: {e.reason}"
+        logger.debug(f"Online translation HTTP error ({detail})")
+        return None, retryable, detail
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        logger.debug(f"Online translation request failed ({detail}), transient failure.")
+        return None, True, detail
+
+
 def translate_text_online_google(text: str, target_lang: str, source_lang: str = "auto") -> Optional[str]:
     """
-    Attempts public Google Translate endpoint with short timeout.
+    Attempts public Google Translate endpoint with a short timeout.
     Returns None on network timeout/failure to trigger offline fallback.
     """
     if not text or not isinstance(text, str) or not text.strip():
@@ -547,28 +607,188 @@ def translate_text_online_google(text: str, target_lang: str, source_lang: str =
 
     target_code = normalize_lang_code(target_lang)
     source_code = "auto" if source_lang in ["auto", "", None] else normalize_lang_code(source_lang)
+    translated, _, _ = _request_google_translate(text, target_code, source_code, timeout=4.0)
+    return translated
 
-    try:
-        url = (
-            f"https://translate.googleapis.com/translate_a/single?"
-            f"client=gtx&sl={source_code}&tl={target_code}&dt=t&q="
-            + urllib.parse.quote(text)
+
+def _chunk_google_batches(
+    texts: List[str],
+    max_items: int = 25,
+    max_chars: int = 1400,
+) -> List[List[str]]:
+    """Groups unique strings into bounded character/item batches for Google Translate POST requests."""
+    batches: List[List[str]] = []
+    solo_batches: List[List[str]] = []
+    current: List[str] = []
+    current_chars = 0
+
+    for item in texts:
+        # Strings containing the batch delimiter or exceeding max_chars go solo without delimiters.
+        if "@@" in item or len(item) >= max_chars:
+            solo_batches.append([item])
+            continue
+
+        item_cost = len(item) + 10
+        if current and (len(current) >= max_items or current_chars + item_cost > max_chars):
+            batches.append(current)
+            current = []
+            current_chars = 0
+
+        current.append(item)
+        current_chars += item_cost
+
+    if current:
+        batches.append(current)
+    batches.extend(solo_batches)
+    return batches
+
+
+def _parse_batched_markers(joined: str, expected_count: int) -> Optional[List[str]]:
+    """Extracts indexed translations from a delimiter-joined Google Translate response."""
+    matches = list(_MARKER_RE.finditer(joined))
+    if len(matches) != expected_count:
+        return None
+
+    results: List[str] = []
+    for i, match in enumerate(matches):
+        if int(match.group(1)) != i:
+            return None
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(joined)
+        results.append(joined[start:end].strip())
+    return results
+
+
+def _translate_google_batch(
+    batch: List[str],
+    target_code: str,
+    source_code: str,
+    max_retries: int = 2,
+) -> Tuple[Dict[str, Optional[str]], bool, Optional[str]]:
+    """
+    Translates one batch via Google Translate. Splits misaligned batches recursively.
+    Returns ({src: translated_or_None}, hit_rate_limit_or_transient_error, last_error).
+    """
+    if not batch:
+        return {}, False, None
+
+    if len(batch) == 1:
+        item = batch[0]
+        last_error: Optional[str] = None
+        for attempt in range(max_retries + 1):
+            translated, retryable, err_detail = _request_google_translate(item, target_code, source_code)
+            if translated is not None:
+                return {item: translated}, False, None
+            last_error = err_detail or last_error
+            if not retryable or attempt >= max_retries:
+                return {item: None}, retryable, last_error
+            time.sleep(0.75 * (2 ** attempt))
+        return {item: None}, True, last_error
+
+    payload = "\n".join(f"@@{i}@@ {item}" for i, item in enumerate(batch))
+    joined: Optional[str] = None
+    last_retryable = False
+    last_error = None
+    for attempt in range(max_retries + 1):
+        joined, last_retryable, err_detail = _request_google_translate(payload, target_code, source_code)
+        if joined is not None:
+            break
+        last_error = err_detail or last_error
+        if not last_retryable or attempt >= max_retries:
+            return {item: None for item in batch}, last_retryable, last_error
+        time.sleep(0.75 * (2 ** attempt))
+
+    if joined is None:
+        return {item: None for item in batch}, last_retryable, last_error
+
+    parsed = _parse_batched_markers(joined, len(batch))
+    if parsed is not None:
+        return {src: trans for src, trans in zip(batch, parsed)}, False, None
+
+    # Marker mismatch: split in half so only conflicting segments fall back to smaller calls.
+    mid = len(batch) // 2
+    left_map, left_err, left_msg = _translate_google_batch(batch[:mid], target_code, source_code, max_retries=max_retries)
+    right_map, right_err, right_msg = _translate_google_batch(batch[mid:], target_code, source_code, max_retries=max_retries)
+    left_map.update(right_map)
+    return left_map, (left_err or right_err), (left_msg or right_msg)
+
+
+def _translate_unique_online_google(
+    unique_texts: List[str],
+    target_lang: str,
+    source_lang: str = "auto",
+    strict_online: bool = False,
+    max_workers: int = 2,
+) -> Tuple[Dict[str, Optional[str]], Dict[str, Any]]:
+    """
+    Translates deduplicated strings using paced batched requests and a circuit breaker.
+    Prevents thousands of rows from blocking workers for hours or tripping anti-burst 429s.
+    """
+    target_code = normalize_lang_code(target_lang)
+    source_code = "auto" if source_lang in ["auto", "", None] else normalize_lang_code(source_lang)
+
+    batches = _chunk_google_batches(unique_texts)
+    results: Dict[str, Optional[str]] = {}
+    stats: Dict[str, Any] = {
+        "unique_values": len(unique_texts),
+        "batches_total": len(batches),
+        "batches_completed": 0,
+        "online_translated_values": 0,
+        "offline_fallback_values": 0,
+        "circuit_breaker_tripped": 0,
+        "last_error": None,
+    }
+    if not batches:
+        return results, stats
+
+    breaker_lock = threading.Lock()
+    consecutive_failures = 0
+    breaker_open = False
+    last_error: Optional[str] = None
+    max_consecutive_failures = 5
+    retries = 3 if strict_online else 1
+    workers = min(max_workers, len(batches))
+
+    def _run_batch(idx: int, batch: List[str]) -> Tuple[List[str], Dict[str, Optional[str]], bool]:
+        nonlocal consecutive_failures, breaker_open, last_error
+        with breaker_lock:
+            if breaker_open:
+                return batch, {item: None for item in batch}, True
+        # Gentle stagger on initial batches avoids bursting cloud IPs into HTTP 429
+        if idx > 0 and idx < workers:
+            time.sleep(0.15 * idx)
+        batch_map, hit_error, err_detail = _translate_google_batch(
+            batch, target_code, source_code, max_retries=retries
         )
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"}
-        )
-        with urllib.request.urlopen(req, timeout=2.5) as response:
-            if response.status == 200:
-                body = response.read().decode("utf-8")
-                data = json.loads(body)
-                if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
-                    translated_segments = [seg[0] for seg in data[0] if seg and len(seg) > 0 and seg[0]]
-                    if translated_segments:
-                        return "".join(translated_segments)
-    except Exception as e:
-        logger.debug(f"Online translation request failed ({e}), falling back to offline dictionary.")
-    return None
+        with breaker_lock:
+            if err_detail:
+                last_error = err_detail
+            if any(v is not None for v in batch_map.values()):
+                consecutive_failures = 0
+            elif hit_error:
+                consecutive_failures += 1
+                if consecutive_failures >= max_consecutive_failures:
+                    breaker_open = True
+        return batch, batch_map, hit_error
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="GoogleTranslate") as pool:
+        futures = [pool.submit(_run_batch, idx, batch) for idx, batch in enumerate(batches)]
+        for fut in as_completed(futures):
+            batch, batch_map, _ = fut.result()
+            stats["batches_completed"] += 1
+            for item in batch:
+                val = batch_map.get(item)
+                results[item] = val
+                if val is not None:
+                    stats["online_translated_values"] += 1
+                else:
+                    stats["offline_fallback_values"] += 1
+
+    if breaker_open:
+        stats["circuit_breaker_tripped"] = 1
+    stats["last_error"] = last_error
+
+    return results, stats
 
 
 class TranslationRecipe(BaseRecipe):
@@ -667,6 +887,7 @@ class TranslationRecipe(BaseRecipe):
                     "enum": [
                         "Offline Dictionary (Fast & Deterministic)",
                         "Google Translate (Public Web API with Offline Fallback)",
+                        "Google Translate (Online Only - No Offline Fallback)",
                         "Mock / Simulation"
                     ],
                     "default": "Offline Dictionary (Fast & Deterministic)",
@@ -750,39 +971,64 @@ class TranslationRecipe(BaseRecipe):
                 }
             }
 
-        # Translation function with memoization/cache
-        translation_cache: Dict[str, str] = {}
+        # Deduplicate all non-empty strings across target columns once before mapping
+        unique_texts: List[str] = []
+        seen_texts = set()
+        for col in target_cols:
+            for val in out_df[col].dropna():
+                val_str = str(val)
+                if val_str.strip() and val_str not in seen_texts:
+                    seen_texts.add(val_str)
+                    unique_texts.append(val_str)
 
-        def _translate_value(val: Any) -> Any:
+        translation_cache: Dict[str, str] = {}
+        google_stats: Optional[Dict[str, Any]] = None
+        is_mock = "mock" in engine_raw
+        is_google = "google" in engine_raw
+        strict_online = is_google and (
+            "online only" in engine_raw or "no offline" in engine_raw or "strict" in engine_raw
+        )
+
+        if is_mock:
+            for val_str in unique_texts:
+                translation_cache[val_str] = f"[{target_lang.upper()}] {val_str}"
+        elif is_google:
+            online_map, google_stats = _translate_unique_online_google(
+                unique_texts,
+                target_lang=target_lang,
+                source_lang=source_lang,
+                strict_online=strict_online,
+            )
+            failed_items = [s for s in unique_texts if online_map.get(s) is None]
+            if strict_online and failed_items:
+                detail = google_stats.get("last_error") or "rate limiting or network failure"
+                raise RuntimeError(
+                    f"Google Translate (Online Only) failed for {len(failed_items)} of {len(unique_texts)} "
+                    f"unique values ({detail})."
+                )
+            for val_str in unique_texts:
+                translated = online_map.get(val_str)
+                if translated is None:
+                    translated = translate_text_offline(val_str, target_lang, source_lang)
+                translation_cache[val_str] = translated
+        else:
+            for val_str in unique_texts:
+                translation_cache[val_str] = translate_text_offline(val_str, target_lang, source_lang)
+
+        def _lookup_cached(val: Any) -> Any:
             if val is None or pd.isna(val):
                 return val
             val_str = str(val)
             if not val_str.strip():
                 return val_str
-
-            if val_str in translation_cache:
-                return translation_cache[val_str]
-
-            if "mock" in engine_raw:
-                translated = f"[{target_lang.upper()}] {val_str}"
-            elif "google" in engine_raw:
-                online_res = translate_text_online_google(val_str, target_lang, source_lang)
-                if online_res is not None:
-                    translated = online_res
-                else:
-                    translated = translate_text_offline(val_str, target_lang, source_lang)
-            else:
-                translated = translate_text_offline(val_str, target_lang, source_lang)
-
-            translation_cache[val_str] = translated
-            return translated
+            return translation_cache.get(val_str, val_str)
 
         total_translations = 0
         column_summaries = {}
 
         for col in target_cols:
             series = out_df[col]
-            translated_series = series.apply(_translate_value)
+            translated_series = series.map(_lookup_cached)
             non_empty_count = translated_series.dropna().count()
             total_translations += int(non_empty_count)
 
@@ -802,21 +1048,30 @@ class TranslationRecipe(BaseRecipe):
 
         lang_name = SUPPORTED_LANGUAGES.get(target_lang, target_lang.upper())
         engine_display = (
-            "Mock Simulation" if "mock" in engine_raw
-            else "Google Translate (Public)" if "google" in engine_raw
+            "Mock Simulation" if is_mock
+            else "Google Translate (Online Only)" if strict_online
+            else "Google Translate (Public)" if is_google
             else "Offline Dictionary"
         )
 
-        metrics = {
+        metrics: Dict[str, Any] = {
             "total_rows": len(out_df),
             "translated_columns": target_cols,
             "target_language": target_lang,
             "target_language_name": lang_name,
             "source_language": source_lang,
             "engine": engine_display,
+            "unique_values": len(unique_texts),
             "total_translated_cells": total_translations,
             "column_breakdown": column_summaries
         }
+        if google_stats is not None:
+            metrics["online_translated_values"] = google_stats["online_translated_values"]
+            metrics["offline_fallback_values"] = google_stats["offline_fallback_values"]
+            metrics["batches_total"] = google_stats["batches_total"]
+            metrics["circuit_breaker_tripped"] = bool(google_stats["circuit_breaker_tripped"])
+            if google_stats.get("last_error"):
+                metrics["last_error"] = google_stats["last_error"]
 
         output_summary = {
             "title": "Text Translation Completed",

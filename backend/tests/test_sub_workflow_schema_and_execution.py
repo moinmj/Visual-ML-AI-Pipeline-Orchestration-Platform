@@ -367,3 +367,70 @@ async def test_list_workflows_category_and_filter_param(api_and_child):
     # Invalid category returns 400
     bad = await client.get("/api/v1/workflows/", params={"category": "invalid_cat"})
     assert bad.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_list_workflows_filtered_by_sub_workflow_id(api_and_child):
+    client, child_id, _ = api_and_child
+
+    # Parent A uses child_id via node.config
+    parent_a_id = str(uuid.uuid4())
+    r_a = await client.post("/api/v1/workflows/", json={
+        "id": parent_a_id,
+        "name": "Parent Alpha",
+        "nodes": [
+            {"id": "src_1", "recipe_id": "csv_loader", "position": {"x": 0, "y": 0}},
+            {"id": "aw_1", "recipe_id": "add_workflow", "config": {"workflow_id": child_id}, "position": {"x": 200, "y": 0}},
+        ],
+        "edges": [{"source": "src_1", "target": "aw_1"}],
+        "node_configs": {"src_1": {}, "aw_1": {"workflow_id": child_id}},
+    })
+    assert r_a.status_code in (200, 201), r_a.text
+
+    # Parent B uses child_id via nested node_configs[id].config (node itself has empty config)
+    parent_b_id = str(uuid.uuid4())
+    r_b = await client.post("/api/v1/workflows/", json={
+        "id": parent_b_id,
+        "name": "Parent Beta",
+        "nodes": [
+            {"id": "src_2", "recipe_id": "csv_loader", "position": {"x": 0, "y": 0}},
+            {"id": "aw_2", "recipe_id": "sub_workflow", "position": {"x": 200, "y": 0}},
+        ],
+        "edges": [{"source": "src_2", "target": "aw_2"}],
+        "node_configs": {"src_2": {}, "aw_2": {"recipe_id": "add_workflow", "config": {"workflow_id": child_id}}},
+    })
+    assert r_b.status_code in (200, 201), r_b.text
+
+    # Unrelated workflow pointing to a different sub-workflow ID
+    other_id = str(uuid.uuid4())
+    r_other = await client.post("/api/v1/workflows/", json={
+        "id": other_id,
+        "name": "Unrelated Parent",
+        "nodes": [{"id": "aw_x", "recipe_id": "add_workflow", "config": {"workflow_id": "other-sub-wf"}, "position": {"x": 0, "y": 0}}],
+        "edges": [],
+        "node_configs": {},
+    })
+    assert r_other.status_code in (200, 201), r_other.text
+
+    # Filter by sub_workflow_id returns only Parent Alpha and Parent Beta
+    res = await client.get("/api/v1/workflows/", params={"sub_workflow_id": child_id})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["total_records"] == 2
+    assert {w["id"] for w in body["data"]} == {parent_a_id, parent_b_id}
+    assert body["category_counts"] == {"Workflows": 2, "Subworkflows": 0}
+    assert all(w["category"] == "Workflows" and w["is_sub_workflow"] is False for w in body["data"])
+
+    # Combines cleanly with search and pagination
+    paged = (await client.get("/api/v1/workflows/", params={"sub_workflow_id": child_id, "limit": 1, "page": 2})).json()
+    assert paged["total_records"] == 2
+    assert paged["total_pages"] == 2
+    assert len(paged["data"]) == 1
+
+    searched = (await client.get("/api/v1/workflows/", params={"sub_workflow_id": child_id, "search": "Alpha"})).json()
+    assert [w["id"] for w in searched["data"]] == [parent_a_id]
+
+    # Unknown sub_workflow_id returns empty list
+    none_res = (await client.get("/api/v1/workflows/", params={"sub_workflow_id": "does-not-exist"})).json()
+    assert none_res["total_records"] == 0
+    assert none_res["data"] == []
