@@ -206,7 +206,7 @@ def test_translation_mock_engine():
 
 
 def test_translation_google_batched_dedup_and_marker_handling(monkeypatch):
-    """Google Translate batches unique strings via POST, deduplicates repeats, and handles @@ safely."""
+    """Google Translate batches unique strings, deduplicates repeats, and handles @@ safely."""
     import backend.app.recipes.nlp.translation as tr_mod
 
     recorded_calls = []
@@ -219,8 +219,8 @@ def test_translation_google_batched_dedup_and_marker_handling(monkeypatch):
             for line in lines:
                 prefix, rest = line.split(" ", 1)
                 out_lines.append(f"{prefix} [{target_code}] {rest}")
-            return "\n".join(out_lines), False
-        return f"[{target_code}] {text}", False
+            return "\n".join(out_lines), False, None
+        return f"[{target_code}] {text}", False, None
 
     monkeypatch.setattr(tr_mod, "_request_google_translate", fake_request)
 
@@ -276,11 +276,11 @@ def test_translation_google_batch_bisect_on_marker_mismatch(monkeypatch):
     def flaky_request(text, target_code, source_code, timeout=8.0):
         # Corrupt any batch with >= 2 items; succeed on single items
         if "@@1@@" in text:
-            return "corrupted unindexed output", False
+            return "corrupted unindexed output", False, None
         if text.startswith("@@0@@ "):
             _, rest = text.split(" ", 1)
-            return f"@@0@@ tr:{rest}", False
-        return f"tr:{text}", False
+            return f"@@0@@ tr:{rest}", False, None
+        return f"tr:{text}", False, None
 
     monkeypatch.setattr(tr_mod, "_request_google_translate", flaky_request)
 
@@ -308,11 +308,11 @@ def test_translation_google_circuit_breaker_falls_back_fast(monkeypatch):
     def failing_request(text, target_code, source_code, timeout=8.0):
         nonlocal call_count
         call_count += 1
-        return None, True  # simulated 429 / network failure
+        return None, True, "HTTP 429: Too Many Requests"
 
     monkeypatch.setattr(tr_mod, "_request_google_translate", failing_request)
 
-    # 450 unique values (~12 batches at 40/batch); breaker must trip before running all batches
+    # 450 unique values (~18 batches at 25/batch); breaker must trip before running all batches
     df = pd.DataFrame({"subject": [f"thank you {i}" for i in range(450)]})
     recipe = TranslationRecipe()
     res = recipe.execute(
@@ -327,21 +327,26 @@ def test_translation_google_circuit_breaker_falls_back_fast(monkeypatch):
 
     assert res["metrics"]["circuit_breaker_tripped"] is True
     assert res["metrics"]["offline_fallback_values"] == 450
+    assert res["metrics"]["last_error"] == "HTTP 429: Too Many Requests"
     assert call_count < 20  # Stopped early instead of hammering 450+ times
     assert "gracias" in res["dataframe"].loc[0, "subject_translated"].lower()
 
 
 def test_translation_google_strict_online_fails_instead_of_partial_dictionary(monkeypatch):
-    """Strict online mode raises cleanly when Google fails instead of substituting partial lexicon words."""
+    """Strict online mode raises cleanly with HTTP/error details instead of partial dictionary words."""
     import backend.app.recipes.nlp.translation as tr_mod
 
     monkeypatch.setattr(tr_mod.time, "sleep", lambda _: None)
-    monkeypatch.setattr(tr_mod, "_request_google_translate", lambda *a, **kw: (None, True))
+    monkeypatch.setattr(
+        tr_mod,
+        "_request_google_translate",
+        lambda *a, **kw: (None, True, "HTTP 429: Too Many Requests"),
+    )
 
     recipe = TranslationRecipe()
     df = pd.DataFrame({"subject": ["Thank you for your inquiry"]})
 
-    with pytest.raises(RuntimeError, match="Google Translate \\(Online Only\\) failed"):
+    with pytest.raises(RuntimeError, match="HTTP 429: Too Many Requests"):
         recipe.execute(
             inputs={"dataframe": df},
             config={
