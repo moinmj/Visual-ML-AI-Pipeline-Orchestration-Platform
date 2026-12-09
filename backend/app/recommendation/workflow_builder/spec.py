@@ -118,13 +118,38 @@ def _is_source_name(said: str, labels: List[str]) -> bool:
     return any(s in words for s in _stems(said)) or any(s.rstrip("s") in words for s in _stems(said))
 
 
+# Words the LLM sometimes lists as column words that are never meant as a column: verbs of the
+# request and time / function words ("what product will run for next 10 years").
+_NOT_COLUMN_WORDS = set("""
+a about after all an and any are be been before build building by can could create do does doing for
+forecast forecasting from get give go going have how if in into is it its make making many me much my
+next now of on or our over per predict predicting prediction run running runs see send should show
+some than that the their them then there these this those to train training upcoming use want what
+when where which who whose why will with would year years month months week weeks day days future
+""".split())
+
+
+def _said_in_query(said: str, query: str) -> bool:
+    """True when every word of `said` (or a form of it) appears in the request."""
+    from backend.app.recommendation.workflow_builder.clarify import _stems
+    q_words = set()
+    for w in re.findall(r"[a-z0-9]+", str(query or "").lower().replace("_", " ")):
+        q_words.update(_stems(w))
+    words = re.findall(r"[a-z0-9]+", str(said or "").lower().replace("_", " "))
+    return bool(words) and all(any(s in q_words for s in _stems(w)) for w in words)
+
+
 def resolve_spec(intent: Dict[str, Any], column_names: Optional[List[str]], answers: List[Dict[str, str]],
-                 source_labels: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+                 source_labels: Optional[List[str]] = None, query: Optional[str] = None) -> List[Dict[str, Any]]:
     """Fills intent["column_map"] and intent["assumptions"]; returns the questions still worth asking.
-    source_labels: names of the sources; a word that names a source is not asked about as a column."""
+    source_labels: names of the sources; a word that names a source is not asked about as a column.
+    query: the request; a column word that is not in it (the LLM added it) is dropped."""
     from backend.app.recommendation.workflow_builder.clarify import resolve_column
     notes = intent.setdefault("assumptions", [])
     cmap: Dict[str, str] = dict(intent.get("column_map") or {})
+    if query is not None:
+        cmap = {k: v for k, v in cmap.items() if _said_in_query(k, query)}
+        intent["column_refs"] = [r for r in intent.get("column_refs") or [] if _said_in_query(r["said"], query)]
     questions: List[Dict[str, Any]] = []
     asked_before = bool(answers)
 
@@ -142,6 +167,8 @@ def resolve_spec(intent: Dict[str, Any], column_names: Optional[List[str]], answ
             col = col or resolve_column(said, names) or (resolve_column(ref["column"], names) if ref.get("column") else None)
             if not col and _is_source_name(said, source_labels or []):
                 continue           # a table name ('join sales with products'), not a column
+            if not col and said.strip().lower() in _NOT_COLUMN_WORDS:
+                continue           # a verb or function word ('run', 'next'), not a column
             if col:
                 cmap[said] = col
                 if col.lower() not in (said.lower(), said.lower().replace(" ", "_")):

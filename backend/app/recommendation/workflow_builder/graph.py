@@ -72,7 +72,8 @@ def resolve(S: Dict[str, Any]) -> None:
     intent, infos, answers = S["intent"], S["infos"], S["answers"]
     known = clarify._known_columns(infos)
     labels = [str(i.get("label")) for i in infos if i.get("label")] + [str(s.get("label")) for s in S["sources"] if s.get("label")]
-    spec_questions = spec.resolve_spec(intent, [str(c["name"]) for c in known] if known else None, answers, labels)
+    spec_questions = spec.resolve_spec(intent, [str(c["name"]) for c in known] if known else None, answers, labels,
+                                       query=S["query"])
     questions = clarify.gate(intent, infos, answers, S["query"])
     if not any(q.get("field") == "ml_anyway" for q in questions):
         seen = {q["question"].lower() for q in questions}
