@@ -462,6 +462,69 @@ def rank_key(candidate: Dict[str, Any]) -> Tuple[float, float, float]:
     )
 
 
+# ---------------------------------------------------------------------------------------------
+# User-set target score (stop as soon as one attempt reaches it)
+# ---------------------------------------------------------------------------------------------
+
+# Metrics the evaluators report beyond the ranking metrics above, per supervised family.
+_EXTRA_TARGET_METRICS: Dict[str, Tuple[str, ...]] = {
+    "classification": ("accuracy", "balanced_accuracy", "f1_score", "precision", "recall", "roc_auc"),
+    "regression": ("r2_score", "rmse", "mae", "mse", "mape"),
+}
+# Metrics that live between 0 and 1, so a target typed as 80 means 0.80.
+FRACTION_METRICS = frozenset(
+    {
+        "accuracy", "balanced_accuracy", "f1_score", "precision", "recall", "roc_auc",
+        "r2_score", "silhouette_score", "concordance_index", "modularity_score",
+    }
+)
+_LOWER_IS_BETTER_HINTS = ("rmse", "mae", "mse", "mape", "error", "loss")
+
+
+def valid_target_metrics(problem_type: str) -> List[str]:
+    """Metric names a target score can be set on for this family."""
+    names = [metric for metric, _ in score_metrics_for(problem_type)]
+    for metric in _EXTRA_TARGET_METRICS.get(problem_type, ()):
+        if metric not in names:
+            names.append(metric)
+    return names
+
+
+def known_target_metrics() -> List[str]:
+    known: List[str] = []
+    for key in FAMILIES:
+        for metric in valid_target_metrics(key):
+            if metric not in known:
+                known.append(metric)
+    return known
+
+
+def default_target_metric(problem_type: str) -> Optional[str]:
+    """The metric a bare target score applies to: accuracy for classification, else the family's first."""
+    if problem_type == "classification":
+        return "accuracy"
+    metrics = score_metrics_for(problem_type)
+    return metrics[0][0] if metrics else None
+
+
+def target_direction(problem_type: str, metric: str) -> str:
+    """'max' when higher is better, 'min' when lower is better."""
+    known = metric_direction(problem_type, metric)
+    if known:
+        return known
+    return "min" if any(hint in metric.lower() for hint in _LOWER_IS_BETTER_HINTS) else "max"
+
+
+def normalize_target_score(metric: str, value: float) -> float:
+    """A fraction metric given as a percentage (80) becomes 0.80; anything else is unchanged."""
+    if metric in FRACTION_METRICS:
+        if 1 < value <= 100:
+            return value / 100.0
+        if value > 100:
+            raise ValueError(f"A target for '{metric}' must be at most 1 (or 100 as a percentage); got {value}.")
+    return float(value)
+
+
 def metric_direction(problem_type: str, metric: Optional[str]) -> Optional[str]:
     for name, direction in score_metrics_for(problem_type):
         if name == metric:
