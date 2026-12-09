@@ -50,6 +50,12 @@ class CheckResult:
                               for n, f, c in self.column_errors]
 
 
+try:
+    from backend.app.recipes.agents.structured_output_enforcer import TRACE_COLUMNS as _TRACE_COLUMNS
+except Exception:    # the recipe is optional for the checker
+    _TRACE_COLUMNS = ("thought_process", "agent_trajectory", "trajectory")
+
+
 def _filled(v: Any) -> bool:
     return v not in (None, "", [], {})
 
@@ -120,6 +126,10 @@ def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str]
             continue
         if _CONTACT_KEY_RE.search(key) and _filled(value) and not _mentioned(value, haystack):
             r.needs_setup.append({"node_id": nid, "field": key, "why": "Not given in the request; enter it in the node settings."})
+            continue
+        if rid == "structured_output_enforcer" and key == "source_column" and str(value).strip() in _TRACE_COLUMNS:
+            r.warnings.append(f"Node '{nid}': '{value}' is the agent's reasoning trace, not its reply; "
+                              "'Raw LLM Output Column' left empty so the node reads the agent's answer.")
             continue
         enum = spec.get("enum")
         if isinstance(enum, list) and enum and _filled(value) and not isinstance(value, (list, dict)) and value not in enum:

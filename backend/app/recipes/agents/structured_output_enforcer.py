@@ -85,6 +85,14 @@ KNOWN_LLM_OUTPUT_COLUMNS = (
     "llm_output", "synthesized_response", "final_synthesis", "agent_answer", "research_summary",
     "document_answer", "visual_analysis", "response", "answer", "completion",
 )
+# Reasoning traces written next to the answer (llm_agent's thought_process starts with
+# "[Live LLM (provider/model)]: " and may hold tool output). Never the column to parse: when one is
+# set and an answer column is present, the answer column is read instead.
+TRACE_COLUMNS = ("thought_process", "agent_trajectory", "trajectory")
+# A tag line such as "[Live LLM (gemini/gemini-2.5-flash)]: " in front of the reply.
+_LEADING_TAG_RE = re.compile(r"(?:^|\n)\[[^\[\]\n]{1,200}\]:[ \t]*")
+# A note line after the reply, such as "[Reply was cut off at max tokens; continued 1x]".
+_TRAILING_NOTE_RE = re.compile(r"(?:\n\[[^\[\]\n]{1,200}\][ \t]*)+$")
 
 
 class StructuredOutputEnforcerRecipe(BaseRecipe):
@@ -186,9 +194,22 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
         m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", t, re.IGNORECASE)
         if m:
             return m.group(1).strip()
-        # Find first { or [ and last } or ]
+        # Drop "[tag]: " prefixes (the reply follows the last one) and "[note]" lines after it, so the
+        # tag's "[" is not taken for the start of a JSON array.
+        tags = list(_LEADING_TAG_RE.finditer(t))
+        if tags and re.search(r"[\{\[]", t[tags[-1].end():]):
+            t = t[tags[-1].end():].strip()
+        t = _TRAILING_NOTE_RE.sub("", t).strip()
+        # Find first { or [ and last } or ]. When both exist, the slice that parses into an object
+        # (or a list of objects) wins: "See [1]: {...}" is the object, "[{...}]" is the list.
         first_brace = t.find("{")
         first_bracket = t.find("[")
+        if first_brace != -1 and first_bracket != -1:
+            obj = self._slice(t, "{", "}")
+            arr = self._slice(t, "[", "]")
+            for cand in sorted(filter(None, (obj, arr)), key=lambda c: t.find(c)):
+                if self._is_object_json(cand):
+                    return cand
         start_idx = -1
         if first_brace != -1 and (first_bracket == -1 or first_brace < first_bracket):
             start_idx = first_brace
@@ -201,6 +222,23 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
             if end_idx != -1 and end_idx >= start_idx:
                 return t[start_idx : end_idx + 1].strip()
         return t
+
+    @staticmethod
+    def _slice(t: str, open_ch: str, close_ch: str) -> str:
+        start, end = t.find(open_ch), t.rfind(close_ch)
+        return t[start:end + 1].strip() if start != -1 and end >= start else ""
+
+    @staticmethod
+    def _is_object_json(text: str) -> bool:
+        """True when text parses (JSON, or a Python literal) into an object or a list of objects."""
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                v = loader(text)
+            except Exception:
+                continue
+            if isinstance(v, dict) or (isinstance(v, list) and v and isinstance(v[0], dict)):
+                return True
+        return False
 
     def _column_parses(self, series: "pd.Series", auto_repair: bool) -> bool:
         """True when the column's first non-empty value parses into a JSON object."""
@@ -336,6 +374,14 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
                 f"Source column '{source_col}' not found in input table. Set 'Raw LLM Output Column' to one of: "
                 f"{', '.join(str(c) for c in df.columns)}."
             )
+        source_note = ""
+        if source_col in TRACE_COLUMNS:
+            answer = next((c for c in KNOWN_LLM_OUTPUT_COLUMNS if c in df.columns), None)
+            if answer:
+                source_note = (f"'{source_col}' is the agent's reasoning trace, not its reply; "
+                               f"read '{answer}' instead. Set 'Raw LLM Output Column' to '{answer}' or leave it empty.")
+                logger.warning(f"StructuredOutputEnforcer: {source_note}")
+                source_col = answer
         has_schema = bool(properties or required_fields)
 
         result_df = df.copy()
@@ -392,7 +438,11 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
             # Malformed recovery
             if not is_valid:
                 if handle_malformed == "raise_error":
-                    raise ValidationException(f"Failed to parse LLM structured output on row {idx}: {err_msg}")
+                    start = re.sub(r"\s+", " ", raw_text.strip())[:80]
+                    raise ValidationException(
+                        f"Failed to parse LLM structured output on row {idx} of column '{source_col}' "
+                        f"(text starts: {start!r}): {err_msg}. The column must hold a JSON object; "
+                        f"set 'Malformed Response Policy' to 'regex_extraction' to recover fields instead of stopping.")
                 elif handle_malformed == "regex_extraction":
                     parsed_dict = self._regex_fallback_extract(raw_text, properties)
                 else:  # fallback_defaults
@@ -465,6 +515,7 @@ class StructuredOutputEnforcerRecipe(BaseRecipe):
                 "schema_compliant_pct": round(schema_valid_count / len(result_df) * 100, 2),
                 "auto_repair_enabled": auto_repair,
                 "source_column_used": source_col,
+                **({"source_column_note": source_note} if source_note else {}),
             }
         }
 
