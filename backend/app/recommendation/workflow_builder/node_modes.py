@@ -350,7 +350,9 @@ def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_
 
 def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
                    hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
-                   session_id: Optional[str] = None) -> Dict[str, Any]:
+                   session_id: Optional[str] = None, clarification_id: Optional[str] = None) -> Dict[str, Any]:
+    """clarification_id is accepted for a uniform API; configure understands and sets the node in one
+    LLM call, so there is no separate understanding to resume."""
     mode = "configure_node"
     err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
     if err:
@@ -479,7 +481,7 @@ def _secret(key: str) -> bool:
 # ── extend_from_node ────────────────────────────────────────────────────────────────────
 def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
                      hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
-                     session_id: Optional[str] = None) -> Dict[str, Any]:
+                     session_id: Optional[str] = None, clarification_id: Optional[str] = None) -> Dict[str, Any]:
     from backend.app.recommendation.workflow_builder.builder import run_stages
     mode = "extend_from_node"
     err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
@@ -518,10 +520,15 @@ def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optiona
                 if raw.get("id") not in copied:
                     copied.append(str(raw.get("id")))
 
+    from backend.app.recommendation.workflow_builder import sessions
+    sig = sessions.fingerprint("extend", target, sorted(ctx["nodes"]), [(e["source"], e["target"]) for e in ctx["edges"]],
+                               node["config"])
+    resumed = sessions.load(clarification_id, mode, sig) if answers else None
     start_rows = node_sample(ctx, target)
     built = run_stages(query, [start], [info], hints, answers, reserved_ids=reserved, canvas_note=note,
                        new_source_recipes=new_sources, prefill=prefill,
-                       frames={target: start_rows} if start_rows is not None else {})
+                       frames={target: start_rows} if start_rows is not None else {},
+                       session_sig=sig, session_mode=mode, clarification_id=clarification_id, resumed=resumed)
     if start_rows is None and built.get("dry_run", {}).get("status") == "skipped":
         built["dry_run"]["reason"] = ("No sample data for the selected node: run the pipeline up to it on the canvas "
                                       "once, so the preview can use its output.")

@@ -1,0 +1,216 @@
+{
+  "about": "Live evaluation cases for Recommend AI (evaluation.py). Each case comes from a real request, a past failure or a feature. Data is generated, so no real customer data is sent anywhere.",
+  "cases": [
+    {
+      "id": "churn_predict_and_email",
+      "mode": "build",
+      "query": "Predict which customers will churn and email the list of at-risk customers to the retention team",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["xgboost_trainer|random_forest_trainer|lightgbm_trainer|catboost_trainer|linear_trainer", "gmail"],
+                 "target_column": "churned", "needs_setup_fields": ["to_email"], "never_asks_about": ["algorithm", "model type", "test size"],
+                 "steps_built_min": 0.6, "max_seconds": 120}
+    },
+    {
+      "id": "misspelt_target",
+      "mode": "build",
+      "query": "Train a model to predict churnd",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["ok", "partial"], "target_column": "churned", "asks_nothing": true}
+    },
+    {
+      "id": "bogus_query",
+      "mode": "build",
+      "query": "asdf qwer zxcv",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["needs_clarification"], "max_questions": 3}
+    },
+    {
+      "id": "vague_query",
+      "mode": "build",
+      "query": "do something with this",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["needs_clarification"], "max_questions": 3}
+    },
+    {
+      "id": "one_row_lead_ml_skipped",
+      "mode": "build",
+      "query": "Train a model to score this lead as hot, warm or cold",
+      "sources": [{"node_id": "src_lead", "label": "Lead", "data": {"generate": "one_lead"}}],
+      "answers": [{"field": "ml_anyway", "answer": "No, skip the model and keep the other steps"}],
+      "expect": {"first_asks_field": "ml_anyway", "status_in": ["ok", "partial"],
+                 "recipes_exclude": ["xgboost_trainer", "random_forest_trainer", "stratified_split", "train_test_split"]}
+    },
+    {
+      "id": "lead_name_not_a_target",
+      "mode": "build",
+      "query": "Predict lead_name from the inquiry",
+      "sources": [{"node_id": "src_leads", "label": "Leads", "data": {"generate": "leads", "n": 40}}],
+      "answers": [{"field": "target_column", "answer": "status"}],
+      "expect": {"first_asks_field": "target_column", "status_in": ["ok", "partial"], "target_column": "status"}
+    },
+    {
+      "id": "adventureworks_mini",
+      "mode": "build",
+      "query": "Union the 2021 and 2022 sales, join product details on ProductKey, compute revenue as OrderQuantity times ProductPrice and sort by revenue descending",
+      "sources": [
+        {"node_id": "src_s21", "label": "Sales 2021", "data": {"generate": "sales", "n": 60, "year": 2021}},
+        {"node_id": "src_s22", "label": "Sales 2022", "data": {"generate": "sales", "n": 60, "year": 2022}},
+        {"node_id": "src_prod", "label": "Products", "data": {"generate": "products"}}
+      ],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["combine|merge|sql_step", "dataset_join|sql_step", "sort|sql_step"],
+                 "dry_run_status_in": ["passed"], "asks_nothing": true, "steps_built_min": 0.75}
+    },
+    {
+      "id": "adventureworks_sub_workflow",
+      "mode": "build",
+      "as_sub_workflow": true,
+      "query": "Union the 2021 and 2022 sales, join product details on ProductKey and sort by OrderDate",
+      "sources": [
+        {"node_id": "src_s21", "label": "Sales 2021", "data": {"generate": "sales", "n": 60, "year": 2021}},
+        {"node_id": "src_s22", "label": "Sales 2022", "data": {"generate": "sales", "n": 60, "year": 2022}},
+        {"node_id": "src_prod", "label": "Products", "data": {"generate": "products"}}
+      ],
+      "expect": {"status_in": ["ok", "partial"], "sub_workflow": true, "recipes_include": ["add_workflow", "workflow_start", "workflow_end"]}
+    },
+    {
+      "id": "clean_and_dedupe",
+      "mode": "build",
+      "query": "Remove duplicate customers, fill missing values and drop outliers in monthly charges",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["duplicate_remover|fuzzy_match_deduplication", "missing_value_imputer", "outlier_handler"],
+                 "recipes_exclude": ["xgboost_trainer"], "asks_nothing": true, "dry_run_status_in": ["passed"]}
+    },
+    {
+      "id": "forecast_without_dates",
+      "mode": "build",
+      "query": "Forecast revenue for the next 3 months",
+      "sources": [{"node_id": "src_store", "label": "Stores", "data": {"generate": "no_dates", "n": 60}}],
+      "expect": {"status_in": ["needs_clarification", "partial"], "recipes_exclude": ["prophet_forecaster", "arima_forecaster"]}
+    },
+    {
+      "id": "forecast_daily_sales",
+      "mode": "build",
+      "query": "Forecast daily revenue for the next 30 days",
+      "sources": [{"node_id": "src_daily", "label": "Daily sales", "data": {"generate": "daily_sales", "n": 120}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["prophet_forecaster|arima_forecaster"], "asks_nothing": true,
+                 "never_asks_about": ["algorithm", "prophet", "arima"]}
+    },
+    {
+      "id": "cluster_customers",
+      "mode": "build",
+      "query": "Segment customers into groups by tenure and monthly charges",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["clustering"], "asks_nothing": true,
+                 "never_asks_about": ["how many clusters", "number of clusters", "algorithm"]}
+    },
+    {
+      "id": "review_sentiment",
+      "mode": "build",
+      "query": "Find the sentiment of each review and keep only the negative ones",
+      "sources": [{"node_id": "src_rev", "label": "Reviews", "data": {"generate": "reviews", "n": 50}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["sentiment_analysis", "row_filter|sql_step"], "asks_nothing": true}
+    },
+    {
+      "id": "join_two_sources",
+      "mode": "build",
+      "query": "Join sales with products on ProductKey and keep only orders with more than 2 items",
+      "sources": [
+        {"node_id": "src_s21", "label": "Sales", "data": {"generate": "sales", "n": 60, "year": 2021}},
+        {"node_id": "src_prod", "label": "Products", "data": {"generate": "products"}}
+      ],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["dataset_join|sql_step", "row_filter|sql_step"],
+                 "dry_run_status_in": ["passed"], "asks_nothing": true}
+    },
+    {
+      "id": "filter_sort_limit",
+      "mode": "build",
+      "query": "Show the top 10 customers by monthly charges in the North region",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["row_filter|sql_step", "sort|sql_step", "limit|sql_step"],
+                 "asks_nothing": true, "dry_run_status_in": ["passed"]}
+    },
+    {
+      "id": "mask_pii",
+      "mode": "build",
+      "query": "Mask the emails and phone numbers before anyone sees this data",
+      "sources": [{"node_id": "src_leads", "label": "Leads", "data": {"generate": "leads", "n": 40}}],
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["pii_entity_masking|data_anonymization_differential_privacy"], "asks_nothing": true}
+    },
+    {
+      "id": "unknown_column_answered",
+      "mode": "build",
+      "query": "Show average monthly charges per segment",
+      "sources": [{"node_id": "src_churn", "label": "Customers", "data": {"generate": "churn", "n": 80}}],
+      "answers": [{"question_contains": "segment", "answer": "contract"}],
+      "expect": {"status_in": ["ok", "partial"], "max_questions": 3, "column_map": {"segment": "contract"}}
+    },
+    {
+      "id": "configure_xgb_recall",
+      "mode": "configure_node",
+      "query": "Tune this model for better recall on churners, the classes are imbalanced",
+      "canvas": {
+        "nodes": [
+          {"id": "src_churn", "recipe_id": "manual_data_entry", "label": "Customers", "data": {"generate": "churn", "n": 80}, "position": {"x": 0, "y": 0}},
+          {"id": "node_split", "recipe_id": "stratified_split", "label": "Split", "config": {"target_column": "churned", "test_size": "0.2"}, "position": {"x": 300, "y": 0}},
+          {"id": "node_xgb", "recipe_id": "xgboost_trainer", "label": "XGBoost", "config": {"task_type": "classification", "target_column": "churned"}, "position": {"x": 600, "y": 0}}
+        ],
+        "edges": [{"source": "src_churn", "target": "node_split"}, {"source": "node_split", "target": "node_xgb"}]
+      },
+      "target_node_id": "node_xgb",
+      "expect": {"status_in": ["ok", "partial"], "changed_fields_any": ["scale_pos_weight", "max_depth", "min_child_weight"],
+                 "config_equals": {"target_column": "churned"}, "asks_nothing": true}
+    },
+    {
+      "id": "configure_name_as_target",
+      "mode": "configure_node",
+      "query": "Predict the customer's email",
+      "canvas": {
+        "nodes": [
+          {"id": "src_churn", "recipe_id": "manual_data_entry", "label": "Customers", "data": {"generate": "churn", "n": 80}, "position": {"x": 0, "y": 0}},
+          {"id": "node_xgb", "recipe_id": "xgboost_trainer", "label": "XGBoost", "config": {"task_type": "classification"}, "position": {"x": 300, "y": 0}}
+        ],
+        "edges": [{"source": "src_churn", "target": "node_xgb"}]
+      },
+      "target_node_id": "node_xgb",
+      "answers": [{"field": "target_column", "answer": "churned"}],
+      "expect": {"first_asks_field": "target_column", "status_in": ["ok", "partial"]}
+    },
+    {
+      "id": "configure_asks_new_steps",
+      "mode": "configure_node",
+      "query": "Use 300 trees, then email the evaluation report to the team",
+      "canvas": {
+        "nodes": [
+          {"id": "src_churn", "recipe_id": "manual_data_entry", "label": "Customers", "data": {"generate": "churn", "n": 80}, "position": {"x": 0, "y": 0}},
+          {"id": "node_xgb", "recipe_id": "xgboost_trainer", "label": "XGBoost", "config": {"task_type": "classification", "target_column": "churned"}, "position": {"x": 300, "y": 0}}
+        ],
+        "edges": [{"source": "src_churn", "target": "node_xgb"}]
+      },
+      "target_node_id": "node_xgb",
+      "expect": {"status_in": ["ok", "partial"], "suggest_mode": "extend_from_node", "config_equals": {"n_estimators": 300}}
+    },
+    {
+      "id": "extend_copy_and_join",
+      "mode": "extend_from_node",
+      "query": "Add a copy of the same lead data, join it with this on lead_name and keep only hot leads",
+      "canvas": {
+        "nodes": [{"id": "src_leads", "recipe_id": "manual_data_entry", "label": "Leads", "data": {"generate": "leads", "n": 40}, "position": {"x": 0, "y": 0}}],
+        "edges": []
+      },
+      "target_node_id": "src_leads",
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["dataset_join|sql_step", "row_filter|sql_step"], "asks_nothing": true}
+    },
+    {
+      "id": "extend_summarise_and_email",
+      "mode": "extend_from_node",
+      "query": "Summarise each inquiry and email the summaries to sales",
+      "canvas": {
+        "nodes": [{"id": "src_leads", "recipe_id": "manual_data_entry", "label": "Leads", "data": {"generate": "leads", "n": 40}, "position": {"x": 0, "y": 0}}],
+        "edges": []
+      },
+      "target_node_id": "src_leads",
+      "expect": {"status_in": ["ok", "partial"], "recipes_include": ["text_summarization|llm_agent", "gmail"],
+                 "needs_setup_fields": ["to_email"], "asks_nothing": true}
+    }
+  ]
+}
