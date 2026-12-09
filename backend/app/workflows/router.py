@@ -1519,6 +1519,32 @@ async def import_workflow_file(
     )
 
 
+def _workflow_uses_sub_workflow(wf: Any, target_sub_id: str) -> bool:
+    """True when `wf` contains an Add Workflow step referencing `target_sub_id`."""
+    target = str(target_sub_id or "").strip()
+    if not target or str(getattr(wf, "id", "") or "") == target:
+        return False
+    from backend.app.workflows.sub_workflows import ADD_WORKFLOW_RECIPE_IDS, _effective_config, _recipe_of
+
+    saved_configs = getattr(wf, "node_configs", None)
+    saved_configs = saved_configs if isinstance(saved_configs, dict) else {}
+    for node in getattr(wf, "nodes", None) or []:
+        if not isinstance(node, dict):
+            continue
+        if _recipe_of(node) not in ADD_WORKFLOW_RECIPE_IDS:
+            continue
+        nid = str(node.get("id") or "")
+        saved = saved_configs.get(nid)
+        cfg = _effective_config(node, saved)
+        ref_id = str(cfg.get("workflow_id") or "").strip()
+        if not ref_id and isinstance(saved, dict):
+            nested = saved.get("config") if isinstance(saved.get("config"), dict) else saved
+            ref_id = str(nested.get("workflow_id") or "").strip()
+        if ref_id == target:
+            return True
+    return False
+
+
 @router.get("/", response_model=WorkflowListPaginatedResponse)
 async def list_workflows(
     include_deleted: bool = False,
@@ -1542,12 +1568,18 @@ async def list_workflows(
         Optional[bool],
         Query(description="Filter by sub-workflow flag: true = only sub-workflows, false = only normal workflows"),
     ] = None,
+    sub_workflow_id: Annotated[
+        Optional[str],
+        Query(description="Filter to parent workflows that use this sub-workflow ID via an Add Workflow step"),
+    ] = None,
+    subworkflow_id: Annotated[Optional[str], Query(include_in_schema=False)] = None,
+    used_sub_workflow_id: Annotated[Optional[str], Query(include_in_schema=False)] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
     List all saved pipeline workbooks with pagination, execution status filtering ('success', 'failed', 'unrun'),
-    keyword search, category filtering ('Workflows' / 'Subworkflows' / 'all'), and sub-workflow eligibility filtering
-    (sub_workflow_eligible=true).
+    keyword search, category filtering ('Workflows' / 'Subworkflows' / 'all'), parent lookup by sub_workflow_id,
+    and sub-workflow eligibility filtering (sub_workflow_eligible=true).
     Returns: total_records, skip, limit, current_page, total_pages, category_counts, and data array.
     """
     actual_skip = skip
@@ -1588,59 +1620,94 @@ async def list_workflows(
                 )
             )
 
-    # Category counts across matching active/search/status filters (before category/eligibility filter)
-    sub_count_stmt = select(func.count(Workflow.id))
-    norm_count_stmt = select(func.count(Workflow.id))
-    for cond in conditions:
-        sub_count_stmt = sub_count_stmt.where(cond)
-        norm_count_stmt = norm_count_stmt.where(cond)
-    sub_count_stmt = sub_count_stmt.where(Workflow.is_sub_workflow.is_(True))
-    norm_count_stmt = norm_count_stmt.where(
-        or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None))
-    )
-    sub_count = (await db.execute(sub_count_stmt)).scalar() or 0
-    norm_count = (await db.execute(norm_count_stmt)).scalar() or 0
-    category_counts = {"Workflows": int(norm_count), "Subworkflows": int(sub_count)}
-
-    # 3. Workflow category / sub-workflow filter
+    # 3. Resolve workflow category / sub-workflow filter
+    category_filter: Optional[bool] = None
     if sub_workflow_eligible:
         # Every workflow with Workflow Inputs + Workflow Output steps (flag set on save) can be used through
         # Add Workflow, in any number of parents, whatever its last run ('last_execution_status' in each item lets the picker show
         # one whose last run failed or that never ran).
-        conditions.append(Workflow.is_sub_workflow.is_(True))
+        category_filter = True
     elif is_sub_workflow is True:
-        conditions.append(Workflow.is_sub_workflow.is_(True))
+        category_filter = True
     elif is_sub_workflow is False:
-        conditions.append(or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None)))
+        category_filter = False
     elif category is not None:
         cat_norm = str(category).strip().lower()
         if cat_norm in ("subworkflows", "subworkflow", "sub_workflow", "sub_workflows", "sub-workflow", "sub-workflows"):
-            conditions.append(Workflow.is_sub_workflow.is_(True))
+            category_filter = True
         elif cat_norm in ("workflows", "workflow", "normal", "main", "regular"):
-            conditions.append(or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None)))
+            category_filter = False
         elif cat_norm not in ("", "all"):
             raise HTTPException(
                 status_code=400,
                 detail=f"Invalid workflow category '{category}'. Expected 'Workflows', 'Subworkflows', or 'all'."
             )
 
-    # Count total records matching filter conditions
-    count_stmt = select(func.count(Workflow.id))
-    for cond in conditions:
-        count_stmt = count_stmt.where(cond)
-    total_res = await db.execute(count_stmt)
-    total_records = total_res.scalar() or 0
+    target_sub_id = str(
+        (sub_workflow_id if isinstance(sub_workflow_id, str) else None)
+        or (subworkflow_id if isinstance(subworkflow_id, str) else None)
+        or (used_sub_workflow_id if isinstance(used_sub_workflow_id, str) else None)
+        or ""
+    ).strip()
 
-    current_page = (actual_skip // limit) + 1 if limit > 0 else 1
-    total_pages = math.ceil(total_records / limit) if (limit > 0 and total_records > 0) else (1 if total_records == 0 else 1)
+    if target_sub_id:
+        base_query = select(Workflow)
+        for cond in conditions:
+            base_query = base_query.where(cond)
+        base_query = base_query.order_by(Workflow.updated_at.desc())
+        all_candidates = (await db.execute(base_query)).scalars().all()
+        parent_matches = [wf for wf in all_candidates if _workflow_uses_sub_workflow(wf, target_sub_id)]
 
-    # Retrieve matching records
-    query = select(Workflow)
-    for cond in conditions:
-        query = query.where(cond)
-    query = query.order_by(Workflow.updated_at.desc()).offset(actual_skip).limit(limit)
-    result = await db.execute(query)
-    workflows = result.scalars().all()
+        sub_count = sum(1 for wf in parent_matches if getattr(wf, "is_sub_workflow", None))
+        norm_count = len(parent_matches) - sub_count
+        category_counts = {"Workflows": norm_count, "Subworkflows": sub_count}
+
+        if category_filter is True:
+            parent_matches = [wf for wf in parent_matches if bool(getattr(wf, "is_sub_workflow", None))]
+        elif category_filter is False:
+            parent_matches = [wf for wf in parent_matches if not getattr(wf, "is_sub_workflow", None)]
+
+        total_records = len(parent_matches)
+        current_page = (actual_skip // limit) + 1 if limit > 0 else 1
+        total_pages = math.ceil(total_records / limit) if (limit > 0 and total_records > 0) else 1
+        workflows = parent_matches[actual_skip : actual_skip + limit]
+    else:
+        # Category counts across matching active/search/status filters (before category/eligibility filter)
+        sub_count_stmt = select(func.count(Workflow.id))
+        norm_count_stmt = select(func.count(Workflow.id))
+        for cond in conditions:
+            sub_count_stmt = sub_count_stmt.where(cond)
+            norm_count_stmt = norm_count_stmt.where(cond)
+        sub_count_stmt = sub_count_stmt.where(Workflow.is_sub_workflow.is_(True))
+        norm_count_stmt = norm_count_stmt.where(
+            or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None))
+        )
+        sub_count = (await db.execute(sub_count_stmt)).scalar() or 0
+        norm_count = (await db.execute(norm_count_stmt)).scalar() or 0
+        category_counts = {"Workflows": int(norm_count), "Subworkflows": int(sub_count)}
+
+        if category_filter is True:
+            conditions.append(Workflow.is_sub_workflow.is_(True))
+        elif category_filter is False:
+            conditions.append(or_(Workflow.is_sub_workflow.is_(False), Workflow.is_sub_workflow.is_(None)))
+
+        # Count total records matching filter conditions
+        count_stmt = select(func.count(Workflow.id))
+        for cond in conditions:
+            count_stmt = count_stmt.where(cond)
+        total_res = await db.execute(count_stmt)
+        total_records = total_res.scalar() or 0
+
+        current_page = (actual_skip // limit) + 1 if limit > 0 else 1
+        total_pages = math.ceil(total_records / limit) if (limit > 0 and total_records > 0) else (1 if total_records == 0 else 1)
+
+        # Retrieve matching records
+        query = select(Workflow)
+        for cond in conditions:
+            query = query.where(cond)
+        query = query.order_by(Workflow.updated_at.desc()).offset(actual_skip).limit(limit)
+        result = await db.execute(query)
+        workflows = result.scalars().all()
 
     # Latest saved version of each sub-process on this page (for the Add Workflow version picker)
     latest_versions: Dict[str, int] = {}
