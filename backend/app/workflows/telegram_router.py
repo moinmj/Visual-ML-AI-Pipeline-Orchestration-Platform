@@ -199,6 +199,7 @@ async def _run_for_message(workflow_id: str, update: Dict[str, Any], row: Dict[s
             include_node_outputs=False,
             workflow_id=workflow_id,
             job_id=exec_id,
+            allow_parallel=True,     # one run per message; each chat is already locked on its own
         )
         future = job_manager.job_futures.get(job_id)
         if future is not None:

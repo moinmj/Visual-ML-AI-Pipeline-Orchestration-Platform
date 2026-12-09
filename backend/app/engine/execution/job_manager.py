@@ -12,6 +12,36 @@ from backend.app.engine.execution.executor import DAGExecutor, WorkflowExecution
 from backend.app.core.logging import logger
 from backend.app.core.tenant_context import get_current_tenant_id
 
+# Job statuses of a run that has not finished yet.
+ACTIVE_STATUSES = ("PENDING", "RUNNING")
+
+
+class DuplicateRunError(ValueError):
+    """The workflow already has a run in progress (same tenant). Carries that run, so the caller
+    can attach to it (GET /jobs/{active_job_id}/logs) instead of starting a second one."""
+
+    def __init__(self, workflow_id: str, active: Dict[str, Any]):
+        self.workflow_id = str(workflow_id)
+        self.active = dict(active)
+        super().__init__(f"Workflow '{workflow_id}' is already running (run '{active.get('run_id')}', "
+                         f"started {active.get('started_at')}, by {active.get('trigger_type')}).")
+
+    def detail(self) -> Dict[str, Any]:
+        run_id = self.active.get("run_id")
+        followable = not self.active.get("sync")
+        return {
+            "code": "already_running",
+            "message": "This workflow is already running. Follow the current run instead of starting another one "
+                       "(or pass allow_parallel=true to run it again in parallel).",
+            "workflow_id": self.workflow_id,
+            "active_job_id": run_id,
+            "status": self.active.get("status") or "RUNNING",
+            "trigger_type": self.active.get("trigger_type"),
+            "started_at": self.active.get("started_at"),
+            "logs_url": f"/api/v1/workflows/jobs/{run_id}/logs" if followable else None,
+            "stream_url": f"/api/v1/workflows/jobs/{run_id}/stream" if followable else None,
+        }
+
 
 class PipelineJobManager:
     """
@@ -42,7 +72,55 @@ class PipelineJobManager:
         self.inference_bundle_tenants: Dict[str, Optional[int]] = {}
         # keyed by (tenant_id, workflow_id) so one tenant can't overwrite another's pointer
         self.workflow_latest_executions: Dict[tuple, str] = {}
+        # (tenant_id, workflow_id) -> the run that currently holds the workflow (one at a time unless
+        # a caller allows parallel runs). Kept in this process's memory, like the jobs themselves.
+        self.active_runs: Dict[tuple, Dict[str, Any]] = {}
         self.lock = threading.RLock()
+
+    # ── one run per workflow ────────────────────────────────────────────────────────────
+    SYNC_CLAIM_TTL_SECONDS = 6 * 3600   # a claim by a synchronous run that never released it
+
+    def _alive(self, claim: Dict[str, Any]) -> bool:
+        if claim.get("sync"):
+            started = datetime.fromisoformat(claim["started_at"])
+            return (datetime.now(timezone.utc) - started).total_seconds() < self.SYNC_CLAIM_TTL_SECONDS
+        job = self.jobs.get(claim["run_id"])
+        return bool(job) and job.get("status") in ACTIVE_STATUSES
+
+    def active_run(self, workflow_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """The run of this workflow (current tenant) that is still in progress, or None."""
+        if not workflow_id:
+            return None
+        with self.lock:
+            claim = self.active_runs.get((get_current_tenant_id(), str(workflow_id)))
+            if claim is None or not self._alive(claim):
+                return None
+            job = self.jobs.get(claim["run_id"]) or {}
+            return {**claim, "status": job.get("status") or "RUNNING"}
+
+    def claim_run(self, workflow_id: Optional[str], run_id: str, trigger_type: str = "manual", sync: bool = False) -> None:
+        """Marks the workflow as running for run_id. Raises DuplicateRunError while another run of the
+        same workflow (same tenant) is still in progress. No workflow_id: nothing to guard."""
+        if not workflow_id:
+            return
+        key = (get_current_tenant_id(), str(workflow_id))
+        with self.lock:
+            claim = self.active_runs.get(key)
+            if claim is not None and claim["run_id"] != run_id and self._alive(claim):
+                job = self.jobs.get(claim["run_id"]) or {}
+                raise DuplicateRunError(str(workflow_id), {**claim, "status": job.get("status") or "RUNNING"})
+            self.active_runs[key] = {"run_id": run_id, "trigger_type": trigger_type, "sync": sync,
+                                     "started_at": datetime.now(timezone.utc).isoformat()}
+
+    def release_run(self, workflow_id: Optional[str], run_id: str, tenant_id: Any = "current") -> None:
+        """Frees the workflow again, only if run_id is the run holding it."""
+        if not workflow_id:
+            return
+        tid = get_current_tenant_id() if tenant_id == "current" else tenant_id
+        with self.lock:
+            key = (tid, str(workflow_id))
+            if (self.active_runs.get(key) or {}).get("run_id") == run_id:
+                del self.active_runs[key]
 
     @staticmethod
     def _visible(owner_tenant_id: Optional[int]) -> bool:
@@ -59,11 +137,15 @@ class PipelineJobManager:
         include_node_outputs: bool = False,
         resume_from: Optional[str] = None,
         workflow_id: Optional[str] = None,
-        job_id: Optional[str] = None
+        job_id: Optional[str] = None,
+        allow_parallel: bool = False,
     ) -> str:
         """Submits a DAG execution job to the background worker pool.
         job_id may be supplied by the caller (so the frontend can follow /jobs/{id}/logs
-        while the call is still running); an id that is already used is rejected."""
+        while the call is still running); an id that is already used is rejected.
+        A saved workflow runs once at a time: while it has a run in progress, DuplicateRunError
+        (a ValueError) is raised with that run, unless allow_parallel (chat triggers: one run per
+        message, each conversation already locked on its own)."""
         job_id = job_id or str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
 
@@ -71,6 +153,9 @@ class PipelineJobManager:
             existing = self.jobs.get(job_id)
             if existing is not None and not (existing.get("reserved") and self._visible(existing.get("tenant_id"))):
                 raise ValueError(f"Execution id '{job_id}' is already in use.")
+            guarded = bool(workflow_id) and not allow_parallel
+            if guarded:
+                self.claim_run(workflow_id, job_id, trigger_type)
             self.jobs[job_id] = {
                 "job_id": job_id,
                 "status": "PENDING",  # PENDING, RUNNING, SUCCESS, FAILED
@@ -84,6 +169,7 @@ class PipelineJobManager:
                 "node_count": len(workflow.nodes),
                 "resumed_from": resume_from,
                 "workflow_id": workflow_id,
+                "holds_workflow": guarded,
                 # True while a run of a saved workflow still has to be written to its history
                 "needs_persist": bool(workflow_id),
                 "persisted": None,
@@ -102,16 +188,23 @@ class PipelineJobManager:
         # Dispatch execution to background thread. The request's context (incl. the
         # tenant) is copied into the worker so the run stays inside that tenant.
         ctx = contextvars.copy_context()
-        future = self.executor_pool.submit(
-            ctx.run,
-            self._run_job_worker,
-            job_id=job_id,
-            workflow=workflow,
-            initial_df=initial_df,
-            context=context,
-            include_node_outputs=include_node_outputs,
-            resume_from=resume_from
-        )
+        try:
+            future = self.executor_pool.submit(
+                ctx.run,
+                self._run_job_worker,
+                job_id=job_id,
+                workflow=workflow,
+                initial_df=initial_df,
+                context=context,
+                include_node_outputs=include_node_outputs,
+                resume_from=resume_from
+            )
+        except Exception:
+            with self.lock:
+                self.jobs.pop(job_id, None)
+            if guarded:
+                self.release_run(workflow_id, job_id)
+            raise
         self.job_futures[job_id] = future
         return job_id
 
@@ -326,6 +419,11 @@ class PipelineJobManager:
                     self.jobs[job_id]["error"] = str(e)
                     self.jobs[job_id]["logs"].append(f"❌ Job failed: {e}")
                     self.jobs[job_id]["current_node"] = None
+        finally:
+            with self.lock:
+                job = self.jobs.get(job_id) or {}
+                if job.get("holds_workflow"):
+                    self.release_run(job.get("workflow_id"), job_id, tenant_id=job.get("tenant_id"))
 
     def list_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Lists the current tenant's recent execution jobs, newest first."""

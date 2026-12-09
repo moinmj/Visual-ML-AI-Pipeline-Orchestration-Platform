@@ -308,17 +308,23 @@ class WorkflowCronScheduler:
                 await preload_sub_workflows(graph, db=db, tenant_id=tenant_id, call_stack=[str(workflow_id)])
 
                 exec_id = f"cron_{uuid.uuid4().hex[:12]}"
-                from backend.app.engine.execution.job_manager import job_manager
+                from backend.app.engine.execution.job_manager import job_manager, DuplicateRunError
 
-                # Execute in background worker pool so the server's API event loop is NEVER blocked
-                job_id = job_manager.submit_job(
-                    workflow=graph,
-                    trigger_type="cron_schedule",
-                    trigger_id=cron_expr,
-                    include_node_outputs=False,
-                    workflow_id=workflow_id,
-                    job_id=exec_id,
-                )
+                # Execute in background worker pool so the server's API event loop is NEVER blocked.
+                # A tick while the previous run (or a manual one) is still going is skipped, not queued.
+                try:
+                    job_id = job_manager.submit_job(
+                        workflow=graph,
+                        trigger_type="cron_schedule",
+                        trigger_id=cron_expr,
+                        include_node_outputs=False,
+                        workflow_id=workflow_id,
+                        job_id=exec_id,
+                    )
+                except DuplicateRunError as dup:
+                    logger.info(f"WorkflowCronScheduler: Skipped '{wf.name}' ({cron_expr}): still running "
+                                f"(run '{dup.active.get('run_id')}', started {dup.active.get('started_at')}).")
+                    return
                 future = job_manager.job_futures.get(job_id)
                 if future is not None:
                     await asyncio.wrap_future(future)

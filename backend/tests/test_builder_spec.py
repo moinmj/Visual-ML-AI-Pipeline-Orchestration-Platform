@@ -140,11 +140,13 @@ def test_column_meanings_reach_the_planner():
 
 def test_unknown_column_word_is_asked_then_used():
     intent = dict(INTENT, column_refs=[{"said": "region", "column": None, "confidence": 0.1}])
-    out, fake = _build(intent, [FULL])
+    query = "Fill gaps, train a churn model per region and evaluate it"     # the word must be in the request
+    out, fake = _build(intent, [FULL], query=query)
     assert out["status"] == "needs_clarification" and out["questions"][0]["field"] == "column:region"
     assert fake.plan_calls() == []
-    out, fake = _build(intent, [FULL], answers=[{"question": "Which column do you mean by 'region'?",
-                                                 "answer": "contract", "field": "column:region"}])
+    out, fake = _build(intent, [FULL], query=query,
+                       answers=[{"question": "Which column do you mean by 'region'?",
+                                 "answer": "contract", "field": "column:region"}])
     assert out["status"] == "ok" and "'region' = column 'contract'" in fake.plan_calls()[0]["user"]
 
 

@@ -17,6 +17,11 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from backend.app.recommendation.workflow_builder.spec import MAX_QUESTIONS
 
 HINT_FIELDS = ("target_column", "task_type", "time_column")
+# Forecast with no numeric column: forecast a row count, or leave the forecast out.
+FORECAST_FIELD = "forecast_measure"
+FORECAST_COUNT = "Forecast the number of rows per period (a count)"
+FORECAST_SKIP = "Skip the forecast"
+COUNT_COLUMN = "row_count"
 MAX_OPTIONS = 12
 
 # Requests that say nothing about what to build.
@@ -192,6 +197,15 @@ def _bad_target(col: Dict[str, Any]) -> bool:
     return col.get("hint") in ("identifier", "free_text")
 
 
+_ID_NAME_RE = re.compile(r"(^id$|_id$|^id_|uuid|email|phone|name$)", re.IGNORECASE)
+
+
+def _numeric_measures(cols: List[Dict[str, Any]]) -> List[str]:
+    """Numeric columns that are measures, not ids or codes: what a forecast can forecast."""
+    return [str(c["name"]) for c in cols
+            if c.get("type") == "numeric" and not _bad_target(c) and not _ID_NAME_RE.search(str(c["name"]))]
+
+
 def _target_options(cols: List[Dict[str, Any]], exclude: Any = ()) -> List[str]:
     """Columns that could be a label: few distinct values or numeric; never ids, names, contacts
     or free text."""
@@ -347,9 +361,29 @@ def data_questions(intent: Dict[str, Any], infos: List[Dict[str, Any]], query: s
                           "A forecast needs a date column, and none of your source columns looks like one.",
                           "time_column", [str(c["name"]) for c in cols]))
         target = intent["target_column"] = _fix(intent.get("target_column"))
-        if target and str(target) not in names:
-            out.append(_q("Which value should be forecast?", f"'{target}' is not a column in your sources.",
-                          "target_column", [str(c["name"]) for c in cols if c.get("type") == "numeric"]))
+        measures = _numeric_measures(cols)
+        if not measures:
+            # Nothing numeric to forecast: offering text columns leads to a plan that cannot be built.
+            choice = next((a["answer"] for a in answers or [] if a.get("field") == FORECAST_FIELD), "")
+            if not choice:
+                what = (f"'{target}' is text, and a forecast needs numbers. " if target and str(target) in names
+                        else "")
+                out.append(_q("Your data has no numeric column to forecast. What should I forecast?",
+                              what + "I can count the rows in each period (e.g. orders per month) and forecast "
+                              "that count, or leave the forecast out.", FORECAST_FIELD, [FORECAST_COUNT, FORECAST_SKIP]))
+            elif choice.lower().startswith("skip"):
+                intent["pattern"] = "transform"
+                intent["target_column"] = None
+                notes.append("Left out the forecast: the data has no numeric column to forecast.")
+            else:
+                intent["target_column"] = COUNT_COLUMN
+                notes.append(f"Forecast the number of rows per period: first count the rows per period of the date "
+                             f"column into a column named '{COUNT_COLUMN}' (e.g. a sql_step with "
+                             f"COUNT(*) AS {COUNT_COLUMN} grouped by the date), then forecast '{COUNT_COLUMN}'.")
+        elif target and (str(target) not in names or str(target) not in measures):
+            why = (f"'{target}' is not a column in your sources." if str(target) not in names
+                   else f"'{target}' is not a number, and a forecast needs numbers.")
+            out.append(_q("Which value should be forecast?", why, "target_column", measures))
     return out
 
 
@@ -373,6 +407,12 @@ def llm_questions(intent: Dict[str, Any], infos: Optional[List[Dict[str, Any]]] 
         if field == "task_type" or (field not in ("target_column", "time_column") and _BUILDER_DECIDES_RE.search(question)):
             continue
         opts = [str(o) for o in item["options"]] if isinstance(item.get("options"), list) else None
+        if field == "target_column" and intent.get("pattern") == "ml_forecast" and cols:
+            if not _numeric_measures(cols):
+                continue           # asked by the data checks instead (count the rows, or skip)
+            opts = [o for o in (opts or []) if o in _numeric_measures(cols)] or _numeric_measures(cols)
+            out.append(_q(question, str(item.get("reason") or "").strip()[:300], field, opts))
+            continue
         if field in ("target_column", "time_column") and names is not None:
             real = [o for o in (opts or []) if o in names]
             opts = real or (_target_options(cols) if field == "target_column" else sorted(names))
