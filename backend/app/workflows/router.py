@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 from backend.app.infrastructure.database.session import get_db, AsyncSessionLocal
 from backend.app.engine.dag.graph import WorkflowGraph
 from backend.app.engine.execution.executor import DAGExecutor, WorkflowExecutionResult
-from backend.app.engine.execution.job_manager import job_manager
+from backend.app.engine.execution.job_manager import job_manager, DuplicateRunError
 from backend.app.workflows.models import Workflow, WorkflowExecution, WorkflowVersion
 from backend.app.workflows.schemas import (
     WorkflowCreate,
@@ -3137,6 +3137,26 @@ def _persist_when_finished(job_id: str, workflow: WorkflowGraph, target_id: str,
     task.add_done_callback(_PERSIST_TASKS.discard)
 
 
+_ALLOW_PARALLEL_DESC = ("Run even if this workflow already has a run in progress. Default false: a saved workflow "
+                        "runs once at a time and a second start gets 409 with the running job's id to follow.")
+
+
+def _already_running(e: DuplicateRunError) -> HTTPException:
+    """409 for a workflow that already has a run in progress; detail carries that run (active_job_id)."""
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=e.detail())
+
+
+def _claim_sync_run(target_id: Optional[str], execution_id: str, allow_parallel: bool) -> bool:
+    """Claims the workflow for a synchronous run (/execute); True when a claim was made."""
+    if not target_id or allow_parallel:
+        return False
+    try:
+        job_manager.claim_run(str(target_id), execution_id, trigger_type="sync_execute", sync=True)
+    except DuplicateRunError as e:
+        raise _already_running(e)
+    return True
+
+
 @router.post(
     "/execute",
     response_model=WorkflowExecutionResult,
@@ -3149,6 +3169,7 @@ async def execute_workflow(
     workflow_id: Optional[str] = Query(None, description="Optional workflow ID to link in execution result"),
     workflow_name: Optional[str] = Query(None, description="Optional workflow title if auto-saving to DB"),
     resume_from: Optional[str] = Query(None, description=_RESUME_QUERY_DESC),
+    allow_parallel: bool = Query(False, description=_ALLOW_PARALLEL_DESC),
     request: Request = None,
     db: AsyncSession = Depends(get_db)
 ):
@@ -3171,33 +3192,38 @@ async def execute_workflow(
 
     _require_resumable(resume_from)
     execution_id = str(uuid.uuid4())
-    if target_id:
-        set_current_workflow_id(str(target_id))
-    set_current_execution_id(str(execution_id))
-    tid = get_current_tenant_id()
-    restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
-    run_fp = _run_fingerprint(workflow)
-    hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
-    if hydrate_errors:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="; ".join(hydrate_errors),
-        )
-    await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
-    await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
-    await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
+    claimed = _claim_sync_run(target_id, execution_id, allow_parallel)
+    try:
+        if target_id:
+            set_current_workflow_id(str(target_id))
+        set_current_execution_id(str(execution_id))
+        tid = get_current_tenant_id()
+        restore_run_secrets(workflow, await _load_saved_workflow(db, target_id))
+        run_fp = _run_fingerprint(workflow)
+        hydrate_errors = await hydrate_sub_workflow_inputs_from_parent(workflow=workflow, db=db)
+        if hydrate_errors:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="; ".join(hydrate_errors),
+            )
+        await preload_workflow_datasets(workflow=workflow, db=db, tenant_id=tid)
+        await preload_workflow_credentials(workflow=workflow, db=db, tenant_id=tid)
+        await preload_sub_workflows(workflow, db=db, tenant_id=tid, call_stack=[str(target_id)] if target_id else ())
 
-    result = DAGExecutor.execute_workflow(
-        execution_id=execution_id,
-        workflow=workflow,
-        include_node_outputs=include_node_outputs,
-        resume_from=resume_from,
-        context={
-            "workflow_id": str(target_id) if target_id else None,
-            "execution_id": str(execution_id),
-            "session_id": get_current_session_id(),
-        }
-    )
+        result = DAGExecutor.execute_workflow(
+            execution_id=execution_id,
+            workflow=workflow,
+            include_node_outputs=include_node_outputs,
+            resume_from=resume_from,
+            context={
+                "workflow_id": str(target_id) if target_id else None,
+                "execution_id": str(execution_id),
+                "session_id": get_current_session_id(),
+            }
+        )
+    finally:
+        if claimed:
+            job_manager.release_run(str(target_id), execution_id)
     if target_id:
         result.workflow_id = target_id
 
@@ -3229,6 +3255,7 @@ async def execute_workflow_by_id(
     include_node_outputs: bool = Query(False, description="Opt-in to include full raw data of every node"),
     auto_save: bool = Query(False, description="Automatically save updated graph and execution to DB"),
     resume_from: Optional[str] = Query(None, description=_RESUME_QUERY_DESC),
+    allow_parallel: bool = Query(False, description=_ALLOW_PARALLEL_DESC),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -3274,18 +3301,23 @@ async def execute_workflow_by_id(
 
     _require_resumable(resume_from)
     execution_id = str(uuid.uuid4())
-    tid = get_current_tenant_id()
-    run_fp = _run_fingerprint(graph_to_execute)
-    await preload_workflow_datasets(workflow=graph_to_execute, db=db, tenant_id=tid)
-    await preload_workflow_credentials(workflow=graph_to_execute, db=db, tenant_id=tid)
-    await preload_sub_workflows(graph_to_execute, db=db, tenant_id=tid, call_stack=[str(workflow_id)])
+    claimed = _claim_sync_run(workflow_id, execution_id, allow_parallel)
+    try:
+        tid = get_current_tenant_id()
+        run_fp = _run_fingerprint(graph_to_execute)
+        await preload_workflow_datasets(workflow=graph_to_execute, db=db, tenant_id=tid)
+        await preload_workflow_credentials(workflow=graph_to_execute, db=db, tenant_id=tid)
+        await preload_sub_workflows(graph_to_execute, db=db, tenant_id=tid, call_stack=[str(workflow_id)])
 
-    exec_result = DAGExecutor.execute_workflow(
-        execution_id=execution_id,
-        workflow=graph_to_execute,
-        include_node_outputs=include_node_outputs,
-        resume_from=resume_from
-    )
+        exec_result = DAGExecutor.execute_workflow(
+            execution_id=execution_id,
+            workflow=graph_to_execute,
+            include_node_outputs=include_node_outputs,
+            resume_from=resume_from
+        )
+    finally:
+        if claimed:
+            job_manager.release_run(str(workflow_id), execution_id)
     exec_result.workflow_id = workflow_id
 
     _cache_recent_execution_result(exec_result.execution_id, exec_result)
@@ -3374,6 +3406,7 @@ async def submit_async_workflow(
     resume_from: Optional[str] = Query(None, description=_RESUME_QUERY_DESC),
     execution_id: Optional[str] = Query(None, description="Optional id chosen by the frontend (e.g. a UUID). Lets it call GET /jobs/{execution_id}/logs for live logs while this call is still running. Must be unused."),
     wait: bool = Query(True, description="True (default): run in the background worker pool and return the SAME response as /execute once finished (single call). False: return a job_id immediately and follow it via /jobs/{job_id}/logs or /stream."),
+    allow_parallel: bool = Query(False, description=_ALLOW_PARALLEL_DESC),
     request: Request = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -3471,7 +3504,10 @@ async def submit_async_workflow(
                 resume_from=resume_from,
                 workflow_id=target_id,
                 job_id=execution_id,
+                allow_parallel=allow_parallel is True,
             )
+        except DuplicateRunError as e:
+            raise _already_running(e)
         except ValueError as e:
             raise HTTPException(status_code=409, detail=str(e))
     except Exception:
@@ -3549,7 +3585,7 @@ async def execute_workflow_ws(websocket: WebSocket):
     async def _send(payload: Dict[str, Any]) -> None:
         await websocket.send_json(jsonable_encoder(payload))
 
-    async def _fail(code: int, detail: str, close_code: int) -> None:
+    async def _fail(code: int, detail: Any, close_code: int) -> None:
         try:
             await _send({"type": "error", "status": code, "detail": detail})
             await websocket.close(code=close_code)
@@ -3597,11 +3633,14 @@ async def execute_workflow_ws(websocket: WebSocket):
                     resume_from=opts.get("resume_from"),
                     execution_id=opts.get("execution_id"),
                     wait=False,
+                    allow_parallel=bool(opts.get("allow_parallel", False)),
                     request=None,
                     db=db,
                 )
         except HTTPException as e:
-            return await _fail(e.status_code, str(e.detail), 4000 + e.status_code % 1000)
+            # a dict detail (409 already_running carries the active job) is sent as it is
+            detail = e.detail if isinstance(e.detail, dict) else str(e.detail)
+            return await _fail(e.status_code, detail, 4000 + e.status_code % 1000)
 
         job_id = submitted["job_id"]
         await _send({"type": "started", **submitted})

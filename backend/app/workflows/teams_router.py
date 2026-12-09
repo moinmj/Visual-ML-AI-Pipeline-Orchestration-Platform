@@ -213,7 +213,8 @@ async def _run_for_message(workflow_id: str, activity: Dict[str, Any], row: Dict
         exec_id = f"teams_{uuid.uuid4().hex[:12]}"
         job_id = job_manager.submit_job(workflow=graph, context=context, trigger_type="teams",
                                         trigger_id=row["conversation_id"][:120], include_node_outputs=False,
-                                        workflow_id=workflow_id, job_id=exec_id)
+                                        workflow_id=workflow_id, job_id=exec_id,
+                                        allow_parallel=True)   # one run per message; each conversation is locked on its own
         future = job_manager.job_futures.get(job_id)
         if future is not None:
             await asyncio.wrap_future(future)
