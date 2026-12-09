@@ -10,8 +10,11 @@ The user answers and resubmits with answers: [{"question", "answer", "field"}].
 
 Setup guide: what the user must fill in before running, per node, with how to do it.
 """
+import functools
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from backend.app.recommendation.workflow_builder.spec import MAX_QUESTIONS
 
 HINT_FIELDS = ("target_column", "task_type", "time_column")
 MAX_OPTIONS = 12
@@ -27,6 +30,64 @@ _WORD_RE = re.compile(r"[A-Za-z]{2,}")
 # One-word requests that still name a job (e.g. "forecast" with a sales table).
 _ACTION_RE = re.compile(r"^(forecast|predict|classif|cluster|segment|summar|clean|dedup|translat|sentiment|"
                         r"anomal|outlier|join|merge|aggregat|pivot|profil|research|churn)", re.IGNORECASE)
+# Everyday words of data requests, on top of the words in the recipe catalog (see _vocabulary).
+_COMMON_WORDS = set("""
+a about above add after all also an and any are as at average avg be before below best between both bottom
+build by calculate can change check clean column columns combine compare compute convert copy count create
+customer customers daily data dataset date day days delete details do does drop each email every export
+fill filter find first for from get give group has have how if in into is it its keep last latest less list
+look make many mask match max mean median merge min missing month monthly months more most move my need new
+next not number of on one only or order orders other our out over per percent predict product products put
+rank read remove rename report row rows sales save score send set should show sort split sum summarise
+summarize table take than that the their them then these this those to top total trend turn under unique
+update use value values want week weekly what when where which who whose why will with without year yearly
+years you your
+accuracy auc balance balanced bigger class classes decrease deep depth error f1 fast faster favor favour higher
+improve imbalanced increase large learning loss lower mae overfit overfitting precision prefer rate recall reduce
+rmse shallow slow slower small smaller speed tree trees tune tuning weight weights
+""".split())
+# "do something with this" and the like: says nothing about what to build.
+_VAGUE_RE = re.compile(r"^(please )?(just )?(do|make|build|create|try|show) (something|anything|stuff)( useful| cool| interesting)?"
+                       r"( with| from| on| for)?( this| it| that| the data| these| my data| the sources?)?( please)?$")
+_WORD3_RE = re.compile(r"[a-z]{3,}")
+
+
+@functools.lru_cache(maxsize=1)
+def _catalog_words() -> frozenset:
+    """Words of every recipe id, name and description (built once per process)."""
+    try:
+        from backend.app.recommendation.workflow_builder.catalog import available_metas
+        text = " ".join(f"{m.recipe_id.replace('_', ' ')} {m.name} {m.description}" for m in available_metas())
+    except Exception:
+        return frozenset()
+    words = set(_WORD3_RE.findall(text.lower()))
+    return frozenset(s for w in words for s in _stems(w))      # 'forecasting' also gives 'forecast'
+
+
+
+def _stems(word: str) -> List[str]:
+    out = [word]
+    for suffix in ("ies", "es", "s", "ed", "ing", "ly"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            out.append(word[: -len(suffix)] + ("y" if suffix == "ies" else ""))
+    return out
+
+
+def no_known_words(query: str, names: Iterable[str] = ()) -> bool:
+    """True when the request has words but none is a known word, a recipe term, a column or a source
+    name ('asdf qwer zxcv'). A request with one recognisable word is never stopped here."""
+    words = _WORD3_RE.findall(str(query or "").lower())
+    if not words:
+        return False
+    vocab = _COMMON_WORDS | _catalog_words()
+    if len(vocab) <= len(_COMMON_WORDS):
+        return False                    # no catalog to judge by: do not guess
+    own = set()
+    for n in names or ():
+        own |= set(_WORD3_RE.findall(str(n).lower().replace("_", " "))) | {str(n).lower()}
+    return not any(s in vocab or s in own for w in words for s in _stems(w))
+
+
 _DATE_NAME_RE = re.compile(r"(date|time|day|week|month|year|period|timestamp|_at$|^ds$)", re.IGNORECASE)
 
 
@@ -76,23 +137,25 @@ def _answered(question: Dict[str, Any], answers: List[Dict[str, str]]) -> bool:
 
 
 # ── Gate ────────────────────────────────────────────────────────────────────────────────
-def precheck(query: str) -> List[Dict[str, Any]]:
-    """No LLM: a request with no real words, or one that only says 'do something'."""
+def precheck(query: str, names: Iterable[str] = ()) -> List[Dict[str, Any]]:
+    """No LLM: a request with no real words, one that only says 'do something', or one in which no
+    word is known (names: the sources' columns and labels, which count as known words)."""
     q = re.sub(r"\s+", " ", str(query or "")).strip()
     words = _WORD_RE.findall(q)
     norm = re.sub(r"[^a-z ]", "", q.lower()).strip()
     real = [w for w in words if re.search(r"[aeiouy]", w, re.IGNORECASE)
             and not re.search(r"[^aeiouy]{5,}", w, re.IGNORECASE)]
-    if not real or norm in _VAGUE or (len(real) == 1 and len(q) < 12 and not _ACTION_RE.match(real[0])):
+    if not real or norm in _VAGUE or _VAGUE_RE.match(norm) or (len(real) == 1 and len(q) < 12 and not _ACTION_RE.match(real[0])) \
+            or no_known_words(q, names):
         return [_q("What should the pipeline do with your sources?",
                    "The request does not say what to build. For example: 'predict churn and email the "
                    "top 20 at-risk customers', or 'clean nulls and push to Google Sheets'.")]
     return []
 
 
-def precheck_node(query: str) -> List[Dict[str, Any]]:
+def precheck_node(query: str, names: Iterable[str] = ()) -> List[Dict[str, Any]]:
     """precheck() for a request about one node (configure_node)."""
-    if not precheck(query):
+    if not precheck(query, names):
         return []
     return [_q("What should this node do?",
                "The request does not say how to set this node up. For example: 'predict churned and favour "
@@ -120,9 +183,9 @@ _CUE_RES = [
 ]
 _STOP = {"the", "a", "an", "it", "this", "that", "data", "model", "value", "values", "which", "what", "whether",
          "if", "next", "how", "who", "when", "future", "some", "all"}
-# Choices the builder makes itself (merge type and keys, task type, encoders): never asked.
-_BUILDER_DECIDES_RE = re.compile(r"\b(join|merge|append|union|keys?|classification|regression|task type|algorithm|"
-                                 r"which model|model type|kind of model|type of (ml|model)|encod|scal|split)", re.IGNORECASE)
+# Choices the builder makes itself (merge type and keys, task type, encoders, dedupe keys, fill
+# and outlier methods): never asked. One rule, shared with spec.py.
+from backend.app.recommendation.workflow_builder.spec import _BUILDER_DECIDES_RE  # noqa: E402
 
 
 def _bad_target(col: Dict[str, Any]) -> bool:
@@ -161,12 +224,38 @@ def resolve_column(word: str, names: Any) -> Optional[str]:
     spaced = {k.replace("_", " "): v for k, v in lower.items()}
     if w in lower or w in spaced:
         return lower.get(w) or spaced[w]
+    for s in _stems(w)[1:]:                   # 'emails' -> 'email'
+        if s in lower or s in spaced:
+            return lower.get(s) or spaced[s]
     close = difflib.get_close_matches(w, list(lower), n=2, cutoff=0.6)
     if len(close) == 1 or (len(close) == 2 and difflib.SequenceMatcher(None, w, close[0]).ratio()
                            > difflib.SequenceMatcher(None, w, close[1]).ratio() + 0.1):
         return lower[close[0]]
     contains = [v for k, v in lower.items() if len(w) >= 4 and (w in k or k in w)]
     return contains[0] if len(contains) == 1 else None
+
+
+def target_question(query: str, cols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """For a model node (configure_node): the column the request asks to predict, when it is an id,
+    a name, a contact or free text, is asked about with real target options instead (no LLM).
+    cols: the node's input columns as summaries (name, type, hint, distinct)."""
+    names = [str(c.get("name")) for c in cols if c.get("name")]
+    if not names:
+        return []
+    picked = next((c for c in (resolve_column(w, names) for w in _cue_words(query)) if c), None)
+    if picked is None and re.search(r"\b(predict|predicting|target|label|classify)\b", str(query), re.IGNORECASE):
+        mentioned = _mentioned_columns(query, names)
+        picked = mentioned[0] if len(mentioned) == 1 else None
+    col = next((c for c in cols if str(c.get("name")) == picked), None)
+    if col is None:
+        return []
+    looks_id = re.search(r"(^id$|_id$|^id_|uuid|email|phone|name$)", str(picked), re.IGNORECASE)
+    if not (_bad_target(col) or looks_id):
+        return []
+    what = {"free_text": "free text"}.get(col.get("hint"), "an identifier (a different value per row)")
+    return [_q("Which column should the model predict?",
+               f"'{picked}' is {what}, so a model cannot learn to predict it.",
+               "target_column", _target_options(cols))]
 
 
 def _cue_words(query: str) -> List[str]:
@@ -292,7 +381,7 @@ def llm_questions(intent: Dict[str, Any], infos: Optional[List[Dict[str, Any]]] 
     if not out and not raw:
         out.append(_q("Could you describe the result you want from these sources?",
                       str(intent.get("unclear_reason") or "The request is not clear enough to build a pipeline.")[:300]))
-    return out[:4]
+    return out[:MAX_QUESTIONS]
 
 
 def gate(intent: Dict[str, Any], infos: List[Dict[str, Any]], answers: List[Dict[str, str]],
@@ -303,7 +392,7 @@ def gate(intent: Dict[str, Any], infos: List[Dict[str, Any]], answers: List[Dict
     qs = data_questions(intent, infos, query, answers)
     if not any(q.get("field") == "ml_anyway" for q in qs):
         qs += [] if answers else llm_questions(intent, infos)
-    return [q for q in qs if not _answered(q, answers)][:4]
+    return [q for q in qs if not _answered(q, answers)][:MAX_QUESTIONS]
 
 
 # ── Setup guide ─────────────────────────────────────────────────────────────────────────

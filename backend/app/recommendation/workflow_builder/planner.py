@@ -10,6 +10,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.app.recommendation.workflow_builder.catalog import PATTERNS
+from backend.app.recommendation.workflow_builder.spec import SPEC_FORMAT, SPEC_RULES, spec_for_prompt
 
 HUB_RECIPES = ("multi_agent_orchestrator", "llm_agent", "chatbot_endpoint")
 
@@ -87,13 +88,15 @@ def understand_request(query: str, sources: List[Dict[str, Any]]) -> Dict[str, A
         '"time_column": a column name or null, "merge": {"type": "join"|"append", "keys": [column names]} or null, '
         '"clear": true|false, "unclear_reason": string|null, '
         '"questions": [{"question": "...", "reason": "...", "field": "target_column"|"time_column"|"task_type"|null, '
-        '"options": [short choices, e.g. column names]}]}. '
-        "Use only column names that appear in the sources. Set clear=false (with 1-3 questions) ONLY when the "
+        '"options": [short choices, e.g. column names]}], '
+        + SPEC_FORMAT + '}. '
+        "Use only column names that appear in the sources for target_column / time_column / merge."
+        + SPEC_RULES + " Set clear=false (with 1-3 questions) ONLY when the "
         "request is gibberish, says nothing concrete to build, asks for something these sources cannot be used "
         "for (e.g. a weather forecast from a sales table with no weather data), or leaves a choice open that "
         "decides the whole pipeline. Otherwise clear=true and questions=[]."
     )
-    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 900)
+    res = _llm(system, f"Request: {query}\nSources: {json.dumps(brief)}", 1500)
     parsed = _parse(res.get("content"))
     if not parsed or parsed.get("pattern") not in PATTERNS:
         out = heuristic_intent(query, sources)
@@ -109,10 +112,11 @@ PLAN_FORMAT = (
     '{"explanation": "2-4 sentences: what the pipeline does and why", '
     '"task_type": "classification"|"regression"|null, "target_column": string|null, '
     '"nodes": [{"id": "node_<short_name>", "recipe_id": "<from the catalog>", "label": "<short>", '
-    '"config": {<settings>}, "explanation": "<one sentence: what this step does here>"}], '
+    '"config": {<settings>}, "explanation": "<one sentence: what this step does here>", '
+    '"step": "<id(s) of the request steps this node implements, e.g. s2>"}], '
     '"edges": [{"source": "<node id>", "target": "<node id>"}], '
     '"needs_setup": [{"node_id": "...", "field": "...", "why": "..."}], '
-    '"unsupported": ["<part of the request no recipe can do>"], '
+    '"unsupported": ["<step id>: <part of the request no recipe can do>"], '
     '"merges": [{"sources": ["<source node id>", "..."], "type": "join"|"append", "keys": ["..."], "basis": "..."}]}'
 )
 
@@ -144,11 +148,15 @@ def plan_prompt(query: str, intent: Dict[str, Any], sources: List[Dict[str, Any]
         "5. If part of the request cannot be done with the catalog, leave it out and list it in unsupported.\n"
         "6. Every non-source node must be reachable from a source. No cycles, except hub<->worker loops.\n"
         f"7. Shape for this request ({pattern}): {SKELETONS.get(pattern, SKELETONS['transform'])}\n"
-        "8. Reply with ONE JSON object and nothing else, in this format:\n" + PLAN_FORMAT +
+        "8. When the request is split into steps (s1, s2, ...), implement EVERY step: tag each node with the "
+        "step id(s) it implements in \"step\". A step no recipe can do goes into unsupported as \"<id>: <why>\". "
+        "Use the column meanings given (e.g. 'query' = column 'inquiry').\n"
+        "9. Reply with ONE JSON object and nothing else, in this format:\n" + PLAN_FORMAT +
         "\n\nCATALOG (recipe_id | name | roles | what it does | params):\n" + catalog
     )
     user = (
         f"Request: {query}\n\nWhat the request needs: {json.dumps({k: intent.get(k) for k in ('pattern', 'capabilities', 'task_type', 'target_column', 'time_column', 'merge') if intent.get(k)})}\n\n"
+        + (f"Understood request:\n{spec_for_prompt(intent)}\n\n" if spec_for_prompt(intent) else "")
         + (f"Existing pipeline in front of the node you continue from (do not repeat it):\n{canvas_note}\n\n"
            if canvas_note else "")
         + "Sources (column summaries; sample values are masked; settings have secrets removed):\n"

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.app.core.logging import logger
 from backend.app.recipes.base.registry import recipe_registry
-from backend.app.recommendation.workflow_builder import clarify, planner
+from backend.app.recommendation.workflow_builder import clarify, dryrun, planner, spec
 from backend.app.recommendation.workflow_builder.checker import (_HINT_WORDS, CheckResult, _model_step,
                                                                  check_settings, column_errors, created_columns)
 from backend.app.recommendation.workflow_builder.context import (MAX_COLUMNS_IN_PROMPT, _declared_columns,
@@ -99,16 +99,16 @@ def _topo(ids: Set[str], edges: List[Dict[str, str]]) -> List[str]:
     return out
 
 
-def _source_info(node: Dict[str, Any]) -> Dict[str, Any]:
+def _source_info(node: Dict[str, Any], frames: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A start node of the canvas: its real columns when the source is ready and safe to read,
-    else its declared columns."""
+    else its declared columns. frames gets a row sample when the source was read."""
     from backend.app.core.crypto import decrypt_node_config_secrets
     from backend.app.core.tenant_context import with_tenant_config
     src = {"node_id": node["id"], "recipe_id": node["recipe_id"], "label": node.get("label"), "config": node["config"]}
     recipe, problems = check_source(src)
     if recipe is not None and not problems:
         try:
-            return read_source(src, recipe, decrypt_node_config_secrets(with_tenant_config(node["config"])))
+            return read_source(src, recipe, decrypt_node_config_secrets(with_tenant_config(node["config"])), frames=frames)
         except Exception as e:
             logger.debug(f"Canvas source {node['id']} not read: {e}")
     cols = _declared_columns(node["id"], node["recipe_id"], node["config"])
@@ -118,7 +118,8 @@ def _source_info(node: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]], ids: Set[str],
-                   session_id: Optional[str] = None, rows_out: Optional[Dict[str, int]] = None
+                   session_id: Optional[str] = None, rows_out: Optional[Dict[str, int]] = None,
+                   frames_out: Optional[Dict[str, Any]] = None
                    ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Set[str]]:
     """Inferred output schema per node in ids (the selected node and everything in front of it).
     Returns (schemas, source summaries by column name, ids whose columns are unknown); rows_out
@@ -135,7 +136,7 @@ def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]]
     for nid in _topo(ids, edges):
         node = nodes[nid]
         if not incoming[nid]:
-            info = _source_info(node)
+            info = _source_info(node, frames_out)
             if rows_out is not None and isinstance(info.get("row_count"), int):
                 rows_out[nid] = info["row_count"]
             cols = [c for c in info.get("columns") or [] if c.get("name")]
@@ -162,6 +163,21 @@ def canvas_columns(nodes: Dict[str, Dict[str, Any]], edges: List[Dict[str, str]]
         if any(p["source"] in unknown for p in incoming[nid]):
             unknown.add(nid)
     return schemas, summaries, unknown
+
+
+def node_sample(ctx: Dict[str, Any], node_id: str) -> Any:
+    """Sample rows a canvas node outputs, for the dry run: a start node's read sample, else the
+    node's output from the canvas test session (when the user has run it). None when unknown."""
+    if node_id in ctx.get("frames", {}):
+        return ctx["frames"][node_id]
+    if ctx.get("session_id"):
+        try:
+            from backend.app.engine.execution.step_executor import NodeStepExecutor
+            return dryrun.sample(NodeStepExecutor.load_node_output(session_id=ctx["session_id"], node_id=node_id)
+                                 .get("dataframe"))
+        except Exception as e:
+            logger.debug(f"No session output for {node_id}: {e}")
+    return None
 
 
 def _columns_into(target: str, edges: List[Dict[str, str]], schemas: Dict[str, Any]) -> List[str]:
@@ -208,10 +224,13 @@ def _prepare(query: str, canvas: Dict[str, Any], target_node_id: Optional[str], 
         return _status("error", mode, message=f"'{meta.name}' is a canvas note, not a pipeline step."), {}
     front = _ancestors(target, edges)
     rows: Dict[str, int] = {}
-    schemas, summaries, unknown = canvas_columns(nodes, edges, front | {target}, session_id, rows_out=rows)
+    frames: Dict[str, Any] = {}
+    schemas, summaries, unknown = canvas_columns(nodes, edges, front | {target}, session_id, rows_out=rows,
+                                                 frames_out=frames)
     starts = [i for i in front | {target} if not any(e["target"] == i for e in edges)]
     return None, {"nodes": nodes, "edges": edges, "target": target, "node": node, "meta": meta, "front": front,
                   "schemas": schemas, "summaries": summaries, "unknown": unknown,
+                  "frames": frames, "session_id": session_id,
                   "row_count": min(rows[i] for i in starts) if starts and all(i in rows for i in starts) else None,
                   "order": [i for i in _topo(front, edges)]}
 
@@ -222,8 +241,36 @@ CONFIGURE_FORMAT = (
     '"config": {<ONLY the settings to change, with their new values>}, '
     '"explanation": "1-3 sentences: what the new settings do and why", '
     '"needs_setup": [{"field": "...", "why": "..."}], '
-    '"asks_for_new_steps": true|false, "new_steps": "what the request wants after this node, or null"}'
+    '"asks_for_new_steps": true|false, "new_steps": "what the request wants after this node, or null", '
+    '"understood": [{"does": "one thing the request asks of this node", "fields": ["the settings you changed for it"]}], '
+    '"ambiguities": [{"question": "...", "reason": "...", "options": ["..."], "blocking": true|false, "default": "..."}]}'
 )
+
+
+def configure_coverage(reply: Dict[str, Any], accepted: Dict[str, Any], setup_fields: Set[str]
+                       ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Every thing the request asks of the node ('understood') must be done by a changed setting,
+    be waiting in needs_setup, or be a later step. (status per item, problems for the LLM)."""
+    later = reply.get("asks_for_new_steps") is True
+    status, problems = [], []
+    for item in reply.get("understood") or []:
+        if not isinstance(item, dict) or not str(item.get("does") or "").strip():
+            continue
+        does = str(item["does"]).strip()[:200]
+        fields = [str(f) for f in item.get("fields") or [] if str(f).strip()]
+        if any(f in accepted for f in fields):
+            state = "changed"
+        elif any(f in setup_fields for f in fields):
+            state = "needs_setup"
+        elif not fields and later:
+            state = "later_step"
+        else:
+            state = "not_done"
+            problems.append(f"'{does}' changed no setting"
+                            + (f" ({', '.join(fields)} were not accepted)" if fields else "")
+                            + ". Set the setting(s) that do it, or mark it as a later step (asks_for_new_steps).")
+        status.append({"does": does, "fields": fields, "status": state})
+    return status, problems
 
 
 def _param_lines(props: Dict[str, Any], required: Set[str]) -> str:
@@ -256,7 +303,10 @@ def configure_prompt(query: str, ctx: Dict[str, Any], input_cols: List[Dict[str,
         "secret already set: never output it.\n"
         "4. If the request asks for things AFTER this node (sending, reporting, another model, explaining), set "
         "asks_for_new_steps=true and describe them in new_steps; do not try to do them with this node.\n"
-        "5. Set clear=false with 1-3 questions only when the request is gibberish or cannot apply to this node."
+        "5. Set clear=false with 1-3 questions only when the request is gibberish or cannot apply to this node.\n"
+        "6. In understood, list every thing the request asks of this node, each with the settings you changed for it. "
+        "In ambiguities list only open choices that change the result (blocking=true) with the default you would "
+        "pick; never ask what you can decide from the parameters and the data."
     )
     user = (
         f"Request: {query}\n\n"
@@ -280,8 +330,8 @@ def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_
     new_cfg = check_settings(node["id"], node["recipe_id"], props, required, changes_in, haystack, r, base=node["config"])
     accepted = {k: v for k, v in new_cfg.items() if k in changes_in and node["config"].get(k) != v}
     if input_names is not None:
-        allowed = input_names | created_columns(new_cfg)
-        r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted)))
+        allowed = input_names | created_columns(new_cfg, node["recipe_id"])
+        r.column_errors.extend(column_errors(node["id"], new_cfg, allowed, keys=set(accepted), recipe_id=node["recipe_id"]))
     target = accepted.get("target_column")
     hint = (ctx["summaries"].get(str(target)) or {}).get("hint") if isinstance(target, str) else None
     if hint in _HINT_WORDS and _model_step(node["recipe_id"]):
@@ -300,14 +350,17 @@ def _check_config(ctx: Dict[str, Any], reply: Dict[str, Any], query: str, input_
 
 def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
                    hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
-                   session_id: Optional[str] = None) -> Dict[str, Any]:
+                   session_id: Optional[str] = None, clarification_id: Optional[str] = None) -> Dict[str, Any]:
+    """clarification_id is accepted for a uniform API; configure understands and sets the node in one
+    LLM call, so there is no separate understanding to resume."""
     mode = "configure_node"
     err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
     if err:
         return err
     answers = clarify.clean_answers(answers)
     if not answers:
-        questions = clarify.precheck_node(query)
+        known = list(ctx["summaries"]) + [str(n.get("label")) for n in ctx["nodes"].values() if n.get("label")]
+        questions = clarify.precheck_node(query, known)
         if questions:
             return _status("needs_clarification", mode, node_id=ctx["target"], questions=questions,
                            message="Tell me what this node should do.")
@@ -322,6 +375,11 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
     types = {d.name: d.type for e in ctx["edges"] if e["target"] == ctx["target"] and ctx["schemas"].get(e["source"])
              for d in ctx["schemas"][e["source"]].column_details}
     input_cols = _column_summaries(in_names, types, ctx["summaries"])
+    if not answers and _model_step(node["recipe_id"]) and "target_column" in props:
+        questions = clarify.target_question(query, input_cols)
+        if questions:              # asked to predict an id, a name or free text: ask before any LLM call
+            return _status("needs_clarification", mode, node_id=ctx["target"], questions=questions,
+                           message="Choose the column the model should predict.")
     system, user = configure_prompt(query, ctx, input_cols, columns_known, props, required)
 
     res = planner._llm(system, user, 1500)
@@ -334,25 +392,56 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
         return _status("error", mode, node_id=ctx["target"], message="The AI did not return readable settings. Try rephrasing.")
     if reply.get("clear") is False and not answers:
         qs = clarify.llm_questions({"source": "llm", "clear": False, "questions": reply.get("questions")})
+        if _model_step(node["recipe_id"]):
+            for q in qs:           # "which column should it predict?" gets the field and real options
+                if not q.get("field") and re.search(r"\b(predict|target|label)\b", q["question"], re.IGNORECASE):
+                    q["field"] = "target_column"
+                    q["options"] = clarify._target_options(input_cols) if input_cols else q.get("options")
+        return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
+                       message="A detail decides how this node is set up.")
+    understood = spec.normalize_spec({"ambiguities": reply.get("ambiguities")})
+    qs = spec.resolve_spec(understood, None, answers)
+    if qs:
         return _status("needs_clarification", mode, node_id=ctx["target"], questions=qs,
                        message="A detail decides how this node is set up.")
 
     in_set = set(in_names) if columns_known and in_names else None
     new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
     repairs = 0
-    while not r.ok and repairs < MAX_REPAIRS:
+    items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
+    in_edges = [e for e in ctx["edges"] if e["target"] == node["id"]]
+    in_frames = {e["source"]: node_sample(ctx, e["source"]) for e in in_edges}
+    in_frames = {k: v for k, v in in_frames.items() if v is not None}
+
+    def _try() -> Optional[Dict[str, Any]]:
+        """The node with its new settings, run on its inputs' sample rows."""
+        if not in_edges or len(in_frames) < len({e["source"] for e in in_edges}) or not r.ok or gaps:
+            return None
+        return dryrun.dry_run([{"id": node["id"], "recipe_id": node["recipe_id"], "config": new_cfg}],
+                              in_edges, in_frames, list(in_frames))
+
+    tried = _try()
+    while (not r.ok or gaps or (tried or {}).get("problems")) and repairs < MAX_REPAIRS:
         repairs += 1
+        problems = r.all_errors() + gaps + list((tried or {}).get("problems") or [])
         fix = (user + "\n\nYour previous reply:\n" + json.dumps(reply, default=str)[:3000]
-               + "\n\nIt has these problems; return the corrected JSON in the same format:\n- " + "\n- ".join(r.all_errors()[:15]))
+               + "\n\nIt has these problems; return the corrected JSON in the same format:\n- "
+               + "\n- ".join(problems[:15]))
         res2 = planner._llm(system, fix, 1500)
         again = planner._parse(res2.get("content"))
         if again is None:
             break
         reply, res = again, res2
         new_cfg, r, accepted = _check_config(ctx, reply, query, in_set, props, required)
+        items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
+        tried = _try()
 
     status = "ok"
-    warnings = list(r.warnings)
+    warnings = list(understood.get("assumptions") or []) + list(r.warnings)
+    if tried and tried.get("problems"):
+        status = "partial"
+        warnings.extend(tried["problems"])
+    warnings.extend((tried or {}).get("warnings") or [])
     if not r.ok:
         status = "partial"
         for nid, field, col in r.column_errors:
@@ -371,10 +460,21 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
     extra = clarify.before_you_run(steps, [])
     if extra:
         explanation = f"{explanation}\n\n{extra}" if explanation else extra
+    items, gaps = configure_coverage(reply, accepted, {x["field"] for x in r.needs_setup})
+    if gaps:
+        status = "partial"
+        warnings.extend(f"Not done: {i['does']}." for i in items if i["status"] == "not_done")
     out = _status(status, mode, node_id=node["id"], recipe_id=node["recipe_id"], config=new_cfg, changes=changes,
                   explanation=explanation, needs_setup=r.needs_setup, setup_steps=steps, warnings=warnings,
                   repairs=repairs, input_columns=in_names, columns_known=columns_known,
-                  llm_generated=True, provider_used=res.get("provider_used"))
+                  llm_generated=True, provider_used=res.get("provider_used"),
+                  understanding={"goal": str(query).split("\n\nClarifications")[0][:300], "changes": items,
+                                 "assumptions": list(understood.get("assumptions") or [])},
+                  dry_run=dryrun.summary_for_user(tried) if tried else {
+                      "status": "skipped",
+                      "reason": "No sample data for this node's inputs: run the pipeline up to it on the canvas once."
+                      if len(in_frames) < len({e["source"] for e in in_edges}) or not in_edges
+                      else "The settings did not pass the checks, so they were not tried."})
     if reply.get("asks_for_new_steps") is True:
         out["suggest_mode"] = "extend_from_node"
         out["suggest_message"] = ("This request also asks for new steps after this node"
@@ -392,7 +492,7 @@ def _secret(key: str) -> bool:
 # ── extend_from_node ────────────────────────────────────────────────────────────────────
 def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[str],
                      hints: Optional[Dict[str, Any]] = None, answers: Optional[List[Dict[str, Any]]] = None,
-                     session_id: Optional[str] = None) -> Dict[str, Any]:
+                     session_id: Optional[str] = None, clarification_id: Optional[str] = None) -> Dict[str, Any]:
     from backend.app.recommendation.workflow_builder.builder import run_stages
     mode = "extend_from_node"
     err, ctx = _prepare(query, canvas, target_node_id, mode, session_id)
@@ -431,8 +531,18 @@ def extend_from_node(query: str, canvas: Dict[str, Any], target_node_id: Optiona
                 if raw.get("id") not in copied:
                     copied.append(str(raw.get("id")))
 
+    from backend.app.recommendation.workflow_builder import sessions
+    sig = sessions.fingerprint("extend", target, sorted(ctx["nodes"]), [(e["source"], e["target"]) for e in ctx["edges"]],
+                               node["config"])
+    resumed = sessions.load(clarification_id, mode, sig) if answers else None
+    start_rows = node_sample(ctx, target)
     built = run_stages(query, [start], [info], hints, answers, reserved_ids=reserved, canvas_note=note,
-                       new_source_recipes=new_sources, prefill=prefill)
+                       new_source_recipes=new_sources, prefill=prefill,
+                       frames={target: start_rows} if start_rows is not None else {},
+                       session_sig=sig, session_mode=mode, clarification_id=clarification_id, resumed=resumed)
+    if start_rows is None and built.get("dry_run", {}).get("status") == "skipped":
+        built["dry_run"]["reason"] = ("No sample data for the selected node: run the pipeline up to it on the canvas "
+                                      "once, so the preview can use its output.")
     built["mode"] = mode
     dag_ids = {n["id"] for n in (built.get("recommended_dag") or {}).get("nodes") or []}
     for cid in copied:

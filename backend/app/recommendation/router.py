@@ -59,6 +59,8 @@ class RecommendationRequest(BaseModel):
                                   "and a parent (recommended_dag) whose Add Workflow node runs it. Save the sub-workflow "
                                   "first, then put its id into the Add Workflow node.")
     sub_workflow_name: Optional[str] = Field(None, description="Name for the sub-workflow (as_sub_workflow).")
+    clarification_id: Optional[str] = Field(None, description="From a needs_clarification reply: send it back with "
+                                            "the answers so the builder continues from what it understood.")
     answers: Optional[List[Dict[str, Any]]] = Field(None, description="Answers to a needs_clarification reply: "
                                                     "[{'question', 'answer', 'field'}] (echo each question's 'field').")
 
@@ -97,7 +99,7 @@ async def recommend_pipeline(
         built = await asyncio.to_thread(
             build_pipeline, payload.query or "", sources, payload.mode or "build", hints, payload.answers,
             payload.canvas.model_dump() if payload.canvas else None, payload.target_node_id, payload.session_id,
-            payload.as_sub_workflow, payload.sub_workflow_name)
+            payload.as_sub_workflow, payload.sub_workflow_name, payload.clarification_id)
         if not (legacy_request and built.get("status") == "llm_unavailable"):
             return await _with_workbook_identity(built, payload, request, db)
         # No AI provider answered: an old-style request still gets the previous recommendation.
