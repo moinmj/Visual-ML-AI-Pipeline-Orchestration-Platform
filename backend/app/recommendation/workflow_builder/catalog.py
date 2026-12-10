@@ -70,6 +70,12 @@ def _param_entry(name: str, spec: Dict[str, Any], required: bool) -> str:
     if isinstance(enum, list) and enum:
         opts = [str(e) for e in enum[:6]]
         s += ":" + "|".join(opts) + ("|..." if len(enum) > 6 else "")
+        if spec.get("default") is not None and not required:
+            s += f"={spec['default']}"          # what the node does when the setting is left out
+    from backend.app.recommendation.workflow_builder.checker import item_format
+    fmt = item_format(spec)
+    if fmt:
+        s += (" of " if typ == "array" else " ") + fmt      # what each item must look like
     return s + ")"
 
 

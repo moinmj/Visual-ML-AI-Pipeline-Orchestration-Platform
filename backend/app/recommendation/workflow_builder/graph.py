@@ -98,13 +98,24 @@ def plan(S: Dict[str, Any]) -> None:
                                                  canvas_note=S["canvas_note"])
     S["max_tokens"] = planner.plan_tokens(len(sources) + len(new_src))
     p, res = planner.plan_pipeline(S["system"], S["user"], S["max_tokens"])
+    if p is None and res.get("content"):
+        # Cut off or not JSON: ask once more, shorter, before giving up.
+        cut = bool(res.get("truncated"))
+        p, res2 = planner.plan_pipeline(S["system"], S["user"] + planner.UNREADABLE_RETRY_NOTE,
+                                        min(8000, S["max_tokens"] + (1000 if cut else 0)))
+        res = res2 if (res2.get("content") or not res.get("content")) else res
+        S["plan_retried"] = "cut off" if cut else "not valid JSON"
     S["res"] = res
     if p is None:
         if not res.get("content"):
             S["result"] = _status("llm_unavailable", message="No AI provider answered. Check the LLM API keys and try again.",
                                   fallback_reason=res.get("fallback_reason"))
         else:
-            S["result"] = _status("error", message="The AI planner did not return a readable pipeline. Try rephrasing the request.")
+            why = ("its reply was cut off (too long)" if res.get("truncated") or S.get("plan_retried") == "cut off"
+                   else "its reply was not valid JSON")
+            S["result"] = _status("error", message=f"The AI planner did not return a readable pipeline twice: {why}. "
+                                                   "Try a shorter request, or split it into steps.",
+                                  provider_used=res.get("provider_used"))
         return
     S["plan"] = p
     S["repairs"] = 0
@@ -118,12 +129,20 @@ def check(S: Dict[str, Any]) -> None:
     r = check_plan(p, S["sources"], S["infos"], S["query"], reserved_ids=set(S["reserved_ids"]),
                    new_source_recipes=set(S["new_source_recipes"]), targets_ok=targets_ok)
     # Every step of the understood request must be built (or declared unsupported).
-    r.step_status, r.coverage_problems = spec.coverage(S["intent"]["steps"], p, {n["id"] for n in r.nodes})
+    r.step_status, r.coverage_problems = spec.coverage(S["intent"]["steps"], p, {n["id"] for n in r.nodes},
+                                                       _source_refs(S))
     S["checked"] = r
     # Stage 5b: a plan that passes the checks is run on the sample data.
     frames = S.get("frames")
     S["tried"] = (dryrun.dry_run(r.nodes, r.edges, frames, [s["node_id"] for s in S["sources"]])
                   if frames and r.ok and not r.coverage_problems else None)
+
+
+def _source_refs(S: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The sources (and their labels) for step coverage: a 'load the data' step is done by them."""
+    labels = {str(i.get("node_id")): i.get("label") for i in S.get("infos") or [] if isinstance(i, dict)}
+    return [{"node_id": s["node_id"], "label": s.get("label") or labels.get(str(s["node_id"]))}
+            for s in S.get("sources") or []]
 
 
 def _problems(S: Dict[str, Any]) -> List[str]:
@@ -171,7 +190,7 @@ def finalize(S: Dict[str, Any]) -> None:
             return
 
     unsupported = [str(u)[:200] for u in p.get("unsupported") or [] if str(u).strip()]
-    step_status, _ = spec.coverage(intent["steps"], p, {n["id"] for n in checked.nodes})
+    step_status, _ = spec.coverage(intent["steps"], p, {n["id"] for n in checked.nodes}, _source_refs(S))
     for s in step_status:
         if s["status"] == "missing":    # still not built after the repairs: say so, never drop it silently
             unsupported.append(f"{s['id']}: {s['does']} (not built; add it on the canvas)"[:200])
