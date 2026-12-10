@@ -33,6 +33,7 @@ from backend.app.recommendation.agent_service import (
     public_detection,
 )
 from backend.app.recommendation.pipeline_families import (
+    AUTO_DETECT,
     describe_families,
     known_target_metrics,
     normalize_target_score,
@@ -49,6 +50,7 @@ CurrentUser = Annotated[TokenData, Depends(get_current_user)]
 
 
 ProblemType = Literal[
+    "auto_detect",
     "classification",
     "regression",
     "time_series_forecasting",
@@ -81,7 +83,11 @@ class AgentPlanRequest(BaseModel):
     column_roles: Optional[Dict[str, Any]] = Field(None, description=_COLUMN_ROLES_DESCRIPTION)
 
     def resolved_problem_type(self) -> Optional[str]:
-        return self.task_type or self.problem_type
+        """The chosen problem type, or None for "auto_detect" (the agent detects it)."""
+        for value in (self.task_type, self.problem_type):
+            if value and value != AUTO_DETECT:
+                return value
+        return None
 
 
 class AgentRunRequest(AgentPlanRequest):
@@ -129,6 +135,9 @@ class AgentDetectRequest(BaseModel):
     target_column: Optional[str] = None
     task_type: Optional[ProblemType] = None
     column_roles: Optional[Dict[str, Any]] = Field(None, description=_COLUMN_ROLES_DESCRIPTION)
+
+    def resolved_problem_type(self) -> Optional[str]:
+        return None if self.task_type == AUTO_DETECT else self.task_type
 
 
 class AgentReplayRequest(BaseModel):
@@ -245,7 +254,7 @@ async def detect_problem_type(
                 dataframe=dataframe,
                 user_request=payload.request,
                 requested_target=payload.target_column,
-                requested_problem_type=payload.task_type,
+                requested_problem_type=payload.resolved_problem_type(),
                 column_role_overrides=payload.column_roles,
             )
         )

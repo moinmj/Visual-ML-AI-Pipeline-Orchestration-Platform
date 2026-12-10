@@ -532,12 +532,31 @@ def metric_direction(problem_type: str, metric: Optional[str]) -> Optional[str]:
     return None
 
 
+AUTO_DETECT = "auto_detect"
+
+
+def _auto_detect_entry() -> Dict[str, Any]:
+    """The catalog's "let the agent decide" choice: same schema as a family, with nothing filled in."""
+    return {
+        "problem_type": AUTO_DETECT,
+        "label": "Auto detect",
+        "description": "Let the agent detect the problem type from the dataset and the request.",
+        "available": True,
+        "model_recipes": [],
+        "refiner_recipes": [],
+        "preprocessing_recipes": [],
+        "required_column_roles": [],
+        "score_metrics": [],
+    }
+
+
 def describe_families(problem_types: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """Catalog of families for the API: what each one is and which recipes it can use."""
     from backend.app.recommendation.agent_service import supervised_trainers  # local: avoids cycle
 
     keys = list(problem_types) if problem_types is not None else list(FAMILIES)
-    described = []
+    # The full catalog starts with "auto_detect"; a caller asking for specific families does not get it.
+    described = [_auto_detect_entry()] if problem_types is None else []
     for key in keys:
         family = FAMILIES[key]
         if key in SUPERVISED_TASK_TYPES:
