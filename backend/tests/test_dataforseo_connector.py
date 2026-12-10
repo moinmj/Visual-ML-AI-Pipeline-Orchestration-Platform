@@ -118,3 +118,61 @@ def test_dataforseo_keywords_search_volume():
     df = res["output"]
     assert int(df["search_volume"].iloc[0]) == 1900
     assert float(df["cpc"].iloc[0]) == 8.45
+
+
+def test_dataforseo_unwraps_google_redirect_urls_and_skips_unresolved():
+    task_res = {
+        "items": [
+            {
+                "type": "organic",
+                "rank_group": 1,
+                "domain": "google.com",
+                "url": "https://www.google.com/url?q=https://healthblog.example.com/cost-sharing&sa=U",
+                "title": "Healthshare Guide",
+                "description": "Direct /url param",
+            },
+            {
+                "type": "organic",
+                "rank_group": 2,
+                "domain": "google.com",
+                "url": "https://google.com/goto?url=CAES_RESOLVABLE",
+                "title": "Resolved Goto",
+                "description": "HTTP redirect",
+            },
+            {
+                "type": "organic",
+                "rank_group": 3,
+                "domain": "google.com",
+                "url": "https://google.com/goto?url=CAES_STUCK",
+                "title": "Stuck Goto",
+                "description": "Unresolvable",
+            },
+        ]
+    }
+
+    def fake_get(url, **kwargs):
+        resp = MagicMock()
+        if "CAES_RESOLVABLE" in url:
+            resp.url = "https://wellness.example.org/health-sharing"
+            resp.text = ""
+        else:
+            resp.url = url
+            resp.text = "<html><body>Blocked</body></html>"
+        return resp
+
+    with patch("httpx.post", return_value=_dfs_resp(task_res)), patch("httpx.get", side_effect=fake_get):
+        res = DataForSEOConnectorRecipe().execute(
+            {"input": pd.DataFrame([{"query": "health sharing guide"}])},
+            {
+                "operation": "google_serp_organic",
+                "api_login": "u",
+                "api_password": "p",
+                "output_mode": "expand_rows",
+            },
+        )
+    df = res["output"]
+    assert list(df["url"]) == [
+        "https://healthblog.example.com/cost-sharing",
+        "https://wellness.example.org/health-sharing",
+    ]
+    assert list(df["domain"]) == ["healthblog.example.com", "wellness.example.org"]

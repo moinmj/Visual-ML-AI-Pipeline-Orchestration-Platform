@@ -12,8 +12,8 @@ import base64
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 
@@ -54,6 +54,71 @@ def _is_excluded_url(url: str, excluded_domains: List[str]) -> bool:
     if not host:
         return False
     return any(host == d or host.endswith("." + d) for d in excluded_domains)
+
+
+def _is_google_host(host: str) -> bool:
+    h = (host or "").lower().strip(".")
+    return h == "google.com" or h.endswith(".google.com")
+
+
+def _unwrap_google_redirect(url: str, domain: str = "") -> Tuple[str, str]:
+    """Resolve Google SERP redirect wrappers (e.g. google.com/goto or /url) to the real publisher URL.
+
+    Returns ("", "") if the URL is a Google redirect wrapper that could not be resolved,
+    so callers can skip it instead of emitting a broken google.com redirect URL.
+    """
+    clean_url = str(url or "").strip()
+    if not clean_url:
+        return "", ""
+    parsed = urlparse(clean_url)
+    host = (parsed.hostname or "").lower().strip(".")
+    path = (parsed.path or "").lower()
+    if not (_is_google_host(host) and (path.startswith("/goto") or path.startswith("/url"))):
+        return clean_url, str(domain or host).strip()
+
+    # Fast path for /url?q=https://... or /url?url=https://...
+    qs = parse_qs(parsed.query)
+    for key in ("q", "url"):
+        for candidate in qs.get(key, []):
+            cand = str(candidate or "").strip()
+            if cand.startswith(("http://", "https://")):
+                cand_host = (urlparse(cand).hostname or "").lower().strip(".")
+                if cand_host and not _is_google_host(cand_host):
+                    return cand, cand_host
+
+    # Follow HTTP redirects / meta-refresh for opaque tokens (e.g. google.com/goto?url=CAES...)
+    try:
+        import httpx
+        resp = httpx.get(
+            clean_url,
+            follow_redirects=True,
+            timeout=4.0,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                )
+            },
+        )
+        final_url = str(getattr(resp, "url", "") or "").strip()
+        final_host = (urlparse(final_url).hostname or "").lower().strip(".")
+        if final_url.startswith(("http://", "https://")) and final_host and not _is_google_host(final_host):
+            return final_url, final_host
+        body = getattr(resp, "text", "") or ""
+        for pat in (
+            r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\'\s>]+)',
+            r'window\.location(?:\.href)?\s*=\s*["\'](https?://[^"\']+)["\']',
+        ):
+            m = re.search(pat, body, flags=re.IGNORECASE)
+            if m:
+                cand = m.group(1).strip()
+                cand_host = (urlparse(cand).hostname or "").lower().strip(".")
+                if cand.startswith(("http://", "https://")) and cand_host and not _is_google_host(cand_host):
+                    return cand, cand_host
+    except Exception:
+        pass
+
+    return "", ""
 
 
 def _post_dataforseo(endpoint: str, payload: List[Dict[str, Any]], auth_header: str, timeout: float = 45.0) -> Dict[str, Any]:
@@ -299,12 +364,14 @@ class DataForSEOConnectorRecipe(BaseRecipe):
         for it in items:
             if not isinstance(it, dict) or it.get("type") != "organic":
                 continue
-            url = str(it.get("url") or "").strip()
+            raw_url = str(it.get("url") or "").strip()
+            raw_domain = str(it.get("domain") or "").strip()
+            url, domain = _unwrap_google_redirect(raw_url, raw_domain)
             if not url or _is_excluded_url(url, excluded):
                 continue
             organic.append({
                 "rank": it.get("rank_group") or it.get("rank_absolute"),
-                "domain": str(it.get("domain") or ""),
+                "domain": domain,
                 "url": url,
                 "title": str(it.get("title") or ""),
                 "description": str(it.get("description") or ""),
@@ -343,20 +410,24 @@ class DataForSEOConnectorRecipe(BaseRecipe):
                 out_rows.append({**base, "rank": None, "domain": "", "url": "", "title": "", "description": "",
                                  "fetch_status": "api_error", "fetch_error": res["error"], "cost_usd": res["cost"]})
                 continue
-            items = [
-                it for it in (res["task_result"].get("items") or [])
-                if isinstance(it, dict) and it.get("type") == "organic" and it.get("url") and not _is_excluded_url(str(it.get("url")), excluded)
-            ]
+            items = []
+            for it in (res["task_result"].get("items") or []):
+                if not isinstance(it, dict) or it.get("type") != "organic" or not it.get("url"):
+                    continue
+                resolved_url, resolved_domain = _unwrap_google_redirect(str(it.get("url") or ""), str(it.get("domain") or ""))
+                if not resolved_url or _is_excluded_url(resolved_url, excluded):
+                    continue
+                items.append((it, resolved_url, resolved_domain))
             if not items:
                 out_rows.append({**base, "rank": None, "domain": "", "url": "", "title": "", "description": "",
                                  "fetch_status": "no_results", "fetch_error": f"No organic results for '{query}'.", "cost_usd": res["cost"]})
                 continue
-            for it in items:
+            for it, resolved_url, resolved_domain in items:
                 out_rows.append({
                     **base,
                     "rank": it.get("rank_group") or it.get("rank_absolute"),
-                    "domain": str(it.get("domain") or ""),
-                    "url": str(it.get("url") or ""),
+                    "domain": resolved_domain,
+                    "url": resolved_url,
                     "title": str(it.get("title") or ""),
                     "description": str(it.get("description") or ""),
                     "fetch_status": "200_OK",
