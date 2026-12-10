@@ -319,7 +319,8 @@ def test_two_sources_merge_is_reported():
     regions = {"node_id": "src_regions", "recipe_id": "manual_data_entry",
                "config": {"data": [{"contract": "Monthly", "region": "North"}, {"contract": "Annual", "region": "South"}]}}
     plan = {"explanation": "Joins customers with regions.", "nodes": [
-        {"id": "join", "recipe_id": "dataset_join", "config": {"join_type": "left", "on": "contract"}}],
+        {"id": "join", "recipe_id": "dataset_join",     # keys in the recipe's own format (its check now runs)
+         "config": {"join_type": "left", "conditions": [{"left": "contract", "right": "contract", "operator": "="}]}}],
         "edges": [{"source": "src_churn", "target": "join"}, {"source": "src_regions", "target": "join"}],
         "merges": [{"sources": ["src_churn", "src_regions"], "type": "join", "keys": ["contract"], "basis": "same column"},
                    {"sources": ["ghost"], "type": "join"}]}

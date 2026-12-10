@@ -19,7 +19,7 @@ coverage() checks that every step was built: each plan node names the step(s) it
 """
 import difflib
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 MAX_STEPS = 15
 MAX_QUESTIONS = 3
@@ -39,7 +39,8 @@ SPEC_RULES = (
     "including misspelt or loose ones ('query' for a column named inquiry). In ambiguities list only real open "
     "choices; set blocking=true only when a different answer gives a different pipeline or different numbers "
     "and the data cannot settle it. Never list as ambiguities what the builder decides itself: join or append, "
-    "join keys, classification or regression, encoders, splits."
+    "join keys, classification or regression, encoders, splits. The sources are already loaded: never list "
+    "loading or reading them as a step."
 )
 
 _BUILDER_DECIDES_RE = re.compile(r"\b(join|merge|append|union|keys?|classification|regression|task type|algorithm|"
@@ -221,9 +222,33 @@ def _node_steps(raw: Dict[str, Any]) -> List[str]:
     return [str(x).strip() for x in items if str(x).strip()]
 
 
-def coverage(steps: List[Dict[str, str]], plan: Dict[str, Any], kept_ids: Any) -> Tuple[List[Dict[str, Any]], List[str]]:
+# A step that only loads / reads the sources: done by the source nodes themselves.
+_LOAD_VERBS = {"load", "loads", "loading", "read", "reads", "reading", "ingest", "ingesting", "import", "importing",
+               "fetch", "fetching", "get", "pull", "open", "use", "take", "bring", "start", "connect"}
+_LOAD_FILLER = {"the", "a", "an", "from", "of", "in", "into", "with", "and", "all", "data", "dataset", "datasets",
+                "csv", "file", "files", "table", "tables", "source", "sources", "input", "inputs", "records", "rows",
+                "sheet", "excel", "json", "parquet", "raw", "given", "provided", "uploaded", "existing", "this", "it",
+                "loader", "node", "nodes", "frame", "dataframe"}
+
+
+def is_source_step(does: str, source_words: Set[str]) -> bool:
+    """'Load the CSV data from src_1' -> True; 'Load and clean the data' -> False."""
+    words = re.findall(r"[a-z0-9_]+", str(does or "").lower())
+    if not words or not any(w in _LOAD_VERBS for w in words):
+        return False
+    return all(w in _LOAD_VERBS or w in _LOAD_FILLER or w in source_words for w in words)
+
+
+def coverage(steps: List[Dict[str, str]], plan: Dict[str, Any], kept_ids: Any,
+             sources: Optional[List[Dict[str, Any]]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """(status per step, problems for the planner). A step is covered by a kept node tagged with
-    it, or by an 'unsupported' entry that names it ('s3: ...')."""
+    it, or by an 'unsupported' entry that names it ('s3: ...'). A step that only loads the sources
+    is covered by the source nodes (sources: [{"node_id", "label"}])."""
+    source_ids = [str(s.get("node_id")) for s in sources or [] if s.get("node_id")]
+    source_words: Set[str] = set()
+    for s in sources or []:
+        for part in (s.get("node_id"), s.get("label")):
+            source_words |= set(re.findall(r"[a-z0-9_]+", str(part or "").lower()))
     by_step: Dict[str, List[str]] = {}
     for raw in plan.get("nodes") or []:
         if isinstance(raw, dict) and str(raw.get("id")) in kept_ids:
@@ -233,6 +258,8 @@ def coverage(steps: List[Dict[str, str]], plan: Dict[str, Any], kept_ids: Any) -
     status, problems = [], []
     for s in steps:
         nodes = by_step.get(s["id"], [])
+        if not nodes and source_ids and is_source_step(s["does"], source_words):
+            nodes = list(source_ids)
         declared = bool(re.search(r"(?<![a-z0-9])" + re.escape(s["id"]) + r"(?![0-9])", unsupported, re.IGNORECASE))
         state = "built" if nodes else ("not_supported" if declared else "missing")
         status.append({"id": s["id"], "does": s["does"], "node_ids": nodes, "status": state})

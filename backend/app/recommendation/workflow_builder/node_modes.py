@@ -418,7 +418,7 @@ def configure_node(query: str, canvas: Dict[str, Any], target_node_id: Optional[
         if not in_edges or len(in_frames) < len({e["source"] for e in in_edges}) or not r.ok or gaps:
             return None
         return dryrun.dry_run([{"id": node["id"], "recipe_id": node["recipe_id"], "config": new_cfg}],
-                              in_edges, in_frames, list(in_frames))
+                              in_edges, in_frames, list(in_frames), refusal_is_problem=False)
 
     tried = _try()
     while (not r.ok or gaps or (tried or {}).get("problems")) and repairs < MAX_REPAIRS:

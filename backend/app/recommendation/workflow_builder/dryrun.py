@@ -17,6 +17,7 @@ non-empty inputs. A step that removed every row (e.g. a filter) is a warning onl
 legitimately miss the rows a filter keeps.
 """
 import concurrent.futures
+import re
 import contextvars
 import shutil
 import uuid
@@ -72,7 +73,7 @@ def _rows(summary: Any) -> Optional[int]:
 
 
 def dry_run(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], frames: Dict[str, pd.DataFrame],
-            start_ids: List[str]) -> Dict[str, Any]:
+            start_ids: List[str], refusal_is_problem: bool = True) -> Dict[str, Any]:
     """Runs what can safely run. nodes: the plan's steps (not the start nodes); frames: sample
     data for start nodes; start_ids: the sources (or the node extend mode continues from).
     Returns {"status": passed|failed|skipped, "sample_rows", "nodes": [...], "problems": [...],
@@ -153,6 +154,32 @@ def dry_run(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], frames: Di
     report["sample_rows"] = max((len(frames[s]) for s in used_starts), default=0)
     rows: Dict[str, Optional[int]] = {s: len(frames[s]) for s in used_starts}
     results = {r.node_id: r for r in result.node_results}
+    refused = refused_before_start(result) if not any(r.status == "FAILED" for r in result.node_results) else None
+    if refused is not None:
+        # The engine refused the whole run (e.g. a node's settings fail its own check): no step ran.
+        by_node, general = refused
+        for n in nodes:
+            nid = n["id"]
+            if nid not in runnable:
+                report["nodes"].append({"node_id": nid, "status": "not_tried", "reason": why_not.get(nid, "")})
+            elif nid in by_node:
+                report["nodes"].append({"node_id": nid, "status": "failed", "error": by_node[nid]})
+                report["problems"].append(f"Node '{nid}' ({n['recipe_id']}): {by_node[nid]}")
+            else:
+                report["nodes"].append({"node_id": nid, "status": "not_reached", "reason": "the run did not start"})
+        if not by_node and not refusal_is_problem:
+            # configure mode: refused for something outside the node's settings (how the canvas is
+            # wired) -- not this change's problem, so not tried rather than failed.
+            report["status"] = "skipped"
+            report["reason"] = f"The preview could not start: {general}"
+            for n in report["nodes"]:
+                if n["status"] == "not_reached":
+                    n["reason"] = "the preview could not start"
+            return report
+        if not by_node:
+            report["problems"].append(f"The pipeline could not start on the sample data: {general}")
+        report["status"] = "failed"
+        return report
     for n in nodes:
         nid = n["id"]
         if nid not in runnable:
@@ -184,6 +211,23 @@ def dry_run(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], frames: Di
     report["status"] = "failed" if report["problems"] else "passed"
     logger.info(f"Dry run {exec_id}: {report['status']}, {len(runnable)} step(s) tried, {len(report['problems'])} problem(s)")
     return report
+
+
+_CONFIG_ERROR_RE = re.compile(r"Configuration Error for '([^']+)'[^:]*:\s*(.+?)(?=\s*❌|$)")
+
+
+def refused_before_start(result: Any) -> Optional[Tuple[Dict[str, str], str]]:
+    """When the engine refused the run before any step ran: ({node_id: error}, first error line).
+    None when the run started (or succeeded)."""
+    if str(getattr(result, "status", "")).upper() != "FAILED" or getattr(result, "node_results", None):
+        return None
+    lines = [str(l) for l in getattr(result, "logs", None) or [] if "❌" in str(l) or "Error" in str(l)]
+    by_node: Dict[str, str] = {}
+    for line in lines:
+        for m in _CONFIG_ERROR_RE.finditer(line):
+            by_node.setdefault(m.group(1), m.group(2).strip()[:300])
+    general = re.sub(r"^\W+", "", lines[0]).strip()[:300] if lines else "the engine did not run it"
+    return by_node, general
 
 
 def _cleanup(exec_id: str) -> None:

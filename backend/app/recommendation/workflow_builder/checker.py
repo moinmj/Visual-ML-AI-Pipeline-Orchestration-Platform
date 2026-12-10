@@ -56,6 +56,75 @@ except Exception:    # the recipe is optional for the checker
     _TRACE_COLUMNS = ("thought_process", "agent_trajectory", "trajectory")
 
 
+def match_enum(value: Any, enum: List[Any]) -> Optional[Any]:
+    """The allowed value meant by `value`, when exactly one fits: case ('Daily'), the code before a
+    label ('D' -> 'D (Daily)') or the label itself ('daily' -> 'D (Daily)')."""
+    v = str(value).strip().lower()
+    if not v:
+        return None
+    for test in (
+        lambda o: str(o).strip().lower() == v,
+        lambda o: re.split(r"[\s(]", str(o).strip(), 1)[0].lower() == v,
+        lambda o: (re.search(r"\(([^)]*)\)", str(o)) or [None, ""])[1].strip().lower() == v,
+    ):
+        hits = [o for o in enum if test(o)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return None
+    return None
+
+
+def item_format(spec: Dict[str, Any]) -> str:
+    """'{column*, func*:sum|mean|...}' for a list (or object) setting whose items have fields."""
+    items = spec.get("items") if spec.get("type") == "array" else spec
+    if not isinstance(items, dict) or not isinstance(items.get("properties"), dict) or not items["properties"]:
+        return ""
+    req = set(items.get("required") or [])
+    parts = []
+    for k, p in list(items["properties"].items())[:8]:
+        p = p if isinstance(p, dict) else {}
+        enum = p.get("enum")
+        opts = (":" + "|".join(str(e) for e in enum[:8]) + ("|..." if len(enum) > 8 else "")) \
+            if isinstance(enum, list) and enum else ""
+        parts.append(f"{k}{'*' if k in req else ''}{opts}")
+    return "{" + ", ".join(parts) + "}"
+
+
+# Errors of a recipe's own check that concern something only the user can give: never "repaired" by
+# the LLM (it would invent them); they stay in needs_setup.
+_USER_ONLY_RE = re.compile(r"(credential|password|api[ _-]?key|token|secret|webhook|recipient|e-?mail address|"
+                           r"phone|chat[ _]?id|bucket|connection string|host)", re.IGNORECASE)
+
+
+def recipe_errors(nid: str, rid: str, cfg: Dict[str, Any], props: Dict[str, Any],
+                  setup_fields: Set[str]) -> List[str]:
+    """What the recipe's own validate_config() (the check /validate runs) says about these settings,
+    worded for the planner, with the item format when a list setting is wrong."""
+    try:
+        recipe = recipe_registry.get(rid)
+        found = recipe.validate_config(dict(cfg)) or []
+    except Exception:
+        return []
+    out = []
+    for err in found:
+        text = re.sub(r"\s+", " ", str(err)).strip()
+        if not text or text.startswith(("⚠️", "💡")):
+            continue
+        low = text.lower()
+        if _USER_ONLY_RE.search(text) or any(f.lower() in low or f.lower().replace("_", " ") in low
+                                              for f in setup_fields):
+            continue
+        hint = ""
+        for key, spec in props.items():
+            fmt = item_format(spec) if isinstance(spec, dict) else ""
+            if fmt and (key.lower() in low or key.lower().replace("_", " ") in low):
+                hint = f" Each item of '{key}' must be {fmt}."
+                break
+        out.append(f"Node '{nid}' ({rid}): {text}{hint}")
+    return out
+
+
 def _filled(v: Any) -> bool:
     return v not in (None, "", [], {})
 
@@ -133,8 +202,11 @@ def check_settings(nid: str, rid: str, props: Dict[str, Any], required: Set[str]
             continue
         enum = spec.get("enum")
         if isinstance(enum, list) and enum and _filled(value) and not isinstance(value, (list, dict)) and value not in enum:
-            r.errors.append(f"Node '{nid}': setting '{key}' must be one of {enum[:12]}, not '{value}'.")
-            continue
+            meant = match_enum(value, enum)
+            if meant is None:
+                r.errors.append(f"Node '{nid}': setting '{key}' must be one of {enum[:12]}, not '{value}'.")
+                continue
+            value = meant          # 'D' -> 'D (Daily)': no repair round needed
         cfg[key] = value
     for key in required:
         if _filled(cfg.get(key)) or _filled((props.get(key) or {}).get("default")):
@@ -268,6 +340,14 @@ def check_plan(plan: Dict[str, Any], sources: List[Dict[str, Any]], source_info:
         required = set((meta.parameters_schema or {}).get("required") or [])
         cfg_in = raw.get("config") if isinstance(raw.get("config"), dict) else {}
         cfg = check_settings(nid, rid, props, required, cfg_in, haystack, r, required_to_setup=new_source)
+        if rid == "export_writer" and cfg.get("destination") == "custom_path" and not _filled(cfg.get("custom_file_path")):
+            # No path was given: write to the platform's export store instead of leaving an empty path.
+            cfg["destination"] = "export_store"
+            cfg.pop("custom_file_path", None)
+            r.warnings.append(f"Node '{nid}': no file path was given, so it writes to the export store.")
+        if not new_source and not any(e.startswith(f"Node '{nid}'") for e in r.errors):
+            setup = {x["field"] for x in r.needs_setup if x["node_id"] == nid}
+            r.errors.extend(recipe_errors(nid, rid, cfg, props, setup))
         if new_source:
             r.new_sources.append(nid)
             cols = raw.get("_columns")

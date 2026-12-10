@@ -182,6 +182,12 @@ def lean_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+UNREADABLE_RETRY_NOTE = (
+    "\n\nIMPORTANT: your previous reply could not be read (it was cut off or was not JSON). Reply with ONLY "
+    "the JSON object, no text around it, and keep every explanation under 15 words."
+)
+
+
 def plan_tokens(n_sources: int) -> int:
     """Reply budget: bigger pipelines (more sources) need longer plans."""
     return min(6000, 2500 + 300 * max(0, n_sources - 2))
