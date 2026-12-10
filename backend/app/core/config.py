@@ -158,6 +158,12 @@ class Settings(BaseSettings):
     }
 
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parents[3] / ".env", override=False)
+except Exception:
+    pass
+
 settings = Settings()
 
 # Datasets are stored only in Ozone (s3://<OZONE_BUCKET>/<OZONE_PREFIX>/t<tenant_id>/...).
